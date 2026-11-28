@@ -1,0 +1,495 @@
+package model
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+
+	"hydrion/internal/scrub"
+)
+
+const (
+	defaultAnthropicBaseURL      = "https://api.anthropic.com"
+	anthropicAPIVersion          = "2023-06-01"
+	defaultAnthropicMaxTokens    = 8192
+	maxAnthropicCacheBreakpoints = 4
+)
+
+var _ Client = (*AnthropicClient)(nil)
+
+// AnthropicClient streams turns against the Anthropic Messages API with
+// explicit prompt-cache breakpoints on system, tools, and latest turn tail.
+type AnthropicClient struct {
+	APIKey     string
+	BaseURL    string
+	Headers    map[string]string
+	HTTPClient *http.Client
+}
+
+// Provider returns the provider identifier ("anthropic").
+func (c *AnthropicClient) Provider() string {
+	return "anthropic"
+}
+
+// Stream sends a streaming Messages request and returns the finalized assistant
+// message, stop reason, and normalized token usage.
+func (c *AnthropicClient) Stream(ctx context.Context, req Request, onEvent func(StreamEvent)) (Response, error) {
+	payload := buildAnthropicRequest(req)
+	required := map[string]string{
+		"x-api-key":         c.APIKey,
+		"anthropic-version": anthropicAPIVersion,
+		"content-type":      "application/json",
+		"accept":            "text/event-stream",
+	}
+	headers := mergeRequestHeaders(req.SessionID, false, c.Headers, required)
+
+	resp, err := openSSEStream(ctx, c.HTTPClient, resolveAnthropicEndpoint(c.BaseURL), headers, payload)
+	if err != nil {
+		return Response{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	state := newAnthropicStreamState(onEvent)
+	if err := readSSE(ctx, resp.Body, state.consumeEvent); err != nil {
+		return Response{}, err
+	}
+	return state.finalize(), nil
+}
+
+func resolveAnthropicEndpoint(baseURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = defaultAnthropicBaseURL
+	}
+	if strings.HasSuffix(base, "/messages") {
+		return base
+	}
+	if strings.HasSuffix(base, "/v1") {
+		return base + "/messages"
+	}
+	return base + "/v1/messages"
+}
+
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+}
+
+type anthropicSystemBlock struct {
+	Type         string                 `json:"type"`
+	Text         string                 `json:"text"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
+type anthropicTool struct {
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description,omitempty"`
+	InputSchema  map[string]any         `json:"input_schema"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
+type anthropicContentBlock struct {
+	Type         string                 `json:"type"`
+	Text         string                 `json:"text,omitempty"`
+	ID           string                 `json:"id,omitempty"`
+	Name         string                 `json:"name,omitempty"`
+	Input        json.RawMessage        `json:"input,omitempty"`
+	ToolUseID    string                 `json:"tool_use_id,omitempty"`
+	Content      string                 `json:"content,omitempty"`
+	IsError      bool                   `json:"is_error,omitempty"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
+type anthropicMessage struct {
+	Role    string                  `json:"role"`
+	Content []anthropicContentBlock `json:"content"`
+}
+
+type anthropicRequest struct {
+	Model     string                 `json:"model"`
+	MaxTokens int                    `json:"max_tokens"`
+	Stream    bool                   `json:"stream"`
+	System    []anthropicSystemBlock `json:"system,omitempty"`
+	Tools     []anthropicTool        `json:"tools,omitempty"`
+	Messages  []anthropicMessage     `json:"messages"`
+}
+
+func buildAnthropicRequest(req Request) anthropicRequest {
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = defaultAnthropicMaxTokens
+	}
+
+	out := anthropicRequest{
+		Model:     req.Model,
+		MaxTokens: maxTokens,
+		Stream:    true,
+		Messages:  convertAnthropicMessages(req.Messages),
+	}
+
+	ephemeral := &anthropicCacheControl{Type: "ephemeral"}
+	remainingBreakpoints := maxAnthropicCacheBreakpoints
+	if req.System != "" {
+		out.System = []anthropicSystemBlock{{
+			Type:         "text",
+			Text:         req.System,
+			CacheControl: ephemeral,
+		}}
+		remainingBreakpoints--
+	}
+
+	if len(req.Tools) > 0 {
+		out.Tools = make([]anthropicTool, len(req.Tools))
+		for i, t := range req.Tools {
+			schema := t.Parameters
+			if schema == nil {
+				schema = map[string]any{}
+			}
+			out.Tools[i] = anthropicTool{
+				Name:        t.Name,
+				Description: t.Description,
+				InputSchema: schema,
+			}
+		}
+		out.Tools[len(out.Tools)-1].CacheControl = ephemeral
+		remainingBreakpoints--
+	}
+
+	applyMessageCacheBreakpoints(out.Messages, remainingBreakpoints, ephemeral)
+	return out
+}
+
+// applyMessageCacheBreakpoints enforces Anthropic's 4-breakpoint ceiling across
+// system + tools + messages by reserving one slot for the rolling message tail
+// and granting remaining slots to explicit breakpoints in earliest-first order.
+func applyMessageCacheBreakpoints(messages []anthropicMessage, remaining int, ephemeral *anthropicCacheControl) {
+	blocks := collectMessageContentBlocks(messages)
+	if len(blocks) == 0 {
+		return
+	}
+	if remaining <= 0 {
+		for _, block := range blocks {
+			block.CacheControl = nil
+		}
+		return
+	}
+
+	explicitBudget := remaining - 1
+	for _, block := range blocks[:len(blocks)-1] {
+		if block.CacheControl == nil {
+			continue
+		}
+		if explicitBudget > 0 {
+			block.CacheControl = ephemeral
+			explicitBudget--
+			continue
+		}
+		block.CacheControl = nil
+	}
+	blocks[len(blocks)-1].CacheControl = ephemeral
+}
+
+func collectMessageContentBlocks(messages []anthropicMessage) []*anthropicContentBlock {
+	var blocks []*anthropicContentBlock
+	for msgIdx := range messages {
+		content := messages[msgIdx].Content
+		for blockIdx := range content {
+			blocks = append(blocks, &messages[msgIdx].Content[blockIdx])
+		}
+	}
+	return blocks
+}
+
+func convertAnthropicMessages(msgs []Message) []anthropicMessage {
+	out := make([]anthropicMessage, 0, len(msgs))
+	for _, msg := range msgs {
+		if len(msg.Blocks) == 0 {
+			continue
+		}
+		blocks := make([]anthropicContentBlock, 0, len(msg.Blocks))
+		for _, b := range msg.Blocks {
+			blocks = append(blocks, convertAnthropicBlock(b))
+		}
+		role := string(msg.Role)
+		// Merge adjacent messages sharing the same role (e.g. tool_results followed by steering/follow-up)
+		// because Anthropic Messages API requires strictly alternating user/assistant turns.
+		if n := len(out); n > 0 && out[n-1].Role == role {
+			out[n-1].Content = append(out[n-1].Content, blocks...)
+			continue
+		}
+		out = append(out, anthropicMessage{
+			Role:    role,
+			Content: blocks,
+		})
+	}
+	return out
+}
+
+func convertAnthropicBlock(b Block) anthropicContentBlock {
+	var cacheControl *anthropicCacheControl
+	if b.CacheBreakpoint {
+		cacheControl = &anthropicCacheControl{Type: "ephemeral"}
+	}
+	switch b.Kind {
+	case BlockToolCall:
+		return anthropicContentBlock{
+			Type:         "tool_use",
+			ID:           b.ID,
+			Name:         b.Name,
+			Input:        rawJSONOrEmptyObj(b.Input),
+			CacheControl: cacheControl,
+		}
+	case BlockToolResult:
+		return anthropicContentBlock{
+			Type:         "tool_result",
+			ToolUseID:    b.ToolUseID,
+			Content:      b.Text,
+			IsError:      b.IsError,
+			CacheControl: cacheControl,
+		}
+	default:
+		return anthropicContentBlock{
+			Type:         "text",
+			Text:         b.Text,
+			CacheControl: cacheControl,
+		}
+	}
+}
+
+func rawJSONOrEmptyObj(raw json.RawMessage) json.RawMessage {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return json.RawMessage("{}")
+	}
+	return raw
+}
+
+type anthropicPendingBlock struct {
+	kind  BlockKind
+	id    string
+	name  string
+	text  strings.Builder
+	input strings.Builder
+	done  bool
+}
+
+type anthropicStreamState struct {
+	onEvent    func(StreamEvent)
+	blocks     map[int]*anthropicPendingBlock
+	finalized  map[int]Block
+	stopReason string
+	usage      Usage
+}
+
+func newAnthropicStreamState(onEvent func(StreamEvent)) *anthropicStreamState {
+	return &anthropicStreamState{
+		onEvent:   onEvent,
+		blocks:    make(map[int]*anthropicPendingBlock),
+		finalized: make(map[int]Block),
+	}
+}
+
+func (s *anthropicStreamState) consumeEvent(ev sseEvent) error {
+	if ev.Data == "" {
+		return nil
+	}
+
+	switch ev.Event {
+	case "message_start":
+		return s.onMessageStart(ev.Data)
+	case "content_block_start":
+		return s.onBlockStart(ev.Data)
+	case "content_block_delta":
+		return s.onBlockDelta(ev.Data)
+	case "content_block_stop":
+		return s.onBlockStop(ev.Data)
+	case "message_delta":
+		return s.onMessageDelta(ev.Data)
+	case "error":
+		return parseAnthropicStreamError(ev.Data)
+	default:
+		return nil
+	}
+}
+
+func (s *anthropicStreamState) onMessageStart(rawJSON string) error {
+	var msg struct {
+		Message struct {
+			Usage struct {
+				InputTokens              int64 `json:"input_tokens"`
+				CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+				OutputTokens             int64 `json:"output_tokens"`
+			} `json:"usage"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &msg); err != nil {
+		return fmt.Errorf("decode anthropic message_start: %w", err)
+	}
+	u := msg.Message.Usage
+	s.usage.InputTokens = u.InputTokens
+	s.usage.CacheReadTokens = u.CacheReadInputTokens
+	s.usage.CacheWriteTokens = u.CacheCreationInputTokens
+	s.usage.OutputTokens = u.OutputTokens
+	return nil
+}
+
+func (s *anthropicStreamState) onBlockStart(rawJSON string) error {
+	var ev struct {
+		Index        int `json:"index"`
+		ContentBlock struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+			Name string `json:"name"`
+			Text string `json:"text"`
+		} `json:"content_block"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &ev); err != nil {
+		return fmt.Errorf("decode anthropic content_block_start: %w", err)
+	}
+
+	pb := &anthropicPendingBlock{}
+	switch ev.ContentBlock.Type {
+	case "tool_use":
+		pb.kind = BlockToolCall
+		pb.id = ev.ContentBlock.ID
+		pb.name = ev.ContentBlock.Name
+	default:
+		pb.kind = BlockText
+		if ev.ContentBlock.Text != "" {
+			pb.text.WriteString(ev.ContentBlock.Text)
+		}
+	}
+	s.blocks[ev.Index] = pb
+	return nil
+}
+
+func (s *anthropicStreamState) onBlockDelta(rawJSON string) error {
+	var ev struct {
+		Index int `json:"index"`
+		Delta struct {
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			PartialJSON string `json:"partial_json"`
+		} `json:"delta"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &ev); err != nil {
+		return fmt.Errorf("decode anthropic content_block_delta: %w", err)
+	}
+
+	pb, ok := s.blocks[ev.Index]
+	if !ok {
+		return nil
+	}
+	switch ev.Delta.Type {
+	case "text_delta":
+		pb.text.WriteString(ev.Delta.Text)
+		if s.onEvent != nil && ev.Delta.Text != "" {
+			s.onEvent(StreamEvent{Kind: StreamTextDelta, Text: ev.Delta.Text})
+		}
+	case "input_json_delta":
+		pb.input.WriteString(ev.Delta.PartialJSON)
+	}
+	return nil
+}
+
+func (s *anthropicStreamState) onBlockStop(rawJSON string) error {
+	var ev struct {
+		Index int `json:"index"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &ev); err != nil {
+		return fmt.Errorf("decode anthropic content_block_stop: %w", err)
+	}
+	if pb, ok := s.blocks[ev.Index]; ok {
+		s.finalizeBlock(ev.Index, pb)
+	}
+	return nil
+}
+
+func (s *anthropicStreamState) finalizeBlock(idx int, pb *anthropicPendingBlock) {
+	if pb.done {
+		return
+	}
+	pb.done = true
+	if pb.kind == BlockToolCall {
+		raw := strings.TrimSpace(pb.input.String())
+		if raw == "" {
+			raw = "{}"
+		}
+		s.finalized[idx] = Block{
+			Kind:  BlockToolCall,
+			ID:    pb.id,
+			Name:  pb.name,
+			Input: json.RawMessage(raw),
+		}
+		return
+	}
+	s.finalized[idx] = Block{
+		Kind: BlockText,
+		Text: pb.text.String(),
+	}
+}
+
+func (s *anthropicStreamState) onMessageDelta(rawJSON string) error {
+	var ev struct {
+		Delta struct {
+			StopReason string `json:"stop_reason"`
+		} `json:"delta"`
+		Usage struct {
+			OutputTokens int64 `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &ev); err != nil {
+		return fmt.Errorf("decode anthropic message_delta: %w", err)
+	}
+	if ev.Delta.StopReason != "" {
+		s.stopReason = ev.Delta.StopReason
+	}
+	if ev.Usage.OutputTokens > 0 {
+		s.usage.OutputTokens = ev.Usage.OutputTokens
+	}
+	return nil
+}
+
+func parseAnthropicStreamError(rawJSON string) error {
+	var ev struct {
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &ev); err != nil {
+		return fmt.Errorf("anthropic stream error: %s", scrub.ScrubText(rawJSON))
+	}
+	msg := scrub.ScrubText(ev.Error.Message)
+	if ev.Error.Type != "" {
+		return fmt.Errorf("anthropic stream error (%s): %s", ev.Error.Type, msg)
+	}
+	return fmt.Errorf("anthropic stream error: %s", msg)
+}
+
+func (s *anthropicStreamState) finalize() Response {
+	indices := make([]int, 0, len(s.blocks))
+	for idx, pb := range s.blocks {
+		if !pb.done {
+			s.finalizeBlock(idx, pb)
+		}
+		indices = append(indices, idx)
+	}
+	slices.Sort(indices)
+
+	blocks := make([]Block, 0, len(indices))
+	for _, idx := range indices {
+		blocks = append(blocks, s.finalized[idx])
+	}
+	return Response{
+		Message: Message{
+			Role:   RoleAssistant,
+			Blocks: blocks,
+		},
+		StopReason: s.stopReason,
+		Usage:      s.usage,
+	}
+}

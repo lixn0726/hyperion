@@ -1,0 +1,131 @@
+# hydrion
+
+零外部依赖的 Code-First Agent Harness（Go 标准库 + 可插拔 `Sandbox` + 宿主 Capability Proxy + 多维 Extension 接缝 + 双槽渐进衰减上下文压缩 + 可回放 v2 Executable Trace）。
+
+## 核心设计
+
+1. **Code-First 精简静态工具集（`tool_exec.go` / `edit_tool.go` / `search_tool.go`）**：模型面对确定性的内建工具定义（`run_code` 沙箱脚本执行、`edit_file` 工作区多 hunk 原子精确替换并返回 unified diff、`search_history` 跨已衰减分段、归档消息与 `steps/*.out.txt` 的 BM25 + 短语检索及 `O(L)` 滑窗摘要提取），跨轮次保持 Prompt Cache 前缀稳定。
+2. **可插拔 `Sandbox` 与多语言 Runtime Prelude（`sandbox.go` / `sandbox_bun.go` / `runtime_prelude.go`）**：执行环境与宿主能力解耦；`ExecRequest.PreludeCode` 由具体沙箱按原生机制注入（默认 `LocalBunSandbox` 自动挂载 `editFile` 精确编辑助手并映射至 `--preload`，关闭后拦截返回 `ErrSandboxClosed`），支持 `RuntimePreludeContributor` 按语言扩展运行时助手及 `WithCloseHooks` 关闭钩子。
+3. **Extension 能力接缝与双槽渐进衰减上下文管理（`extension.go` / `extension_hooks.go` / `compaction.go` / `context_projection.go` / `decay.go`）**：`Session.messages` 保留带单调 `Seq` 的只读历史事实，扩展按注册序确定性执行；内建 `ContextManager` 采用 `m[0]` 衰减基线（带缓存断点）+ `m[1]` 增量 `P1` 分段的双槽投影（`PassSteadyHit` / `PassSoftDelta` / `PassHardFold`），配合零分配二分预算压力求解器（`SolveBudgetPressure`）按重要度与年龄将不可变 `Compartment` 在 `P1..P5` 间连续衰减，支持独立 Historian 模型路由、增量缓存 `TraceSearchCache`、零 LLM 硬折叠与交互式 `/compact`（`cmd/hydrion/compact.go`）。
+4. **Capability Proxy、动态挂载与权限审批（`bridge.go` / `workspace_caps.go` / `sdkgen.go` / `mcp_client.go` / `mcp_transport.go`）**：外部 stdio MCP 服务（支持分页 `tools/list` 与自定义 `cwd`）与工作区能力经 `globalThis.host` 暴露给沙箱，密钥严格留在宿主进程；支持运行时动态注册能力、中间件拦截与写操作人工审批。
+5. **v2 Executable Trace 单一真相源与实时观测（`trace.go` / `trace_loader.go` / `trace_format.go` / `trace_index.go` / `inspect.go` / `inspect_reconstruct.go`）**：默认按工作区分桶落盘至 `~/.hydrion/traces/--<cwd>--/<session_id>/`，原子持久化 `prompt.json`、`summary.json`、可独立 `bun run` 的 `steps/NNN_*.ts`、脱敏输出 `steps/NNN_*.out.txt` 与 `version: 2`（含 `seq`、`compartment` 与 `compaction`）的 `trace.jsonl`；支持 O(1) 尾部快速校验与崩溃恢复、`TraceObserver` 锁外实时扇出，以及经 `EvalSymlinks` 严格路径禁锢的 `-inspect` / `-inspect-full` 请求重建。
+
+## 观测与设计沉淀
+
+- [2026-11-24 Code-Only 实测观测报告](docs/code-observation-report-2026-11-24.md)
+- [Harness 设计演进日志（踩坑 / 否决 / 采纳清单）](docs/harness-design-journal.md)
+- [2026-11-27 Outcome Engineering 调研报告（概念考证 × hydrion 架构对照 × 优先级建议）](docs/outcome-engineering-research-2026-11-27.md)
+- [2026-11-27 Magic Context 源码设计调研（pi/magic-context × hydrion 借鉴评估）](docs/magic-context-design-research-2026-11-27.md)
+- [2026-11-27 Extension 系统评审记录](docs/extension-system-review-2026-11-27.md)
+
+## 目录结构
+
+```text
+hydrion/
+├── go.mod                      # module hydrion（仅依赖 Go 标准库）
+├── cmd/hydrion/                # 终端 CLI / REPL 入口与交互子命令
+│   ├── main.go                 # 参数解析、模型/MCP 装配与单次/续聊会话启动
+│   ├── repl.go                 # 交互式 REPL、表驱动斜杠命令分发与流式事件渲染
+│   ├── compact.go              # /compact 手动上下文压缩命令与终端回显
+│   ├── inspect.go              # -inspect / -inspect-full 会话审计渲染器
+│   ├── sessions.go             # -list-sessions / -continue / -resume 会话定位
+│   ├── approval.go             # 终端交互式写操作审批器
+│   └── localcfg.go             # 本机模型与凭证自动发现
+├── internal/scrub/
+│   └── scrub.go                # 子进程环境变量白名单清洗、内建与自定义正则密钥脱敏
+├── model/
+│   ├── types.go                # Client 接口、Request / Response / Usage / StreamEvent 模型契约
+│   ├── sse.go                  # SSE 帧解析器与结构化 HTTPStatusError（含 Retry-After）
+│   ├── middleware.go           # Middleware / WrapClient 与零流式泄漏 WithRetry 重试装饰器
+│   ├── anthropic.go            # Anthropic Messages SSE 客户端（自动 Prompt Cache 断点）
+│   ├── openai.go               # OpenAI Chat Completions SSE 客户端
+│   └── openai_responses.go     # OpenAI Responses SSE 客户端
+├── session.go                  # Session 构造、ResumeSession 水合、并发安全 Stats 与生命周期控制
+├── loop.go                     # Session.RunTurn 双层循环、AddEventSink 事件扇出与消息快照修剪
+├── tool_exec.go                # 内建/扩展工具分发、ToolCallInterceptor 中间件与 1:1 tool_result 补全
+├── edit_tool.go                # edit_file 多 hunk 原子精确替换与工作区边界校验
+├── diff.go                     # 有界线性回退 Myers 差分与紧凑 unified diff 生成
+├── search_tool.go              # search_history BM25 + 短语检索、O(L) 滑窗摘录与 TraceSearchCache
+├── extension.go                # 核心 Extension / ToolExecutor 契约、OutboundCall 与 ExtensionRegistry
+├── extension_hooks.go          # 可选扩展能力接缝（Prompt / RuntimePrelude / Turn / ToolCall 钩子）
+├── compaction.go               # ContextManager 双槽压缩编排、Historian 路由与 Compartment 持久化
+├── context_projection.go       # 纯函数水位判定、安全工具对切分、自定义分词估算与外发消息投影
+├── decay.go                    # Compartment 多分辨率 P1..P5 零分配预算压力求解与确定性衰减渲染
+├── turn_queue.go               # 并发安全的 mid-turn Steer 与 FollowUp 队列
+├── sandbox.go                  # Sandbox 抽象契约、ErrSandboxClosed 与 WithCloseHooks 关闭扩展点
+├── sandbox_bun.go              # LocalBunSandbox 默认实现（内容寻址 --preload 与关闭防泄漏）
+├── runtime_prelude.go          # BuildRuntimePrelude 与内建/扩展沙箱辅助函数（如 TS/JS editFile）
+├── bridge.go                   # HostBridge 本地回环 RPC、单步令牌、动态能力注册与中间件链
+├── workspace_caps.go           # WorkspaceCapabilities 与防符号链接逃逸的工作区路径约束
+├── sdkgen.go                   # 自动生成 TypeScript declare const host 与预加载代理脚本
+├── mcp_client.go               # MCPServerConfig 解析、ConnectMCPStdio 与分页 tools/list 发现
+├── mcp_transport.go            # 标准库 stdio JSON-RPC 2.0 帧传输、并发请求复用与子进程回收
+├── prompt.go                   # Cache-Safe 静态 BuildSystemPrompt 与首轮 BuildSessionEnvBlock
+├── trace.go                    # TraceWriter v2 惰性落盘与 TraceObserver 锁外实时观测扇出
+├── trace_loader.go             # LoadTrace、O(1) 尾部快速校验 sanitizeTraceTail 与 v2 历史重建
+├── trace_format.go             # JSONL 事件结构、FormatToolResult / FormatCompactionCheckpoint 与脱敏
+├── trace_index.go              # 工作区分桶映射、原子 summary.json 写入与会话索引检索
+├── inspect.go                  # InspectTrace、PromptSnapshot / LLMCallSnapshot 与时间线解码
+└── inspect_reconstruct.go      # 外发 LLM 请求完整重建与 EvalSymlinks 严格禁锢的产物读取
+```
+
+## Extension Points & Pluggability（扩展接缝参考）
+
+### 1. Session & Extension Capabilities（`extension.go` / `extension_hooks.go` / `session.go` / `loop.go`）
+
+核心 `Extension` 保持最小签名，可选能力接口由 `ExtensionRegistry` 按注册序在锁外确定性调度（可通过 `Config.Extensions` 静态传入，或经 `(*Session).Extensions().Register` / `Unregister` 动态挂载）：
+
+- **`Extension`**：`Name() string`、`Tools() []model.ToolDef`、`BeforeModelCall(ctx context.Context, call *OutboundCall) error`、`AfterModelCall(ctx context.Context, resp model.Response, observedAt time.Time) error`、`Close(ctx context.Context) error`（`Session.Close` 按 LIFO 逆序回收）。
+- **`ToolExecutor`**：`ExecuteTool(ctx context.Context, call model.Block) (model.Block, error)` —— 执行 `Extension.Tools()` 声明的自定义工具，输出自动归一化并脱敏。
+- **`PromptContributor`**：`SystemPromptSection() string` 与 `SessionEnvSection(workDir string) string` —— 分别向静态系统前缀（`BuildSystemPromptWithSections`）与首轮 `<session_env>`（`BuildSessionEnvBlockWithSections`，位于 `</session_env>` 之前）注入确定性段落，不破坏跨轮次及 `ResumeSession` 的 Prompt Cache 命中。
+- **`RuntimePreludeContributor`**：`RuntimePrelude(language string) (code string, typeDecls string)` —— 按沙箱语言向 `BuildRuntimePrelude` 注入沙箱内辅助代码及类型声明（同步写入 `PromptSnapshot.RuntimeDecls` 与系统提示词）。
+- **`TurnLifecycleHook`**：`BeforeTurn(ctx context.Context, turn int, prompt *string) error`（在记录用户消息前展开斜杠宏或拒绝非法输入，自动校验改写后非空并保护首轮 `<session_env>` 注入）与 `AfterTurn(ctx context.Context, res TurnResult, turnErr error)`（每轮退出时触发一次）。
+- **`ToolCallInterceptor`**：`BeforeToolCall(ctx context.Context, turn, step int, call *model.Block) (*model.Block, error)`（统一拦截内建 `run_code` / `edit_file` / `search_history` 与扩展工具；返回非 `nil` `*model.Block` 直接短路执行，返回 `error` 在 `ctx.Err() != nil` 时中止批次否则转为 `IsError: true` 的 `BlockToolResult`，严格维持 1:1 `tool_call <-> tool_result` 配对）与 `AfterToolCall(ctx context.Context, turn, step int, call model.Block, result *model.Block)`。
+- **实时事件流与并发安全状态读取**：`Config.EventSinks`（`[]func(Event)`）与 `(*Session).AddEventSink(sink func(Event)) func()` 支持多路订阅及回调内安全重入退订；`(*Session).Stats() SessionStats`（及 `TotalUsage` / `TurnCount` / `StepCount` / `MessageCount` / `PromptSnapshot`）在 `RunTurn` 运行期间可跨 goroutine 无竞态轮询。
+
+### 2. Context & Compaction（`compaction.go` / `context_projection.go` / `decay.go`）
+
+`Config.Context`（`ContextPolicy`）提供零破坏性的压缩路由与度量扩展字段：
+
+- **独立 Historian 摘要模型路由**：`ContextPolicy.SummaryClient`（`model.Client`）、`ContextPolicy.SummaryModel`（`string`）、`ContextPolicy.SummaryReasoningEffort`（`string`）可将分段摘要卸载至轻量/低延迟模型，不污染主会话模型与推理强度。
+- **自定义分词与分段观测**：`ContextPolicy.TokenEstimator`（`func(text string) int64`）替换默认字节估算并接入水位判定与预算求解；`ContextPolicy.CompartmentObserver`（`func(Compartment)`）在每次生成不可变 `Compartment` 时接收深拷贝通知。
+
+### 3. Trace & Observability（`trace.go`）
+
+- **`TraceObserver` 与实时订阅**：`type TraceObserver func(TraceObservation)` 配合 `(*TraceWriter).AddObserver(obs TraceObserver) (unsubscribe func())`，每当 `trace.jsonl` 追加事件时在 `TraceWriter` 内部锁外推送带独立拷贝 `RawJSON` 的 `TraceObservation`，便于对接 WebSocket、OpenTelemetry 或外部存储而无死锁风险。
+
+### 4. HostBridge, MCP & Sandbox（`bridge.go` / `mcp_client.go` / `sandbox.go`）
+
+- **`HostBridge` 动态能力与中间件**：`(*HostBridge).RegisterCapability(capDef Capability) error` 支持运行期动态挂载宿主能力（深拷贝 `InputSchema`）；`type CapabilityMiddleware func(ctx context.Context, meta ApprovalRequest, next func(context.Context, json.RawMessage) (any, error)) (any, error)` 与 `(*HostBridge).UseMiddleware(mw CapabilityMiddleware)` 在锁外包裹授权后的能力执行链。
+- **MCP 配置扩展**：`MCPServerConfig.Dir`（JSON 字段 `"cwd,omitempty"`）指定子进程工作目录，`ConnectMCPStdio` 自动处理带循环保护的多页 `tools/list` 游标分页。
+- **自定义 `Sandbox`**：实现 `Sandbox` 接口（`Spec() SandboxSpec`、`Exec(ctx context.Context, req ExecRequest, onChunk func(StreamChunk)) (ExecResult, error)`、`Close(ctx context.Context) error`）即可替换为容器、Seatbelt 或远端执行器，并通过 `Config.OnSandboxClose` / `WithCloseHooks` 绑定生命周期回收逻辑。
+
+### 5. Model Transport & Secret Scrubbing（`model/middleware.go` / `model/sse.go` / `internal/scrub/scrub.go`）
+
+- **`model.Client` 装饰器链与安全重试**：`model.Middleware`（`func(Client) Client`）与 `model.WrapClient(base Client, middlewares ...Middleware) Client` 组合横切逻辑；`model.WithRetry(policy model.RetryPolicy) model.Middleware` 识别 `*model.HTTPStatusError`（含 `StatusCode` 与解析后的 `RetryAfter`）及连接前传输错误，**仅在尚未向外发射任何 `StreamEvent` 增量时**执行退避重试，杜绝流式输出重复拼接。
+- **自定义脱敏规则**：`scrub.RegisterPattern(re *regexp.Regexp, replacement string)`（并发安全）可在内建凭证规则（Bearer、`sk-ant-`、`sk-`、`gh*`、`hbr_`、`AIza`、`xox[baprs]-` 等）之上追加团队私有密钥脱敏模式，全局生效于工具结果与落盘 Trace。
+
+## 快速开始
+
+```bash
+cd ~/FelixProjects/hydrion
+
+# 1. 查看本机自动发现的模型（读取 ~/.pi/agent/models.json 与 ~/.codex/）
+go run ./cmd/hydrion -list-models
+
+# 2. 交互式 REPL（实时显示每步生成的源码与输出，支持 /compact、/prompt、/inspect [full]、/usage、/sessions、/quit）
+go run ./cmd/hydrion
+
+# 3. 单次执行（默认挂载 host.workspace.*；加 -no-workspace-caps 可切为纯 code-only 模式）
+go run ./cmd/hydrion -p "读取当前目录的 go.mod 并统计所有 .go 文件行数"
+go run ./cmd/hydrion -no-workspace-caps -p "读取当前目录的 go.mod 并统计所有 .go 文件行数"
+
+# 4. 跨重启续聊与历史审计
+go run ./cmd/hydrion -list-sessions
+go run ./cmd/hydrion -continue
+go run ./cmd/hydrion -inspect latest
+go run ./cmd/hydrion -inspect latest -inspect-full
+
+# 5. 挂载外部 stdio MCP Server（或通过 -mcp-config 指定 mcpServers JSON）
+go run ./cmd/hydrion -mcp 'fs=npx -y @modelcontextprotocol/server-filesystem .'
+```

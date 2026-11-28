@@ -1,0 +1,461 @@
+// tool_exec.go dispatches model tool batches while preserving the 1:1 tool_call <-> tool_result protocol invariant:
+//   - executeToolBatch: runs steering/ctx checks, dispatches ToolCallInterceptor middleware, and forward-completes 1:1 tool_results.
+//   - executeRunCodeCall: write-before-run trace scripts, per-step HostBridge token lifecycle, and step artifact registration.
+//   - executeEditFileCall / executeSearchHistoryCall / extension tools: workspace-confined edits, archived history search, and custom extensions.
+package hydrion
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"hydrion/internal/scrub"
+	"hydrion/model"
+)
+
+const (
+	defaultExecTimeoutSecs = 60
+	maxExecTimeoutSecs     = 300
+	runCodeToolName        = "run_code"
+)
+
+type runCodeArgs struct {
+	Intent     string `json:"intent"`
+	Code       string `json:"code"`
+	TimeoutSec int    `json:"timeout_sec,omitempty"`
+}
+
+// RunCodeToolDef returns the static schema definition for the sandbox code execution tool.
+// Requiring intent preserves "why + what" auditability in step headers and trace.jsonl even without model CoT.
+func RunCodeToolDef() model.ToolDef {
+	return model.ToolDef{
+		Name: runCodeToolName,
+		Description: "Execute a self-contained code step in the sandbox. " +
+			"Use this for reading files, running checks, calling host SDKs, and making edits.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"intent": map[string]any{
+					"type":        "string",
+					"description": "Sharp one-sentence statement of why this step runs and what it expects to observe or change.",
+				},
+				"code": map[string]any{
+					"type":        "string",
+					"description": "Self-contained source code to execute in the sandbox.",
+				},
+				"timeout_sec": map[string]any{
+					"type":        "integer",
+					"description": "Optional execution timeout in seconds (1-300; default 60).",
+				},
+			},
+			"required": []string{"intent", "code"},
+		},
+	}
+}
+
+func (s *Session) executeToolBatch(
+	ctx context.Context,
+	turn int,
+	calls []model.Block,
+	turnSteps *int,
+	onEvent func(Event),
+) ([]model.Block, error) {
+	results := make([]model.Block, 0, len(calls))
+	for i, call := range calls {
+		if err := ctx.Err(); err != nil {
+			for _, rem := range calls[i:] {
+				results = append(results, toolErrBlock(rem.ID, formatAbortedToolMsg(rem.Name, err)))
+			}
+			return results, err
+		}
+		if s.queue.hasSteering() {
+			// Peek without draining so runInnerLoop appends steering user messages after tool_results.
+			for _, rem := range calls[i:] {
+				results = append(results, toolErrBlock(rem.ID, formatSkippedForSteeringMsg(rem.Name)))
+			}
+			return results, nil
+		}
+
+		*turnSteps++
+		blk, err := s.executeInterceptedToolCall(ctx, turn, call, onEvent)
+		if err != nil {
+			for _, rem := range calls[i:] {
+				results = append(results, toolErrBlock(rem.ID, formatAbortedToolMsg(rem.Name, err)))
+			}
+			return results, err
+		}
+		results = append(results, blk)
+	}
+	return results, nil
+}
+
+func (s *Session) executeInterceptedToolCall(
+	ctx context.Context,
+	turn int,
+	call model.Block,
+	onEvent func(Event),
+) (model.Block, error) {
+	origID := call.ID
+	workingCall := cloneBlock(call)
+	candidateStep := s.StepCount() + 1
+
+	shortCircuit, hookErr := s.extensions.BeforeToolCall(ctx, turn, candidateStep, &workingCall)
+	workingCall.ID = origID
+	if hookErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return model.Block{}, ctxErr
+		}
+		errResult := toolErrBlock(origID, scrub.ScrubText(hookErr.Error()))
+		s.extensions.AfterToolCall(ctx, turn, candidateStep, workingCall, &errResult)
+		return normalizeToolResultBlock(origID, errResult), nil
+	}
+	if shortCircuit != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return model.Block{}, ctxErr
+		}
+		shortResult := normalizeToolResultBlock(origID, *shortCircuit)
+		s.extensions.AfterToolCall(ctx, turn, candidateStep, workingCall, &shortResult)
+		return normalizeToolResultBlock(origID, shortResult), nil
+	}
+
+	blk, err := s.executeToolCall(ctx, turn, workingCall, onEvent)
+	if err != nil {
+		return model.Block{}, err
+	}
+	observedStep := max(candidateStep, s.StepCount())
+	blk = normalizeToolResultBlock(origID, blk)
+	s.extensions.AfterToolCall(ctx, turn, observedStep, workingCall, &blk)
+	return normalizeToolResultBlock(origID, blk), nil
+}
+
+func (s *Session) executeToolCall(ctx context.Context, turn int, call model.Block, onEvent func(Event)) (model.Block, error) {
+	switch call.Name {
+	case runCodeToolName:
+		return s.executeRunCodeCall(ctx, turn, call, onEvent)
+	case editFileToolName:
+		return s.executeEditFileCall(ctx, turn, call, onEvent)
+	case searchHistoryToolName:
+		return s.executeSearchHistoryCall(ctx, call)
+	default:
+		return s.executeExtensionOrUnknownTool(ctx, call)
+	}
+}
+
+func (s *Session) executeExtensionOrUnknownTool(ctx context.Context, call model.Block) (model.Block, error) {
+	if s.extensions != nil {
+		blk, matched, err := s.extensions.ExecuteTool(ctx, call)
+		if matched {
+			return s.finalizeExtensionToolResult(ctx, call.ID, blk, err)
+		}
+	}
+	toolNames := availableToolNames(s.activeTools())
+	return toolErrBlock(call.ID, fmt.Sprintf("unknown tool %q; available tools: %s", call.Name, strings.Join(toolNames, ", "))), nil
+}
+
+func (s *Session) finalizeExtensionToolResult(ctx context.Context, toolUseID string, blk model.Block, err error) (model.Block, error) {
+	s.incrementStep()
+	if err == nil {
+		return normalizeToolResultBlock(toolUseID, blk), nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return model.Block{}, ctxErr
+	}
+	return toolErrBlock(toolUseID, scrub.ScrubText(err.Error())), nil
+}
+
+func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.Block, onEvent func(Event)) (model.Block, error) {
+	var args runCodeArgs
+	if err := json.Unmarshal(call.Input, &args); err != nil {
+		return toolErrBlock(call.ID, fmt.Sprintf("invalid %s JSON arguments: %v", runCodeToolName, err)), nil
+	}
+	if strings.TrimSpace(args.Intent) == "" {
+		return toolErrBlock(call.ID, "missing required argument: intent"), nil
+	}
+	if strings.TrimSpace(args.Code) == "" {
+		return toolErrBlock(call.ID, "missing required argument: code"), nil
+	}
+
+	step := s.incrementStep()
+	timeout := resolveStepTimeout(args.TimeoutSec)
+
+	// Persist steps/NNN_<slug>.ts before running so timeouts or crashes still leave an auditable script.
+	scriptPath, outPath, relScript, err := s.trace.PrepareStepScript(turn, step, args.Intent, args.Code)
+	if err != nil {
+		return model.Block{}, err
+	}
+
+	s.emitEvent(onEvent, Event{
+		Kind:       EventStepStart,
+		Turn:       turn,
+		Step:       step,
+		Intent:     args.Intent,
+		Code:       args.Code,
+		ScriptPath: scriptPath,
+	})
+
+	// Pass PreludeCode even when HostBridge is nil so local runtime helpers like editFile stay available.
+	execReq := ExecRequest{
+		StepID:      fmt.Sprintf("%03d", step),
+		Intent:      args.Intent,
+		Code:        args.Code,
+		WorkDir:     s.cfg.WorkDir,
+		ScriptPath:  scriptPath,
+		PreludeCode: s.prelude.Code,
+		Timeout:     timeout,
+	}
+	if s.bridge != nil {
+		token, revoke := s.bridge.IssueStepToken(turn, step)
+		unbind := s.bindBridgeStepCallbacks(turn, step, onEvent)
+		defer unbind()
+		defer revoke()
+		execReq.BridgeAddr = s.bridge.Addr()
+		execReq.BridgeAuth = token
+	}
+
+	res, err := s.sandbox.Exec(ctx, execReq, func(ch StreamChunk) {
+		s.emitEvent(onEvent, Event{
+			Kind:   EventStepChunk,
+			Turn:   turn,
+			Step:   step,
+			Stream: ch.Stream,
+			Text:   ch.Text,
+		})
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return model.Block{}, ctx.Err()
+		}
+		return toolErrBlock(call.ID, fmt.Sprintf("sandbox execution failed: %s", scrub.ScrubText(err.Error()))), nil
+	}
+	if res.ScriptPath == "" && relScript != "" {
+		res.ScriptPath = relScript
+	}
+	_ = s.trace.RecordCallStepResult(call.ID, turn, step, args.Intent, relScript, outPath, res)
+	if outPath != "" && s.contextMgr != nil {
+		relOut := filepath.ToSlash(filepath.Join("steps", filepath.Base(outPath)))
+		outputBytes := len(scrub.ScrubText(res.Stdout)) + len(scrub.ScrubText(res.Stderr))
+		s.contextMgr.RegisterToolArtifact(call.ID, ArchivedOutputRef{
+			OutFile:   relOut,
+			ByteCount: outputBytes,
+		})
+	}
+
+	resCopy := res
+	s.emitEvent(onEvent, Event{
+		Kind:       EventStepEnd,
+		Turn:       turn,
+		Step:       step,
+		Intent:     args.Intent,
+		ScriptPath: scriptPath,
+		Result:     &resCopy,
+	})
+
+	return model.Block{
+		Kind:      model.BlockToolResult,
+		ToolUseID: call.ID,
+		Text:      FormatToolResult(res, outPath),
+		IsError:   res.ExitCode != 0 || res.TimedOut,
+	}, nil
+}
+
+func (s *Session) executeEditFileCall(ctx context.Context, turn int, call model.Block, onEvent func(Event)) (model.Block, error) {
+	var args editFileArgs
+	if err := json.Unmarshal(call.Input, &args); err != nil {
+		return toolErrBlock(call.ID, fmt.Sprintf("invalid %s JSON arguments: %v", editFileToolName, err)), nil
+	}
+	if strings.TrimSpace(args.Path) == "" {
+		return toolErrBlock(call.ID, "missing required argument: path"), nil
+	}
+	if len(args.Edits) == 0 {
+		return toolErrBlock(call.ID, "missing required argument: edits"), nil
+	}
+
+	step := s.incrementStep()
+
+	var (
+		applied AppliedFileEdit
+		execErr error
+	)
+	if s.bridge != nil {
+		unbind := s.bindBridgeStepCallbacks(turn, step, onEvent)
+		defer unbind()
+		rawResult, authErr := s.bridge.RunAuthorizedTool(ctx, turn, step, "workspace.edit_file", RiskMutating, call.Input, func(context.Context) (any, error) {
+			return ApplyAtomicFileEdits(s.cfg.WorkDir, args.Path, args.Edits)
+		})
+		execErr = authErr
+		if authErr == nil {
+			applied, _ = rawResult.(AppliedFileEdit)
+		}
+	} else {
+		applied, execErr = ApplyAtomicFileEdits(s.cfg.WorkDir, args.Path, args.Edits)
+	}
+
+	if execErr != nil {
+		if ctx.Err() != nil {
+			return model.Block{}, ctx.Err()
+		}
+		return toolErrBlock(call.ID, scrub.ScrubText(execErr.Error())), nil
+	}
+
+	return model.Block{
+		Kind:      model.BlockToolResult,
+		ToolUseID: call.ID,
+		Text:      scrub.ScrubText(formatAppliedEditResult(applied)),
+		IsError:   false,
+	}, nil
+}
+
+func (s *Session) executeSearchHistoryCall(ctx context.Context, call model.Block) (model.Block, error) {
+	var args searchHistoryArgs
+	if err := json.Unmarshal(call.Input, &args); err != nil {
+		return toolErrBlock(call.ID, fmt.Sprintf("invalid %s JSON arguments: %v", searchHistoryToolName, err)), nil
+	}
+	if strings.TrimSpace(args.Query) == "" {
+		return toolErrBlock(call.ID, "missing required argument: query"), nil
+	}
+
+	s.incrementStep()
+	var input HistorySearchInput
+	if s.contextMgr != nil {
+		input = s.contextMgr.BuildHistorySearchInput(
+			args.Query,
+			args.Limit,
+			s.TraceFile(),
+			s.TraceDir(),
+			s.snapshotMessages(),
+			s.snapshotArchivedMessages(),
+		)
+	} else {
+		input = HistorySearchInput{
+			Query:     args.Query,
+			Limit:     args.Limit,
+			TraceFile: s.TraceFile(),
+			TraceDir:  s.TraceDir(),
+		}
+	}
+
+	hits, err := SearchSessionHistory(input)
+	if err != nil {
+		if ctx.Err() != nil {
+			return model.Block{}, ctx.Err()
+		}
+		return toolErrBlock(call.ID, scrub.ScrubText(err.Error())), nil
+	}
+	return model.Block{
+		Kind:      model.BlockToolResult,
+		ToolUseID: call.ID,
+		Text:      FormatHistorySearchResults(args.Query, hits),
+		IsError:   false,
+	}, nil
+}
+
+func availableToolNames(defs []model.ToolDef) []string {
+	names := make([]string, 0, len(defs))
+	for _, def := range defs {
+		if strings.TrimSpace(def.Name) != "" {
+			names = append(names, def.Name)
+		}
+	}
+	return names
+}
+
+func (s *Session) bindBridgeStepCallbacks(turn, step int, onEvent func(Event)) func() {
+	if s.bridge == nil {
+		return func() {}
+	}
+	s.bridge.SetOnCall(func(rec HostCallRecord) {
+		_ = s.trace.RecordHostCall(rec)
+		recCopy := rec
+		s.emitEvent(onEvent, Event{
+			Kind:     EventHostCall,
+			Turn:     turn,
+			Step:     step,
+			HostCall: &recCopy,
+		})
+	})
+	return func() {
+		s.bridge.SetOnCall(nil)
+	}
+}
+
+func formatAppliedEditResult(applied AppliedFileEdit) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "path: %s\nedits_applied: %d\nbytes_written: %d", applied.RelPath, applied.EditsApplied, applied.BytesWritten)
+	if strings.TrimSpace(applied.Diff) != "" {
+		b.WriteString("\n\n")
+		b.WriteString(strings.TrimRight(applied.Diff, "\n"))
+	}
+	return b.String()
+}
+
+func resolveStepTimeout(secs int) time.Duration {
+	if secs <= 0 {
+		return defaultExecTimeoutSecs * time.Second
+	}
+	if secs > maxExecTimeoutSecs {
+		secs = maxExecTimeoutSecs
+	}
+	return time.Duration(secs) * time.Second
+}
+
+func extractToolCalls(msg model.Message) []model.Block {
+	var calls []model.Block
+	for _, blk := range msg.Blocks {
+		if blk.Kind == model.BlockToolCall {
+			calls = append(calls, blk)
+		}
+	}
+	return calls
+}
+
+func isTruncatedStopReason(reason string) bool {
+	return reason == "max_tokens" || reason == "length"
+}
+
+func truncatedToolCallResults(calls []model.Block) []model.Block {
+	results := make([]model.Block, 0, len(calls))
+	for _, call := range calls {
+		name := call.Name
+		if name == "" {
+			name = runCodeToolName
+		}
+		results = append(results, toolErrBlock(call.ID, fmt.Sprintf(
+			"tool call %q was not executed: model output hit max_tokens so arguments may be truncated; re-issue a shorter, self-contained step",
+			name,
+		)))
+	}
+	return results
+}
+
+func formatAbortedToolMsg(name string, err error) string {
+	if name == "" {
+		name = runCodeToolName
+	}
+	return fmt.Sprintf("tool call %q aborted before completion: %v", name, err)
+}
+
+func formatSkippedForSteeringMsg(name string) string {
+	if name == "" {
+		name = runCodeToolName
+	}
+	return fmt.Sprintf("tool call %q skipped due to queued user steering message", name)
+}
+
+func normalizeToolResultBlock(toolUseID string, blk model.Block) model.Block {
+	blk.Kind = model.BlockToolResult
+	blk.ToolUseID = toolUseID
+	blk.Text = scrub.ScrubText(blk.Text)
+	return blk
+}
+
+func toolErrBlock(toolUseID, msg string) model.Block {
+	return model.Block{
+		Kind:      model.BlockToolResult,
+		ToolUseID: toolUseID,
+		Text:      msg,
+		IsError:   true,
+	}
+}

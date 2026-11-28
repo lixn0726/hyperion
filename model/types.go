@@ -1,0 +1,120 @@
+// Package model defines the minimal, provider-neutral streaming LLM contract
+// used by the code-first harness, along with native SSE clients for Anthropic
+// Messages and OpenAI-compatible Chat Completions.
+package model
+
+import (
+	"context"
+	"encoding/json"
+)
+
+// Role identifies who authored a conversation message.
+type Role string
+
+const (
+	RoleUser      Role = "user"
+	RoleAssistant Role = "assistant"
+)
+
+// BlockKind distinguishes text, tool calls, and tool results within a message.
+type BlockKind string
+
+const (
+	BlockText       BlockKind = "text"
+	BlockToolCall   BlockKind = "tool_call"
+	BlockToolResult BlockKind = "tool_result"
+)
+
+// Block is one structured part of a Message.
+type Block struct {
+	Kind            BlockKind       `json:"kind"`
+	Text            string          `json:"text,omitempty"`
+	ID              string          `json:"id,omitempty"`
+	Name            string          `json:"name,omitempty"`
+	Input           json.RawMessage `json:"input,omitempty"`
+	ToolUseID       string          `json:"tool_use_id,omitempty"`
+	IsError         bool            `json:"is_error,omitempty"`
+	CacheBreakpoint bool            `json:"cache_breakpoint,omitempty"`
+}
+
+// Message is one turn entry in the conversation history.
+type Message struct {
+	Role   Role    `json:"role"`
+	Blocks []Block `json:"blocks"`
+}
+
+// ToolDef declares a static tool exposed to the model.
+type ToolDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+// Request carries everything needed for one streaming model call.
+// System and Tools should remain byte-identical across turns to preserve prompt caching.
+type Request struct {
+	SessionID       string
+	Model           string
+	System          string
+	Messages        []Message
+	Tools           []ToolDef
+	MaxTokens       int
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+}
+
+// Usage holds normalized token accounting for one or more model responses.
+// InputTokens always excludes cached tokens so callers can compute cache hit ratios uniformly.
+type Usage struct {
+	InputTokens      int64 `json:"input_tokens"`
+	OutputTokens     int64 `json:"output_tokens"`
+	CacheReadTokens  int64 `json:"cache_read_tokens"`
+	CacheWriteTokens int64 `json:"cache_write_tokens"`
+}
+
+// Add accumulates another Usage snapshot into u.
+func (u *Usage) Add(other Usage) {
+	u.InputTokens += other.InputTokens
+	u.OutputTokens += other.OutputTokens
+	u.CacheReadTokens += other.CacheReadTokens
+	u.CacheWriteTokens += other.CacheWriteTokens
+}
+
+// PromptTokens returns total prompt tokens across uncached, cache-read, and cache-write buckets.
+func (u Usage) PromptTokens() int64 {
+	return u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens
+}
+
+// CacheHitRatio returns the fraction of input context served from cache (0..1).
+func (u Usage) CacheHitRatio() float64 {
+	totalInput := u.PromptTokens()
+	if totalInput <= 0 {
+		return 0
+	}
+	return float64(u.CacheReadTokens) / float64(totalInput)
+}
+
+// StreamEventKind identifies incremental callbacks emitted during Stream.
+type StreamEventKind string
+
+const (
+	StreamTextDelta StreamEventKind = "text_delta"
+)
+
+// StreamEvent represents one incremental token/text delta from the model.
+type StreamEvent struct {
+	Kind StreamEventKind
+	Text string
+}
+
+// Response is the finalized result returned once Stream finishes.
+type Response struct {
+	Message    Message
+	StopReason string
+	Usage      Usage
+}
+
+// Client streams a single model turn and returns its finalized message and usage.
+type Client interface {
+	Provider() string
+	Stream(ctx context.Context, req Request, onEvent func(StreamEvent)) (Response, error)
+}

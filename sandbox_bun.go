@@ -1,0 +1,386 @@
+package hydrion
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"hydrion/internal/scrub"
+)
+
+const (
+	defaultBunTimeout = 60 * time.Second
+	bunVersionTimeout = 3 * time.Second
+	maxStreamRetain   = 64 * 1024
+	streamReadChunk   = 4096
+	termGracePeriod   = 2 * time.Second
+)
+
+// LocalBunSandbox executes agent-authored TypeScript snippets using a local Bun runtime.
+type LocalBunSandbox struct {
+	bunBin string
+	spec   SandboxSpec
+
+	mu         sync.Mutex
+	closed     bool
+	preludeDir string
+	preludes   map[[32]byte]string
+
+	closeHooks closeHookList
+	closeOnce  sync.Once
+	closeErr   error
+}
+
+var _ Sandbox = (*LocalBunSandbox)(nil)
+
+// NewLocalBunSandbox locates and verifies the Bun binary and returns an initialized Sandbox.
+func NewLocalBunSandbox(bunBin string) (*LocalBunSandbox, error) {
+	resolved, err := resolveBunBinary(bunBin)
+	if err != nil {
+		return nil, err
+	}
+	ver, err := probeBunVersion(resolved)
+	if err != nil {
+		return nil, err
+	}
+	return &LocalBunSandbox{
+		bunBin: resolved,
+		spec: SandboxSpec{
+			Name:        "local-bun",
+			Language:    "typescript",
+			RuntimeInfo: fmt.Sprintf("Bun %s (TypeScript, top-level await)", ver),
+			Network:     "full",
+			Filesystem:  "workspace-rw",
+		},
+	}, nil
+}
+
+// Spec returns the runtime capabilities advertised by LocalBunSandbox.
+func (s *LocalBunSandbox) Spec() SandboxSpec {
+	return s.spec
+}
+
+// OnClose registers a hook to execute when Close is called, before internal
+// prelude temp directories are removed.
+func (s *LocalBunSandbox) OnClose(hook SandboxCloseHook) {
+	s.closeHooks.add(hook)
+}
+
+// Exec runs req in a Bun child process with sanitized env, streamed output, and process-group timeouts.
+func (s *LocalBunSandbox) Exec(ctx context.Context, req ExecRequest, onChunk func(StreamChunk)) (ExecResult, error) {
+	if s.isClosed() {
+		return ExecResult{}, ErrSandboxClosed
+	}
+
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = defaultBunTimeout
+	}
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	scriptPath, cleanup, err := prepareScript(req)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+
+	args := []string{"run", scriptPath}
+	if strings.TrimSpace(req.PreludeCode) != "" {
+		preludePath, err := s.ensurePreludeFile(req.PreludeCode)
+		if err != nil {
+			return ExecResult{}, err
+		}
+		args = []string{"run", "--preload", preludePath, scriptPath}
+	}
+	cmd := exec.Command(s.bunBin, args...)
+	if req.WorkDir != "" {
+		cmd.Dir = req.WorkDir
+	}
+	cmd.Env = buildChildEnv(req)
+	// Isolate child into its own process group so timeouts terminate descendant processes too.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return ExecResult{}, fmt.Errorf("attach stdout pipe: %w", err)
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdoutPipe.Close()
+		return ExecResult{}, fmt.Errorf("attach stderr pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return ExecResult{}, fmt.Errorf("start bun process: %w", err)
+	}
+	start := time.Now()
+
+	doneCh := make(chan struct{})
+	go watchCancellation(execCtx, cmd.Process.Pid, doneCh)
+
+	stdoutText, stdoutTrunc, stderrText, stderrTrunc := drainPipes(stdoutPipe, stderrPipe, onChunk)
+	waitErr := cmd.Wait()
+	close(doneCh)
+
+	exitCode, err := extractExitCode(waitErr)
+	if err != nil {
+		return ExecResult{}, err
+	}
+
+	res := ExecResult{
+		Stdout:    stdoutText,
+		Stderr:    stderrText,
+		ExitCode:  exitCode,
+		Duration:  time.Since(start),
+		TimedOut:  errors.Is(execCtx.Err(), context.DeadlineExceeded),
+		Truncated: stdoutTrunc || stderrTrunc,
+	}
+	if req.ScriptPath != "" {
+		res.ScriptPath = req.ScriptPath
+	}
+	return res, nil
+}
+
+// Close runs registered close hooks in registration order and removes any
+// materialized prelude directory. Close is idempotent.
+func (s *LocalBunSandbox) Close(ctx context.Context) error {
+	s.closeOnce.Do(func() {
+		hookErr := s.closeHooks.run(ctx, SandboxCloseEvent{Spec: s.spec})
+
+		s.mu.Lock()
+		s.closed = true
+		dir := s.preludeDir
+		s.preludeDir = ""
+		s.preludes = nil
+		s.mu.Unlock()
+
+		var rmErr error
+		if dir != "" {
+			if err := os.RemoveAll(dir); err != nil {
+				rmErr = fmt.Errorf("remove bun prelude dir: %w", err)
+			}
+		}
+		s.closeErr = errors.Join(hookErr, rmErr)
+	})
+	return s.closeErr
+}
+
+func (s *LocalBunSandbox) isClosed() bool {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	return closed
+}
+
+func (s *LocalBunSandbox) ensurePreludeFile(code string) (string, error) {
+	sum := sha256.Sum256([]byte(code))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return "", ErrSandboxClosed
+	}
+	if path, ok := s.preludes[sum]; ok {
+		return path, nil
+	}
+	if s.preludeDir == "" {
+		dir, err := os.MkdirTemp("", "hydrion-bun-prelude-*")
+		if err != nil {
+			return "", fmt.Errorf("create bun prelude dir: %w", err)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			_ = os.RemoveAll(dir)
+			return "", fmt.Errorf("chmod bun prelude dir: %w", err)
+		}
+		s.preludeDir = dir
+	}
+	if s.preludes == nil {
+		s.preludes = make(map[[32]byte]string)
+	}
+
+	name := fmt.Sprintf("prelude_%s.ts", hex.EncodeToString(sum[:8]))
+	path := filepath.Join(s.preludeDir, name)
+	if err := os.WriteFile(path, []byte(code), 0o600); err != nil {
+		return "", fmt.Errorf("write bun prelude file: %w", err)
+	}
+	s.preludes[sum] = path
+	return path, nil
+}
+
+func resolveBunBinary(bunBin string) (string, error) {
+	if bunBin != "" {
+		p, err := exec.LookPath(bunBin)
+		if err != nil {
+			return "", fmt.Errorf("bun binary %q not found: %w", bunBin, err)
+		}
+		return p, nil
+	}
+	if p, err := exec.LookPath("bun"); err == nil {
+		return p, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("bun not found in PATH and failed to resolve home directory: %w", err)
+	}
+	fallback := filepath.Join(home, ".bun", "bin", "bun")
+	p, err := exec.LookPath(fallback)
+	if err != nil {
+		return "", fmt.Errorf("bun not found in PATH or %s: %w", fallback, err)
+	}
+	return p, nil
+}
+
+func probeBunVersion(bunBin string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), bunVersionTimeout)
+	defer cancel()
+
+	out, err := exec.CommandContext(ctx, bunBin, "--version").CombinedOutput()
+	trimmed := strings.TrimSpace(string(out))
+	if err != nil {
+		return "", fmt.Errorf("verify bun %q (--version): %w (%s)", bunBin, err, scrub.ScrubText(trimmed))
+	}
+	if trimmed == "" {
+		return "", fmt.Errorf("verify bun %q (--version): empty version output", bunBin)
+	}
+	return trimmed, nil
+}
+
+func prepareScript(req ExecRequest) (string, func(), error) {
+	if req.ScriptPath != "" {
+		return req.ScriptPath, nil, nil
+	}
+	f, err := os.CreateTemp("", "hydrion-*.ts")
+	if err != nil {
+		return "", nil, fmt.Errorf("create temp script: %w", err)
+	}
+	path := f.Name()
+	cleanup := func() { _ = os.Remove(path) }
+
+	if _, err := f.WriteString(req.Code); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", nil, fmt.Errorf("write temp script: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("close temp script: %w", err)
+	}
+	return path, cleanup, nil
+}
+
+func buildChildEnv(req ExecRequest) []string {
+	var extra []string
+	if req.BridgeAddr != "" {
+		extra = append(extra, "HYDRION_BRIDGE_ADDR="+req.BridgeAddr)
+	}
+	if req.BridgeAuth != "" {
+		extra = append(extra, "HYDRION_BRIDGE_AUTH="+req.BridgeAuth)
+	}
+	return scrub.ScrubChildEnv(os.Environ(), extra)
+}
+
+func watchCancellation(ctx context.Context, pgid int, doneCh <-chan struct{}) {
+	select {
+	case <-doneCh:
+		return
+	case <-ctx.Done():
+	}
+
+	// Signal the entire process group (-pgid) first, escalating to SIGKILL after grace period.
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+
+	timer := time.NewTimer(termGracePeriod)
+	defer timer.Stop()
+
+	select {
+	case <-doneCh:
+		return
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	}
+}
+
+func drainPipes(stdout, stderr io.Reader, onChunk func(StreamChunk)) (string, bool, string, bool) {
+	var (
+		wg          sync.WaitGroup
+		mu          sync.Mutex
+		stdoutText  string
+		stderrText  string
+		stdoutTrunc bool
+		stderrTrunc bool
+	)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		stdoutText, stdoutTrunc = readStream(stdout, "stdout", onChunk, &mu)
+	}()
+	go func() {
+		defer wg.Done()
+		stderrText, stderrTrunc = readStream(stderr, "stderr", onChunk, &mu)
+	}()
+	wg.Wait()
+
+	return stdoutText, stdoutTrunc, stderrText, stderrTrunc
+}
+
+func readStream(r io.Reader, streamName string, onChunk func(StreamChunk), mu *sync.Mutex) (string, bool) {
+	var retained bytes.Buffer
+	buf := make([]byte, streamReadChunk)
+	truncated := false
+
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			truncated = appendCapped(&retained, buf[:n]) || truncated
+			if onChunk != nil {
+				mu.Lock()
+				onChunk(StreamChunk{Stream: streamName, Text: string(buf[:n])})
+				mu.Unlock()
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return retained.String(), truncated
+}
+
+func appendCapped(dst *bytes.Buffer, chunk []byte) bool {
+	if dst.Len() >= maxStreamRetain {
+		return true
+	}
+	rem := maxStreamRetain - dst.Len()
+	if len(chunk) <= rem {
+		dst.Write(chunk)
+		return false
+	}
+	dst.Write(chunk[:rem])
+	return true
+}
+
+func extractExitCode(waitErr error) (int, error) {
+	if waitErr == nil {
+		return 0, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		return exitErr.ExitCode(), nil
+	}
+	return 0, waitErr
+}
