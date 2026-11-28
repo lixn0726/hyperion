@@ -610,10 +610,10 @@ func TestSessionSingleFlightGuardAndSequentialRecovery(t *testing.T) {
 	secondaryClient := &fakeModel{
 		provider: "openai",
 		responses: []func(req model.Request) (model.Response, []model.StreamEvent, error){
-			// Call 1: sequential Compact(ctx) summarization on "other-model" / "high".
+			// Call 1: sequential Compact(ctx) summarization on "other-model" with default inherited effort capped from "high" to "low".
 			func(req model.Request) (model.Response, []model.StreamEvent, error) {
-				if req.Model != "other-model" || req.ReasoningEffort != "high" {
-					t.Errorf("Compact request model/effort = (%q, %q), want (\"other-model\", \"high\")", req.Model, req.ReasoningEffort)
+				if req.Model != "other-model" || req.ReasoningEffort != "low" {
+					t.Errorf("Compact request model/effort = (%q, %q), want (\"other-model\", \"low\")", req.Model, req.ReasoningEffort)
 				}
 				summaryJSON := `{"importance":80,"p1":"## Goals\nCompleted gated step.\n## Key Decisions\nSingle-flight verified.\n## Files Modified\nNone.\n## Verification Status\ngated-step-ok\n## Open Next Steps\nRun sequential turn.","p2":"- Completed gated step.","p3":"Completed initial gated step.","p4":"initial gated turn"}`
 				return model.Response{

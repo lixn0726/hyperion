@@ -1,5 +1,5 @@
 // context_projection.go contains pure context policy normalization, watermark classification,
-// safe tool-pair split boundary detection, wire projection, search tokenization, and trace event projection.
+// token estimation, search tokenization, and trace archive event projection.
 package hydrion
 
 import (
@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -72,211 +71,6 @@ func isCacheExpired(now, lastResponseAt time.Time, cacheTTL time.Duration) bool 
 	return !lastResponseAt.IsZero() && now.Sub(lastResponseAt) > cacheTTL
 }
 
-func freezeStaleToolOutputs(messages []SequencedMessage, coveredThroughSeq int, artifacts map[string]ArchivedOutputRef, frozen map[string]string, archiveOutputBytes, keepRecentRawSteps int) {
-	var toolResultIndices []int
-	for idx, entry := range messages {
-		if len(artifacts) > 0 && entry.Seq > coveredThroughSeq && hasToolResultBlock(entry.Msg) {
-			toolResultIndices = append(toolResultIndices, idx)
-		}
-	}
-	var staleBlocks []model.Block
-	for i := 0; i < len(toolResultIndices)-keepRecentRawSteps; i++ {
-		staleBlocks = append(staleBlocks, messages[toolResultIndices[i]].Msg.Blocks...)
-	}
-	for _, blk := range staleBlocks {
-		ref, registered := artifacts[blk.ToolUseID]
-		if _, exists := frozen[blk.ToolUseID]; exists || blk.Kind != model.BlockToolResult || blk.ToolUseID == "" || !registered || ref.OutFile == "" || len(blk.Text) < archiveOutputBytes {
-			continue
-		}
-		frozen[blk.ToolUseID] = fmt.Sprintf("[step output archived (%d bytes) -> %s; inspect via search_history or run_code if needed]", cmp.Or(ref.ByteCount, len(blk.Text)), ref.OutFile)
-	}
-}
-
-func findSafeTailBoundary(messages []SequencedMessage, protectedTailTokens int64, coveredThroughSeq int, frozen map[string]string) int {
-	return findSafeTailBoundaryWith(messages, protectedTailTokens, coveredThroughSeq, frozen, nil)
-}
-
-func findSafeTailBoundaryWith(messages []SequencedMessage, protectedTailTokens int64, coveredThroughSeq int, frozen map[string]string, estimator func(string) int64) int {
-	startIdx, _ := uncoveredSpan(messages, coveredThroughSeq)
-	if startIdx >= len(messages) {
-		return len(messages)
-	}
-	answeredEnd := len(messages)
-	for answeredEnd > startIdx && messages[answeredEnd-1].Msg.Role == model.RoleUser && !hasToolResultBlock(messages[answeredEnd-1].Msg) {
-		answeredEnd--
-	}
-	if answeredEnd > startIdx && hasToolCallBlock(messages[answeredEnd-1].Msg) {
-		answeredEnd--
-	}
-	maxSplit := answeredEnd
-	activeTurnIdx := lastRealUserIndex(messages, startIdx)
-	if activeTurnIdx > startIdx && !hasToolResultBlock(messages[len(messages)-1].Msg) {
-		maxSplit = min(activeTurnIdx, answeredEnd)
-	}
-	var tailTokens int64
-	splitIdx := startIdx
-	for idx := len(messages) - 1; idx >= startIdx && maxSplit > startIdx; idx-- {
-		tailTokens = saturatingAddTokens(tailTokens, estimateMessageTokensWith(messages[idx].Msg, frozen, estimator))
-		if tailTokens >= protectedTailTokens {
-			splitIdx = min(idx, maxSplit)
-			break
-		}
-	}
-	for backIdx := splitIdx; backIdx > startIdx; backIdx-- {
-		if !isUnsafeSplitAt(messages, backIdx) {
-			return backIdx
-		}
-	}
-	for fwdIdx := splitIdx + 1; splitIdx > startIdx && fwdIdx <= maxSplit && fwdIdx < len(messages); fwdIdx++ {
-		if !isUnsafeSplitAt(messages, fwdIdx) {
-			return fwdIdx
-		}
-	}
-	return min(startIdx, len(messages))
-}
-
-func renderProjectedMessages(sessionEnvHeader, m0Body, m1Body string, coveredThroughSeq int, frozen map[string]string, messages []SequencedMessage) []SequencedMessage {
-	cloned := CloneSequencedMessages(messages)
-	for i := range cloned {
-		applyFrozenBlocks(cloned[i].Msg.Blocks, frozen)
-	}
-	if m0Body == "" && m1Body == "" {
-		return cloned
-	}
-	var out []SequencedMessage
-	if m0Body != "" {
-		m0Text := FormatCompactionCheckpoint(m0Body)
-		if sessionEnvHeader != "" {
-			m0Text = sessionEnvHeader + "\n\n" + m0Text
-		}
-		out = append(out, SequencedMessage{Seq: 0, Msg: model.Message{Role: model.RoleUser, Blocks: []model.Block{{Kind: model.BlockText, Text: m0Text, CacheBreakpoint: true}}}})
-	} else if sessionEnvHeader != "" {
-		out = append(out, SequencedMessage{Seq: 0, Msg: model.Message{Role: model.RoleUser, Blocks: []model.Block{{Kind: model.BlockText, Text: sessionEnvHeader, CacheBreakpoint: true}}}})
-	}
-	if m1Body != "" {
-		m1Text := "<context_delta>\n" + m1Body + "\n</context_delta>"
-		out = append(out, SequencedMessage{Seq: 0, Msg: model.Message{Role: model.RoleUser, Blocks: []model.Block{{Kind: model.BlockText, Text: m1Text}}}})
-	}
-	keptAnyTail := false
-	for _, entry := range cloned {
-		if entry.Seq <= coveredThroughSeq || (!keptAnyTail && hasToolResultBlock(entry.Msg)) {
-			continue
-		}
-		keptAnyTail = true
-		out = append(out, entry)
-	}
-	return out
-}
-
-func applyFrozenBlocks(blocks []model.Block, frozen map[string]string) {
-	for i, blk := range blocks {
-		if blk.Kind == model.BlockToolResult && blk.ToolUseID != "" {
-			blocks[i].Text = cmp.Or(frozen[blk.ToolUseID], blk.Text)
-		}
-	}
-}
-
-func extractSessionEnvHeader(text string) (envHeader, remainder string) {
-	trimmed := strings.TrimLeft(text, " \t\r\n")
-	if !strings.HasPrefix(trimmed, "<session_env>") {
-		return "", text
-	}
-	firstClose := strings.Index(trimmed, "</session_env>")
-	if firstClose < 0 {
-		return "", text
-	}
-	closeIdx := firstClose
-	if strings.Contains(trimmed[:firstClose], "<project_doc ") {
-		if docClose := strings.Index(trimmed, "</project_doc>\n</session_env>"); docClose >= 0 {
-			closeIdx = docClose + len("</project_doc>\n")
-		}
-	}
-	end := closeIdx + len("</session_env>")
-	return trimmed[:end], strings.TrimLeft(trimmed[end:], "\r\n")
-}
-
-func mergeArchivedMessages(archived, live []SequencedMessage, coveredThroughSeq int) []SequencedMessage {
-	if coveredThroughSeq <= 0 {
-		return nil
-	}
-	bySeq := make(map[int]SequencedMessage)
-	for _, entry := range archived {
-		if entry.Seq > 0 && entry.Seq <= coveredThroughSeq {
-			bySeq[entry.Seq] = entry
-		}
-	}
-	for _, entry := range live {
-		if _, exists := bySeq[entry.Seq]; !exists && entry.Seq > 0 && entry.Seq <= coveredThroughSeq {
-			bySeq[entry.Seq] = entry
-		}
-	}
-	merged := make([]SequencedMessage, 0, len(bySeq))
-	for _, entry := range bySeq {
-		merged = append(merged, entry)
-	}
-	slices.SortFunc(merged, func(a, b SequencedMessage) int { return cmp.Compare(a.Seq, b.Seq) })
-	return CloneSequencedMessages(merged)
-}
-
-func uncoveredSpan(messages []SequencedMessage, coveredThroughSeq int) (int, int) {
-	for idx, entry := range messages {
-		if entry.Seq > coveredThroughSeq {
-			return idx, entry.Seq
-		}
-	}
-	return len(messages), coveredThroughSeq + 1
-}
-
-func lastRealUserIndex(messages []SequencedMessage, startIdx int) int {
-	for idx := len(messages) - 1; idx >= startIdx; idx-- {
-		if msg := messages[idx].Msg; msg.Role == model.RoleUser && !hasToolResultBlock(msg) && strings.TrimSpace(extractText(msg)) != "" {
-			return idx
-		}
-	}
-	return -1
-}
-
-func isUnsafeSplitAt(msgs []SequencedMessage, idx int) bool {
-	return idx <= 0 || idx > len(msgs) || hasToolCallBlock(msgs[idx-1].Msg) || (idx < len(msgs) && hasToolResultBlock(msgs[idx].Msg))
-}
-
-func hasToolResultBlock(msg model.Message) bool {
-	return slices.ContainsFunc(msg.Blocks, func(b model.Block) bool { return b.Kind == model.BlockToolResult })
-}
-
-func hasToolCallBlock(msg model.Message) bool {
-	return slices.ContainsFunc(msg.Blocks, func(b model.Block) bool { return b.Kind == model.BlockToolCall })
-}
-
-func formatSliceTranscript(slice []SequencedMessage, frozen map[string]string) string {
-	var b strings.Builder
-	for i, entry := range slice {
-		if i > 0 {
-			b.WriteString("\n\n")
-		}
-		fmt.Fprintf(&b, "[seq=%d role=%s]\n", entry.Seq, entry.Msg.Role)
-		for _, blk := range entry.Msg.Blocks {
-			b.WriteString(formatTranscriptBlock(blk, frozen))
-		}
-	}
-	return b.String()
-}
-
-func formatTranscriptBlock(blk model.Block, frozen map[string]string) string {
-	switch blk.Kind {
-	case model.BlockText:
-		_, rem := extractSessionEnvHeader(blk.Text)
-		if strings.TrimSpace(rem) != "" {
-			return rem + "\n"
-		}
-	case model.BlockToolCall:
-		return fmt.Sprintf("tool_call(%s id=%s): %s\n", blk.Name, blk.ID, string(blk.Input))
-	case model.BlockToolResult:
-		return fmt.Sprintf("tool_result(id=%s error=%t): %s\n", blk.ToolUseID, blk.IsError, cmp.Or(frozen[blk.ToolUseID], blk.Text))
-	}
-	return ""
-}
-
 func defaultTokenEstimate(text string) int64 { return int64((len(text) + 3) / 4) }
 
 func estimateTokensWith(text string, estimator func(string) int64) int64 {
@@ -323,26 +117,25 @@ func estimateMessageTokensWith(msg model.Message, frozen map[string]string, esti
 	if estimator == nil {
 		var totalBytes int
 		for _, blk := range msg.Blocks {
-			text := blk.Text
-			if blk.Kind == model.BlockToolResult && blk.ToolUseID != "" && frozen != nil {
-				text = cmp.Or(frozen[blk.ToolUseID], text)
-			}
-			totalBytes += len(text) + len(blk.Input)
+			totalBytes += len(projectedBlockText(blk, frozen)) + len(blk.Input)
 		}
 		return int64((totalBytes+3)/4) + 16
 	}
 	var totalTokens int64 = 16
 	for _, blk := range msg.Blocks {
-		text := blk.Text
-		if blk.Kind == model.BlockToolResult && blk.ToolUseID != "" && frozen != nil {
-			text = cmp.Or(frozen[blk.ToolUseID], text)
-		}
-		totalTokens = saturatingAddTokens(totalTokens, estimateTokensWith(text, estimator))
+		totalTokens = saturatingAddTokens(totalTokens, estimateTokensWith(projectedBlockText(blk, frozen), estimator))
 		if len(blk.Input) > 0 {
 			totalTokens = saturatingAddTokens(totalTokens, estimateTokensWith(string(blk.Input), estimator))
 		}
 	}
 	return totalTokens
+}
+
+func projectedBlockText(blk model.Block, frozen map[string]string) string {
+	if blk.Kind == model.BlockToolResult && blk.ToolUseID != "" && frozen != nil {
+		return cmp.Or(frozen[blk.ToolUseID], blk.Text)
+	}
+	return blk.Text
 }
 
 func buildArchivedMessageCandidate(seq, turn int, msg model.Message) (searchCandidate, bool) {

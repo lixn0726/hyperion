@@ -262,6 +262,9 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 }
 
 func (s *Session) executeEditFileCall(ctx context.Context, turn int, call model.Block, onEvent func(Event)) (model.Block, error) {
+	if s.isReadOnly() {
+		return toolErrBlock(call.ID, "edit_file is disabled in read-only session mode"), nil
+	}
 	var args editFileArgs
 	if err := json.Unmarshal(call.Input, &args); err != nil {
 		return toolErrBlock(call.ID, fmt.Sprintf("invalid %s JSON arguments: %v", editFileToolName, err)), nil
@@ -313,8 +316,8 @@ func (s *Session) executeSearchHistoryCall(ctx context.Context, call model.Block
 	if err := json.Unmarshal(call.Input, &args); err != nil {
 		return toolErrBlock(call.ID, fmt.Sprintf("invalid %s JSON arguments: %v", searchHistoryToolName, err)), nil
 	}
-	if strings.TrimSpace(args.Query) == "" {
-		return toolErrBlock(call.ID, "missing required argument: query"), nil
+	if strings.TrimSpace(args.Query) == "" && strings.TrimSpace(args.Ref) == "" {
+		return toolErrBlock(call.ID, "missing required argument: query or ref"), nil
 	}
 
 	s.incrementStep()
@@ -336,6 +339,7 @@ func (s *Session) executeSearchHistoryCall(ctx context.Context, call model.Block
 			TraceDir:  s.TraceDir(),
 		}
 	}
+	input.Ref, input.StartLine, input.EndLine = args.Ref, args.StartLine, args.EndLine
 
 	hits, err := SearchSessionHistory(input)
 	if err != nil {
@@ -344,10 +348,14 @@ func (s *Session) executeSearchHistoryCall(ctx context.Context, call model.Block
 		}
 		return toolErrBlock(call.ID, scrub.ScrubText(err.Error())), nil
 	}
+	label := args.Query
+	if strings.TrimSpace(label) == "" {
+		label = args.Ref
+	}
 	return model.Block{
 		Kind:      model.BlockToolResult,
 		ToolUseID: call.ID,
-		Text:      FormatHistorySearchResults(args.Query, hits),
+		Text:      FormatHistorySearchResults(label, hits),
 		IsError:   false,
 	}, nil
 }

@@ -24,13 +24,13 @@ const (
 // describing the code-first execution contract, replayable trace rules,
 // host SDK declarations, approval boundaries, and verification standards.
 func BuildSystemPrompt(spec SandboxSpec, sdkDecls string) string {
-	return buildSystemPrompt(spec, DefaultRuntimeHelperDecls(spec.Language), sdkDecls, nil)
+	return buildSystemPrompt(spec, DefaultRuntimeHelperDeclsForSpec(spec), sdkDecls, nil)
 }
 
 // BuildSystemPromptWithSections returns BuildSystemPrompt followed by any non-empty
 // static extension sections in deterministic registration order.
 func BuildSystemPromptWithSections(spec SandboxSpec, sdkDecls string, sections ...string) string {
-	return buildSystemPrompt(spec, DefaultRuntimeHelperDecls(spec.Language), sdkDecls, sections)
+	return buildSystemPrompt(spec, DefaultRuntimeHelperDeclsForSpec(spec), sdkDecls, sections)
 }
 
 func buildSystemPrompt(spec SandboxSpec, runtimeDecls, sdkDecls string, sections []string) string {
@@ -42,9 +42,10 @@ func buildSystemPrompt(spec SandboxSpec, runtimeDecls, sdkDecls string, sections
 	var b strings.Builder
 	b.WriteString("You are a code-first engineering agent.\n\n")
 
-	// 第 1 节：Code-First 执行模型与实测总结的两条硬工程纪律：
+	// 第 1 节：Code-First 执行模型与实测总结的工程纪律：
 	//   - 优先写 5~20 行沙箱原生简单脚本，防「跨语言生成临时程序（如 TS 里套 Go AST）」导致 API 幻觉飙升 Token；
-	//   - 局部修改优先用原生 edit_file 工具（或脚本内注入的 editFile），避免手写 JS `String.replace` 出现静默匹配失败/错位替换或整文件重写烧 Output Token。
+	//   - 显式披露 12 KiB 流上限与 readSpan 分页助手，消除大文件盲目整份打印引发的反复重读税；
+	//   - 读写工作区局部修改优先用 edit_file / editFile，只读工作区（workspace-ro）明确声明禁止写文件。
 	b.WriteString("## 1. Execution Model (Code-First)\n")
 	fmt.Fprintf(&b, "- Act primarily via the `run_code` tool inside sandbox %q (language: %s).\n",
 		fallbackStr(spec.Name, "default"), fallbackStr(spec.Language, "typescript"))
@@ -52,7 +53,12 @@ func buildSystemPrompt(spec SandboxSpec, runtimeDecls, sdkDecls string, sections
 		fallbackStr(spec.Network, "unspecified"), fallbackStr(spec.Filesystem, "unspecified"))
 	b.WriteString("- Combine multi-step reads, filtering, analysis, and edits into one cohesive script instead of issuing many tiny tool calls.\n")
 	b.WriteString("- Prefer the simplest 5-20 line script in the sandbox's native language; avoid generating temporary programs in another language unless strictly required.\n")
-	b.WriteString("- For targeted edits to existing files, prefer the native `edit_file` tool (or `editFile(path, oldText, newText)` inside scripts when available) over raw `String.replace` or full-file rewrites, and inspect the returned diff.\n")
+	b.WriteString("- Each `run_code` stream (`stdout` / `stderr`) is capped at `12 KiB` on the wire (Head 9 KiB + Tail 3 KiB preview, full output saved to `steps/*.out.txt`); for large or unfamiliar files, inspect line counts/symbols first or call `readSpan(path, startLine, endLine)` (when available) rather than dumping multiple whole files to `stdout`.\n")
+	if isReadOnlySpec(spec) {
+		b.WriteString("- Workspace is mounted read-only (workspace-ro): do not attempt to modify workspace files.\n")
+	} else {
+		b.WriteString("- For targeted edits to existing files, prefer the native `edit_file` tool (or `editFile(path, oldText, newText)` inside scripts when available) over raw `String.replace` or full-file rewrites, and inspect the returned diff.\n")
+	}
 	b.WriteString("- When earlier conversation turns or step outputs have been compacted/archived (e.g. `[... older history segment(s) archived ...]` or `[step output archived ...]`), use `search_history` to recall prior decisions, messages, or `steps/*.out.txt` snippets before re-running redundant probes.\n")
 	b.WriteString("- Print concise, high-signal summaries to stdout; write large intermediate payloads or reports to artifact files rather than flooding stdout.\n\n")
 

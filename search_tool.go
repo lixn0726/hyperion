@@ -1,11 +1,10 @@
 // search_tool.go implements the built-in search_history retrieval tool:
 //   - Visibility filter strictly excludes TierP1 compartments and active Live Tail messages (seq > CoveredThroughSeq).
-//   - BM25 + phrase ranker, O(L) sliding-window snippet extractor, and concurrency-safe incremental trace index cache.
+//   - BM25 + phrase ranker, adaptive snippet budget, cross-source deduplication, confined ref read-through, and trace index cache.
 package hydrion
 
 import (
 	"bytes"
-	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -15,46 +14,52 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
 	"hydrion/internal/scrub"
 	"hydrion/model"
 )
 
 const (
-	searchHistoryToolName    = "search_history"
-	defaultHistoryHitLimit   = 5
-	maxHistoryHitLimit       = 20
-	maxHistorySnippetBytes   = 800
-	maxStepOutputSearchBytes = 256 * 1024
-	snippetContextLines      = 2
-	bm25K1                   = 1.2
-	bm25B                    = 0.75
-	phraseSubstringBonus     = 3.0
-	hiddenTierP5Boost        = 0.5
-	traceTailAnchorBytes     = 64
+	searchHistoryToolName         = "search_history"
+	defaultHistoryHitLimit        = 5
+	maxHistoryHitLimit            = 20
+	maxHistorySnippetBytes        = 800
+	maxHistorySnippetBytesCompact = 1600
+	maxStepOutputSearchBytes      = 256 * 1024
+	snippetContextLines           = 2
+	bm25K1                        = 1.2
+	bm25B                         = 0.75
+	phraseSubstringBonus          = 3.0
+	hiddenTierP5Boost             = 0.5
+	traceTailAnchorBytes          = 64
 )
 
 // SearchHistoryToolDef returns the static schema definition for the session history search tool.
 func SearchHistoryToolDef() model.ToolDef {
+	props := map[string]any{
+		"query":      map[string]any{"type": "string", "description": "Keywords, symbol name, or phrase to locate in compacted session history."},
+		"limit":      map[string]any{"type": "integer", "description": "Maximum number of ranked matches to return (1-20; default 5). Limits <= 3 raise per-hit snippet budget to 1,600 bytes.", "minimum": 1, "maximum": maxHistoryHitLimit, "default": defaultHistoryHitLimit},
+		"ref":        map[string]any{"type": "string", "description": "Optional archived ref from an earlier search_history hit (e.g. 'steps/018_foo.out.txt', 'steps/018_foo.out.txt:L199-L220', or 'C1') to read a specific line range."},
+		"start_line": map[string]any{"type": "integer", "description": "Optional 1-based start line when inspecting a specific ref.", "minimum": 1},
+		"end_line":   map[string]any{"type": "integer", "description": "Optional 1-based inclusive end line when inspecting a specific ref.", "minimum": 1},
+	}
 	return model.ToolDef{
 		Name:        searchHistoryToolName,
-		Description: "Search compacted session history segments, archived earlier messages, and saved step outputs (steps/*.out.txt) from this session. Automatically excludes messages already visible in the active conversation tail.",
+		Description: "Search compacted session history segments, archived earlier messages, and saved step outputs (steps/*.out.txt), or pass ref (with optional start_line/end_line) to inspect numbered lines from an archived compartment or hidden step output. Automatically excludes items already visible in the active conversation tail.",
 		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"query": map[string]any{"type": "string", "description": "Keywords, symbol name, or phrase to locate in compacted session history."},
-				"limit": map[string]any{"type": "integer", "description": "Maximum number of ranked matches to return (1-20; default 5).", "minimum": 1, "maximum": maxHistoryHitLimit, "default": defaultHistoryHitLimit},
-			},
-			"required":             []string{"query"},
+			"type":                 "object",
+			"properties":           props,
 			"additionalProperties": false,
 		},
 	}
 }
 
 type searchHistoryArgs struct {
-	Query string `json:"query"`
-	Limit int    `json:"limit,omitempty"`
+	Query     string `json:"query,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	Ref       string `json:"ref,omitempty"`
+	StartLine int    `json:"start_line,omitempty"`
+	EndLine   int    `json:"end_line,omitempty"`
 }
 
 // HistorySearchSourceKind classifies where a retrieved session history hit originated.
@@ -74,10 +79,13 @@ type HistorySearchHit struct {
 	Snippet string                  `json:"snippet"`
 }
 
-// HistorySearchInput supplies query parameters, visibility cutoffs, and session storage locations.
+// HistorySearchInput supplies query or ref parameters, visibility cutoffs, and session storage locations.
 type HistorySearchInput struct {
 	Query             string
 	Limit             int
+	Ref               string
+	StartLine         int
+	EndLine           int
 	Compartments      []Compartment
 	ActiveM0Tiers     map[int]DecayTier  // Compartment.ID -> rendered DecayTier in m[0]; m[1] segments are TierP1
 	CoveredThroughSeq int                // Highest sequence ID folded into m[0]/m[1]
@@ -139,11 +147,15 @@ func (c *TraceSearchCache) Stats() (hits, scans int64) {
 	return c.hits, c.scans
 }
 
-// SearchSessionHistory searches non-visible compartments, archived messages, and hidden step outputs.
+// SearchSessionHistory searches non-visible compartments, archived messages, and hidden step outputs,
+// or reads a confined line span when input.Ref is specified.
 func SearchSessionHistory(input HistorySearchInput) ([]HistorySearchHit, error) {
+	if strings.TrimSpace(input.Ref) != "" {
+		return inspectArchivedRef(input)
+	}
 	trimmedQuery := strings.TrimSpace(input.Query)
 	if trimmedQuery == "" {
-		return nil, errors.New("query must not be empty")
+		return nil, errors.New("query or ref must not be empty")
 	}
 	limit := defaultHistoryHitLimit
 	if input.Limit > 0 {
@@ -200,17 +212,22 @@ func collectSearchCandidates(input HistorySearchInput) ([]searchCandidate, error
 			return nil, err
 		}
 	} else if input.CoveredThroughSeq > 0 {
-		turn := 0
-		for _, entry := range input.ArchivedMessages {
-			if entry.Seq > 0 && entry.Msg.Role == model.RoleUser && !hasToolResultBlock(entry.Msg) {
-				turn++
-			}
-			if cand, ok := buildArchivedMessageCandidate(entry.Seq, turn, entry.Msg); ok && entry.Seq <= input.CoveredThroughSeq {
-				candidates = append(candidates, cand)
-			}
-		}
+		candidates = appendInMemoryArchivedCandidates(candidates, input.ArchivedMessages, input.CoveredThroughSeq)
 	}
 	return appendHiddenStepCandidates(candidates, input.TraceDir, input.HiddenStepFiles), nil
+}
+
+func appendInMemoryArchivedCandidates(dst []searchCandidate, archived []SequencedMessage, coveredThroughSeq int) []searchCandidate {
+	turn := 0
+	for _, entry := range archived {
+		if entry.Seq > 0 && entry.Msg.Role == model.RoleUser && !hasToolResultBlock(entry.Msg) {
+			turn++
+		}
+		if cand, ok := buildArchivedMessageCandidate(entry.Seq, turn, entry.Msg); ok && entry.Seq <= coveredThroughSeq {
+			dst = append(dst, cand)
+		}
+	}
+	return dst
 }
 
 func (c *TraceSearchCache) appendArchivedCandidates(dst []searchCandidate, traceFile string, coveredThroughSeq int) ([]searchCandidate, error) {
@@ -219,13 +236,13 @@ func (c *TraceSearchCache) appendArchivedCandidates(dst []searchCandidate, trace
 	defer c.mu.Unlock()
 
 	fileStat, err := os.Stat(cleanPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if c.tracePath == cleanPath {
-				c.clearLocked()
-			}
-			return dst, nil
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		if c.tracePath == cleanPath {
+			c.clearLocked()
 		}
+		return dst, nil
+	}
+	if err != nil {
 		return nil, fmt.Errorf("open trace file: %w", err)
 	}
 	if c.tracePath == cleanPath && c.fileSize == fileStat.Size() && c.modTimeNs == fileStat.ModTime().UnixNano() {
@@ -261,14 +278,8 @@ func (c *TraceSearchCache) appendArchivedCandidates(dst []searchCandidate, trace
 }
 
 func (c *TraceSearchCache) scanUpdatedFileLocked(file *os.File, cleanPath string, openSize int64) (traceArchiveScanner, bool, error) {
-	if c.tracePath == cleanPath && c.cleanEOF && c.fileSize > 0 && openSize > c.fileSize && matchesTraceTailAnchor(file, c.fileSize, c.tailAnchor) {
-		if _, seekErr := file.Seek(c.fileSize, io.SeekStart); seekErr == nil {
-			resumed := c.state
-			resumed.entries = slices.Clone(c.state.entries)
-			if hadPending, err := resumed.scanReader(io.LimitReader(file, openSize-c.fileSize)); err == nil {
-				return resumed, hadPending, nil
-			}
-		}
+	if resumed, hadPending, ok := c.tryIncrementalScanLocked(file, cleanPath, openSize); ok {
+		return resumed, hadPending, nil
 	}
 	if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil {
 		return traceArchiveScanner{}, false, fmt.Errorf("seek trace file: %w", seekErr)
@@ -276,6 +287,19 @@ func (c *TraceSearchCache) scanUpdatedFileLocked(file *os.File, cleanPath string
 	fresh := newTraceArchiveScanner()
 	hadPending, err := fresh.scanReader(io.LimitReader(file, max(0, openSize)))
 	return fresh, hadPending, err
+}
+
+func (c *TraceSearchCache) tryIncrementalScanLocked(file *os.File, cleanPath string, openSize int64) (traceArchiveScanner, bool, bool) {
+	if c.tracePath != cleanPath || !c.cleanEOF || c.fileSize <= 0 || openSize <= c.fileSize || !matchesTraceTailAnchor(file, c.fileSize, c.tailAnchor) {
+		return traceArchiveScanner{}, false, false
+	}
+	if _, seekErr := file.Seek(c.fileSize, io.SeekStart); seekErr != nil {
+		return traceArchiveScanner{}, false, false
+	}
+	resumed := c.state
+	resumed.entries = slices.Clone(c.state.entries)
+	hadPending, err := resumed.scanReader(io.LimitReader(file, openSize-c.fileSize))
+	return resumed, hadPending, err == nil
 }
 
 func readTraceTailAnchor(file *os.File, fileSize int64) ([]byte, bool) {
@@ -337,15 +361,33 @@ func appendCandidate(dst []searchCandidate, source HistorySearchSourceKind, ref,
 }
 
 func rankSearchCandidates(candidates []searchCandidate, queryTerms []string, lowerQuery string, limit int) []HistorySearchHit {
+	idfByTerm, avgDocLen := computeQueryCorpusStats(candidates, queryTerms)
+	snippetBudget := snippetByteBudgetForLimit(limit)
+	rawHits := make([]HistorySearchHit, 0, len(candidates))
+	for _, cand := range candidates {
+		totalScore, matched := scoreSearchCandidate(cand, queryTerms, idfByTerm, lowerQuery, avgDocLen)
+		if !matched {
+			continue
+		}
+		snippet, startLine, endLine := extractBestWindowSnippet(cand.body, queryTerms, idfByTerm, lowerQuery, snippetBudget)
+		ref := cand.ref
+		if HistorySearchSourceKind(cand.source) == SearchSourceStepOutput {
+			ref = fmt.Sprintf("%s:L%d-L%d", cand.stepRelOut, startLine, endLine)
+		}
+		scrubbedSnippet, _ := truncateUTF8(scrub.ScrubText(snippet), snippetBudget)
+		rawHits = append(rawHits, HistorySearchHit{
+			Source: HistorySearchSourceKind(cand.source), Ref: scrub.ScrubText(ref), Score: totalScore, Snippet: scrubbedSnippet,
+		})
+	}
+	return deduplicateAndSortHits(rawHits, limit)
+}
+
+func computeQueryCorpusStats(candidates []searchCandidate, queryTerms []string) (map[string]float64, float64) {
 	docFreq := make(map[string]int, len(queryTerms))
 	totalTokens := 0
 	for _, cand := range candidates {
 		totalTokens += cand.docLen
-		for _, term := range queryTerms {
-			if cand.termFreq[term] > 0 {
-				docFreq[term]++
-			}
-		}
+		countMatchedTerms(docFreq, cand.termFreq, queryTerms)
 	}
 	avgDocLen := max(1.0, float64(totalTokens)/float64(len(candidates)))
 	idfByTerm := make(map[string]float64, len(queryTerms))
@@ -353,195 +395,35 @@ func rankSearchCandidates(candidates []searchCandidate, queryTerms []string, low
 		df := float64(docFreq[term])
 		idfByTerm[term] = math.Log(1.0 + (float64(len(candidates))-df+0.5)/(df+0.5))
 	}
-
-	var hits []HistorySearchHit
-	for _, cand := range candidates {
-		matched, score := 0, 0.0
-		lenNorm := bm25K1 * (1.0 - bm25B + bm25B*(float64(cand.docLen)/avgDocLen))
-		for _, term := range queryTerms {
-			if tf := float64(cand.termFreq[term]); tf > 0 {
-				matched++
-				score += idfByTerm[term] * (tf * (bm25K1 + 1.0)) / (tf + lenNorm)
-			}
-		}
-		if matched == 0 {
-			continue
-		}
-		if lowerQuery != "" && strings.Contains(strings.ToLower(cand.body), lowerQuery) {
-			score += phraseSubstringBonus
-		}
-		totalScore := score + cand.scoreBoost
-		if math.IsNaN(totalScore) || math.IsInf(totalScore, 0) || totalScore < 0 {
-			totalScore = 0
-		}
-		snippet, startLine, endLine := extractBestWindowSnippet(cand.body, queryTerms, idfByTerm, lowerQuery, maxHistorySnippetBytes)
-		ref := cand.ref
-		if HistorySearchSourceKind(cand.source) == SearchSourceStepOutput {
-			ref = fmt.Sprintf("%s:L%d-L%d", cand.stepRelOut, startLine, endLine)
-		}
-		scrubbedSnippet, _ := truncateUTF8(scrub.ScrubText(snippet), maxHistorySnippetBytes)
-		hits = append(hits, HistorySearchHit{Source: HistorySearchSourceKind(cand.source), Ref: scrub.ScrubText(ref), Score: totalScore, Snippet: scrubbedSnippet})
-	}
-	slices.SortFunc(hits, func(left, right HistorySearchHit) int {
-		return cmp.Or(cmp.Compare(right.Score, left.Score), cmp.Compare(left.Source, right.Source), cmp.Compare(left.Ref, right.Ref))
-	})
-	return hits[:min(len(hits), limit)]
+	return idfByTerm, avgDocLen
 }
 
-func extractBestWindowSnippet(body string, queryTerms []string, idfByTerm map[string]float64, lowerQuery string, maxBytes int) (string, int, int) {
-	maxBytes = max(1, maxBytes)
-	if !utf8.ValidString(body) {
-		body = strings.ToValidUTF8(body, "")
-	}
-	lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
-	lineScores := scoreSnippetLines(lines, queryTerms, idfByTerm, lowerQuery)
-	coreStart, coreEnd := findBestCoreLineSpan(lines, lineScores, maxBytes)
-	if coreStart == coreEnd && len(lines[coreStart]) > maxBytes {
-		return clipLongLineUTF8(lines[coreStart], queryTerms, lowerQuery, maxBytes), coreStart + 1, coreEnd + 1
-	}
-
-	curBytes := coreEnd - coreStart
-	for idx := coreStart; idx <= coreEnd; idx++ {
-		curBytes += len(lines[idx])
-	}
-	winStart, winEnd := coreStart, coreEnd
-	for range snippetContextLines {
-		if winStart > 0 && curBytes+1+len(lines[winStart-1]) <= maxBytes {
-			winStart--
-			curBytes += 1 + len(lines[winStart])
-		}
-		if winEnd+1 < len(lines) && curBytes+1+len(lines[winEnd+1]) <= maxBytes {
-			winEnd++
-			curBytes += 1 + len(lines[winEnd])
-		}
-	}
-	capped, _ := truncateUTF8(strings.Join(lines[winStart:winEnd+1], "\n"), maxBytes)
-	return capped, winStart + 1, winEnd + 1
-}
-
-func scoreSnippetLines(lines []string, queryTerms []string, idfByTerm map[string]float64, lowerQuery string) []float64 {
-	probes := make([]string, len(queryTerms))
-	for idx, term := range queryTerms {
-		probes[idx] = term
-		if slashIdx := strings.IndexByte(term, '/'); slashIdx > 0 {
-			probes[idx] = term[:slashIdx]
-		}
-	}
-	scores := make([]float64, len(lines))
-	for idx, rawLine := range lines {
-		line := strings.TrimSuffix(rawLine, "\r")
-		lines[idx] = line
-		if line == "" {
-			continue
-		}
-		lowerLine := strings.ToLower(line)
-		hasPhrase := lowerQuery != "" && strings.Contains(lowerLine, lowerQuery)
-		if !hasPhrase && !containsAnyProbe(lowerLine, probes) {
-			continue
-		}
-		freqs, docLen := countTermFreqs(line)
-		var lineScore float64
-		for _, term := range queryTerms {
-			if docLen > 0 && freqs[term] > 0 {
-				lineScore += idfByTerm[term] + 0.05*float64(freqs[term])
-			}
-		}
-		if hasPhrase {
-			lineScore += phraseSubstringBonus
-		}
-		if lineScore > 0 && !math.IsNaN(lineScore) && !math.IsInf(lineScore, 0) {
-			scores[idx] = lineScore
-		}
-	}
-	return scores
-}
-
-func containsAnyProbe(lowerLine string, probes []string) bool {
-	for _, probe := range probes {
-		if probe != "" && strings.Contains(lowerLine, probe) {
-			return true
-		}
-	}
-	return false
-}
-
-// findBestCoreLineSpan locates the highest-scoring contiguous line span fitting maxBytes in O(L) time,
-// breaking ties by shorter line count (end-start) and then earlier start index.
-func findBestCoreLineSpan(lines []string, lineScores []float64, maxBytes int) (int, int) {
-	if len(lines) == 0 {
-		return 0, 0
-	}
-	coreStart, coreEnd, bestScore := 0, 0, -1.0
-	prefixScore := make([]float64, len(lines)+1)
-	for idx, rawScore := range lineScores {
-		score := max(0.0, rawScore)
-		if math.IsNaN(score) || math.IsInf(score, 0) {
-			score = 0
-		}
-		prefixScore[idx+1] = prefixScore[idx] + score
-		if score > bestScore+1e-9 {
-			bestScore, coreStart, coreEnd = score, idx, idx
-		}
-	}
-
-	left, winBytes := 0, 0
-	for right, line := range lines {
-		if len(line) > maxBytes {
-			left, winBytes = right+1, 0
-			continue
-		}
-		if right > left {
-			winBytes += 1 + len(line)
-		} else {
-			winBytes = len(line)
-		}
-		for left < right && (winBytes > maxBytes || lineScores[left] <= 0) {
-			winBytes -= len(lines[left]) + 1
-			left++
-		}
-		if right == left || lineScores[right] <= 0 {
-			continue
-		}
-		spanScore := prefixScore[right+1] - prefixScore[left]
-		if spanScore > bestScore+1e-9 || (math.Abs(spanScore-bestScore) <= 1e-9 && right-left < coreEnd-coreStart) {
-			bestScore, coreStart, coreEnd = spanScore, left, right
-		}
-	}
-	return coreStart, coreEnd
-}
-
-func clipLongLineUTF8(line string, queryTerms []string, lowerQuery string, maxBytes int) string {
-	if !utf8.ValidString(line) {
-		line = strings.ToValidUTF8(line, "")
-	}
-	if len(line) <= maxBytes {
-		return line
-	}
-	lowerLine := strings.ToLower(line)
-	anchor := -1
-	if lowerQuery != "" {
-		anchor = strings.Index(lowerLine, lowerQuery)
-	}
+func countMatchedTerms(docFreq, termFreq map[string]int, queryTerms []string) {
 	for _, term := range queryTerms {
-		if idx := strings.Index(lowerLine, term); anchor < 0 && term != "" && idx >= 0 {
-			anchor = idx
+		if termFreq[term] > 0 {
+			docFreq[term]++
 		}
 	}
-	start := max(0, min(max(0, anchor), len(line)-1)-maxBytes/3)
-	for start < len(line) && !utf8.RuneStart(line[start]) {
-		start++
+}
+
+func scoreSearchCandidate(cand searchCandidate, queryTerms []string, idfByTerm map[string]float64, lowerQuery string, avgDocLen float64) (float64, bool) {
+	matched, score := 0, 0.0
+	lenNorm := bm25K1 * (1.0 - bm25B + bm25B*(float64(cand.docLen)/avgDocLen))
+	for _, term := range queryTerms {
+		if tf := float64(cand.termFreq[term]); tf > 0 {
+			matched++
+			score += idfByTerm[term] * (tf * (bm25K1 + 1.0)) / (tf + lenNorm)
+		}
 	}
-	if maxBytes < 6 {
-		chunk, _ := truncateUTF8(line[start:], maxBytes)
-		return chunk
+	if matched == 0 {
+		return 0, false
 	}
-	prefix := ""
-	if start > 0 {
-		prefix = "..."
+	if lowerQuery != "" && strings.Contains(strings.ToLower(cand.body), lowerQuery) {
+		score += phraseSubstringBonus
 	}
-	if budget := maxBytes - len(prefix); len(line[start:]) <= budget {
-		return prefix + line[start:]
+	totalScore := score + cand.scoreBoost
+	if math.IsNaN(totalScore) || math.IsInf(totalScore, 0) || totalScore < 0 {
+		totalScore = 0
 	}
-	chunk, _ := truncateUTF8(line[start:], max(0, maxBytes-len(prefix)-3))
-	return prefix + chunk + "..."
+	return totalScore, true
 }

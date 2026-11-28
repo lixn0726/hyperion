@@ -1221,23 +1221,56 @@ func TestNoWorkspaceCapsSwitch(t *testing.T) {
 	clearHarnessEnv(t)
 	t.Setenv("OPENAI_API_KEY", "sk-test-noworkspace")
 
-	opts, err := parseOptions([]string{"-provider", "openai", "-no-workspace-caps"})
+	workDir := t.TempDir()
+
+	// By default in local-bun CLI sessions, redundant host.workspace.* capabilities are skipped.
+	defaultOpts, err := parseOptions([]string{"-provider", "openai", "-cwd", workDir})
+	if err != nil {
+		t.Fatalf("parseOptions default failed: %v", err)
+	}
+	if defaultOpts.workspaceCaps || defaultOpts.noWorkspaceCaps || defaultOpts.readOnly {
+		t.Fatalf("unexpected default switches: %+v", defaultOpts)
+	}
+	if leanCaps := collectCapabilities(defaultOpts, nil); len(leanCaps) != 0 {
+		t.Fatalf("expected 0 default capabilities in lean local-bun mode, got %+v", leanCaps)
+	}
+
+	// -workspace-caps opts into mounting host.workspace.read_file and host.workspace.write_file.
+	wsOpts, err := parseOptions([]string{"-provider", "openai", "-cwd", workDir, "-workspace-caps"})
+	if err != nil {
+		t.Fatalf("parseOptions -workspace-caps failed: %v", err)
+	}
+	if !wsOpts.workspaceCaps {
+		t.Fatal("expected wsOpts.workspaceCaps=true")
+	}
+	mountedCaps := collectCapabilities(wsOpts, nil)
+	if len(mountedCaps) != 2 || mountedCaps[0].FullName() != "workspace.read_file" || mountedCaps[1].FullName() != "workspace.write_file" {
+		t.Fatalf("unexpected -workspace-caps capabilities: %+v", mountedCaps)
+	}
+
+	// -no-workspace-caps remains accepted for backward CLI compatibility and overrides -workspace-caps.
+	overrideOpts, err := parseOptions([]string{"-provider", "openai", "-cwd", workDir, "-workspace-caps", "-no-workspace-caps"})
 	if err != nil {
 		t.Fatalf("parseOptions -no-workspace-caps failed: %v", err)
 	}
-	if !opts.noWorkspaceCaps {
-		t.Fatal("expected opts.noWorkspaceCaps=true")
+	if !overrideOpts.noWorkspaceCaps {
+		t.Fatal("expected overrideOpts.noWorkspaceCaps=true")
+	}
+	if pureCaps := collectCapabilities(overrideOpts, nil); len(pureCaps) != 0 {
+		t.Fatalf("expected 0 capabilities when -no-workspace-caps overrides, got %+v", pureCaps)
 	}
 
-	workDir := t.TempDir()
-	defaultCaps := collectCapabilities(workDir, false, nil)
-	if len(defaultCaps) != 2 || defaultCaps[0].FullName() != "workspace.read_file" || defaultCaps[1].FullName() != "workspace.write_file" {
-		t.Fatalf("unexpected default capabilities: %+v", defaultCaps)
+	// -workspace-caps + -read-only filters out mutating capabilities (workspace.write_file).
+	roWsOpts, err := parseOptions([]string{"-provider", "openai", "-cwd", workDir, "-workspace-caps", "-read-only"})
+	if err != nil {
+		t.Fatalf("parseOptions -workspace-caps -read-only failed: %v", err)
 	}
-
-	pureCaps := collectCapabilities(workDir, true, nil)
-	if len(pureCaps) != 0 {
-		t.Fatalf("expected 0 capabilities with noWorkspaceCaps=true, got %+v", pureCaps)
+	if !roWsOpts.readOnly || !roWsOpts.workspaceCaps {
+		t.Fatalf("expected readOnly=true and workspaceCaps=true, got %+v", roWsOpts)
+	}
+	roCaps := collectCapabilities(roWsOpts, nil)
+	if len(roCaps) != 1 || roCaps[0].FullName() != "workspace.read_file" {
+		t.Fatalf("expected only workspace.read_file in -read-only -workspace-caps mode, got %+v", roCaps)
 	}
 
 	traceDir := t.TempDir()
@@ -1266,6 +1299,31 @@ func TestNoWorkspaceCapsSwitch(t *testing.T) {
 	preloadPath := filepath.Join(sess.TraceDir(), "steps", "_host_preload.ts")
 	if _, err := os.Stat(preloadPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no _host_preload.ts when Bridge is nil, stat err=%v", err)
+	}
+
+	// Verify openConfiguredSession wires opts.readOnly into Session Config.ReadOnly.
+	roTraceDir := t.TempDir()
+	roOpts := roWsOpts
+	roOpts.baseTraceDir = roTraceDir
+	roOpts.traceDir = roTraceDir
+	roOpts.traceDirSet = true
+	roSess, err := openConfiguredSession(roOpts, stubModelClient{}, stubSandbox{}, nil)
+	if err != nil {
+		t.Fatalf("openConfiguredSession -read-only failed: %v", err)
+	}
+	defer func() { _ = roSess.Close(context.Background()) }()
+
+	roSnap := roSess.PromptSnapshot()
+	if roSnap.Sandbox.Filesystem != hydrion.FilesystemWorkspaceRO {
+		t.Fatalf("expected workspace-ro on -read-only session snapshot, got %q", roSnap.Sandbox.Filesystem)
+	}
+	if strings.Contains(roSnap.RuntimeDecls, "editFile") {
+		t.Fatalf("expected -read-only RuntimeDecls to omit editFile, got %q", roSnap.RuntimeDecls)
+	}
+	for _, toolDef := range roSnap.Tools {
+		if toolDef.Name == "edit_file" {
+			t.Fatalf("expected -read-only session tools to omit edit_file, got %+v", roSnap.Tools)
+		}
 	}
 }
 

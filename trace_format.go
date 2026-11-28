@@ -7,14 +7,17 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"hydrion/internal/scrub"
 	"hydrion/model"
 )
 
 const (
-	maxToolStreamBytes = 12 * 1024
-	maxSlugLen         = 32
+	maxToolStreamBytes  = 12 * 1024
+	headToolStreamBytes = 9 * 1024
+	tailToolStreamBytes = 3 * 1024
+	maxSlugLen          = 32
 )
 
 type traceSink interface {
@@ -185,11 +188,11 @@ func FormatCompactionCheckpoint(summary string) string {
 }
 
 // FormatToolResult formats an ExecResult concisely for the LLM, capping each
-// output stream at 12 KiB with UTF-8 safe truncation and referencing outPath
-// when output is truncated.
+// output stream at 12 KiB (Head 9 KiB + Tail 3 KiB with UTF-8 safe boundaries)
+// and referencing outPath when output is truncated.
 func FormatToolResult(res ExecResult, outPath string) string {
-	stdout, stdoutTrunc := truncateUTF8(scrub.ScrubText(res.Stdout), maxToolStreamBytes)
-	stderr, stderrTrunc := truncateUTF8(scrub.ScrubText(res.Stderr), maxToolStreamBytes)
+	stdout, stdoutTrunc := truncateToolStream("stdout", scrub.ScrubText(res.Stdout))
+	stderr, stderrTrunc := truncateToolStream("stderr", scrub.ScrubText(res.Stderr))
 	truncated := res.Truncated || stdoutTrunc || stderrTrunc
 
 	var b strings.Builder
@@ -203,11 +206,50 @@ func FormatToolResult(res ExecResult, outPath string) string {
 		fmt.Fprintf(&b, "full_output_file: %s\n", outPath)
 	}
 
-	writeStreamSection(&b, "stdout", stdout, stdoutTrunc)
+	writeStreamSection(&b, "stdout", stdout)
 	if stderr != "" || stderrTrunc {
-		writeStreamSection(&b, "stderr", stderr, stderrTrunc)
+		writeStreamSection(&b, "stderr", stderr)
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func truncateToolStream(streamName, s string) (string, bool) {
+	if len(s) <= maxToolStreamBytes {
+		return s, false
+	}
+	headEnd := trimUTF8End(s, headToolStreamBytes)
+	tailStart := trimUTF8Start(s, len(s)-tailToolStreamBytes)
+	head := s[:headEnd]
+	omitted := s[headEnd:tailStart]
+	tail := s[tailStart:]
+	omittedLines := strings.Count(omitted, "\n")
+
+	var b strings.Builder
+	b.Grow(len(head) + len(tail) + 128)
+	b.WriteString(head)
+	if head != "" && !strings.HasSuffix(head, "\n") {
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "... [%s truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB] ...\n",
+		streamName, len(s), omittedLines)
+	b.WriteString(tail)
+	return b.String(), true
+}
+
+func trimUTF8End(s string, maxBytes int) int {
+	cut := min(maxBytes, len(s))
+	for step := 0; step < utf8.UTFMax-1 && cut > 0 && !utf8.RuneStart(s[cut]); step++ {
+		cut--
+	}
+	return cut
+}
+
+func trimUTF8Start(s string, minStart int) int {
+	start := max(0, minStart)
+	for step := 0; step < utf8.UTFMax-1 && start < len(s) && !utf8.RuneStart(s[start]); step++ {
+		start++
+	}
+	return start
 }
 
 func formatStepOutputFile(res ExecResult, stdout, stderr string) string {
@@ -227,7 +269,7 @@ func formatStepOutputFile(res ExecResult, stdout, stderr string) string {
 	return b.String()
 }
 
-func writeStreamSection(b *strings.Builder, name, content string, truncated bool) {
+func writeStreamSection(b *strings.Builder, name, content string) {
 	fmt.Fprintf(b, "\n[%s]\n", name)
 	if content == "" {
 		b.WriteString("(empty)\n")
@@ -236,9 +278,6 @@ func writeStreamSection(b *strings.Builder, name, content string, truncated bool
 	b.WriteString(content)
 	if !strings.HasSuffix(content, "\n") {
 		b.WriteByte('\n')
-	}
-	if truncated {
-		fmt.Fprintf(b, "... [%s truncated at 12 KiB]\n", name)
 	}
 }
 

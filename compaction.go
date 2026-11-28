@@ -279,65 +279,6 @@ func (cm *ContextManager) CompactNow(ctx context.Context, turn int, messages []S
 	return res, err
 }
 
-// BuildHistorySearchInput constructs visibility-filtered inputs for the search_history tool.
-func (cm *ContextManager) BuildHistorySearchInput(
-	query string,
-	limit int,
-	traceFile string,
-	traceDir string,
-	liveMessages []SequencedMessage,
-	archivedMessages []SequencedMessage,
-) HistorySearchInput {
-	if cm == nil {
-		return HistorySearchInput{Query: query, Limit: limit, TraceFile: traceFile, TraceDir: traceDir}
-	}
-	policy := normalizeContextPolicy(cm.policy, cm.lastRenderedModel)
-	activeTiers, _ := ComputeCompartmentTiersWithEstimator(cm.m0Compartments, policy.HistoryBudgetTokens, policy.TokenEstimator)
-	for _, seg := range cm.m1Compartments {
-		activeTiers[seg.ID] = TierP1
-	}
-	allCompartments := append(cloneCompartmentSlice(cm.m0Compartments), cloneCompartmentSlice(cm.m1Compartments)...)
-	var inMemArchive []SequencedMessage
-	if strings.TrimSpace(traceFile) == "" {
-		inMemArchive = mergeArchivedMessages(archivedMessages, liveMessages, cm.coveredThroughSeq)
-	}
-	return HistorySearchInput{
-		Query:             query,
-		Limit:             limit,
-		Compartments:      allCompartments,
-		ActiveM0Tiers:     activeTiers,
-		CoveredThroughSeq: cm.coveredThroughSeq,
-		ArchivedMessages:  inMemArchive,
-		TraceFile:         traceFile,
-		TraceDir:          traceDir,
-		HiddenStepFiles:   cm.collectHiddenStepFiles(liveMessages),
-		TraceCache:        &cm.traceCache,
-	}
-}
-
-func (cm *ContextManager) collectHiddenStepFiles(liveMessages []SequencedMessage) map[string]bool {
-	visibleToolIDs := make(map[string]bool)
-	keptAnyTail := false
-	for _, entry := range liveMessages {
-		if entry.Seq <= cm.coveredThroughSeq || (!keptAnyTail && cm.HasBaseline() && hasToolResultBlock(entry.Msg)) {
-			continue
-		}
-		keptAnyTail = true
-		for _, blk := range entry.Msg.Blocks {
-			if blk.Kind == model.BlockToolResult && blk.ToolUseID != "" && cm.frozenArchiveText[blk.ToolUseID] == "" && !strings.Contains(blk.Text, "full_output_file:") {
-				visibleToolIDs[blk.ToolUseID] = true
-			}
-		}
-	}
-	hiddenSteps := make(map[string]bool)
-	for toolUseID, ref := range cm.artifactsByToolID {
-		if ref.OutFile != "" && !visibleToolIDs[toolUseID] {
-			hiddenSteps[ref.OutFile] = true
-		}
-	}
-	return hiddenSteps
-}
-
 func (cm *ContextManager) runAutoCompaction(ctx context.Context, passKind PassKind, policy resolvedContextPolicy, call *OutboundCall, estimatedTotal int64) (bool, error) {
 	if passKind == PassSteadyHit {
 		return false, nil
@@ -429,11 +370,11 @@ func (cm *ContextManager) applyBaselineFold(ctx context.Context, turn int, polic
 
 func (cm *ContextManager) persistFoldRecords(turn int, renderedBody string, firstKept, baselineCompID int, tokensBefore int64, newSeg Compartment, usage model.Usage, hasNewSeg, strictRecord bool) error {
 	if hasNewSeg && cm.recordCompartment != nil {
-		if err := cm.recordCompartment(newSeg); err != nil {
-			if strictRecord {
-				return err
-			}
-		} else {
+		err := cm.recordCompartment(newSeg)
+		if err != nil && strictRecord {
+			return err
+		}
+		if err == nil {
 			cm.nextCompartmentID = max(cm.nextCompartmentID, newSeg.ID+1)
 		}
 	}
@@ -533,9 +474,19 @@ func (cm *ContextManager) resolveSummaryTarget() (model.Client, string, string, 
 	resolvedModel := cmp.Or(summaryModel, baseModel)
 	resolvedEffort := strings.TrimSpace(cm.policy.SummaryReasoningEffort)
 	if resolvedEffort == "" && cm.policy.SummaryClient == nil && summaryModel == "" {
-		resolvedEffort = baseEffort
+		resolvedEffort = capInheritedSummaryEffort(baseEffort)
 	}
 	return client, resolvedModel, resolvedEffort, nil
+}
+
+func capInheritedSummaryEffort(baseEffort string) string {
+	trimmed := strings.TrimSpace(baseEffort)
+	switch strings.ToLower(trimmed) {
+	case "high", "xhigh", "max":
+		return "low"
+	default:
+		return trimmed
+	}
 }
 
 func (cm *ContextManager) requestSummary(ctx context.Context, systemPrompt, userPrompt string) (string, model.Usage, error) {

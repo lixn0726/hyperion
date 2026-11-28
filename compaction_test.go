@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -331,18 +333,31 @@ func TestCompactionSessionEnvPinningAcrossCompactions(t *testing.T) {
 		t.Fatalf("expected 4 main requests, got %d", len(mainReqs))
 	}
 	for _, callIdx := range []int{2, 3} {
-		m0Text := mainReqs[callIdx].Messages[0].Blocks[0].Text
-		if !strings.HasPrefix(m0Text, expectedEnv+"\n\n<context_checkpoint>\n") {
-			t.Fatalf("main request %d m[0] missing verbatim pinned <session_env> above <context_checkpoint>:\n%s", callIdx, m0Text)
+		m0Blocks := mainReqs[callIdx].Messages[0].Blocks
+		if len(m0Blocks) != 2 {
+			t.Fatalf("main request %d expected 2 blocks in m[0] (<session_env> + <context_checkpoint>), got %d: %+v", callIdx, len(m0Blocks), m0Blocks)
 		}
-		if !strings.Contains(m0Text, "CRITICAL_RULE_NEVER_DROP") || !strings.Contains(m0Text, "POST_TAG_SENTINEL_STILL_PINNED") {
-			t.Fatalf("main request %d m[0] truncated AGENTS.md at literal </session_env>:\n%s", callIdx, m0Text)
+		if !reflect.DeepEqual(m0Blocks[0], model.Block{Kind: model.BlockText, Text: expectedEnv, CacheBreakpoint: true}) {
+			t.Fatalf("main request %d m[0].Blocks[0] mismatch:\ngot:  %+v\nwant: %q (CacheBreakpoint=true)", callIdx, m0Blocks[0], expectedEnv)
+		}
+		if !strings.Contains(m0Blocks[0].Text, "CRITICAL_RULE_NEVER_DROP") || !strings.Contains(m0Blocks[0].Text, "POST_TAG_SENTINEL_STILL_PINNED") {
+			t.Fatalf("main request %d m[0].Blocks[0] truncated AGENTS.md at literal </session_env>:\n%s", callIdx, m0Blocks[0].Text)
+		}
+		if m0Blocks[1].Kind != model.BlockText || !m0Blocks[1].CacheBreakpoint ||
+			!strings.HasPrefix(m0Blocks[1].Text, "<context_checkpoint>\n") || !strings.HasSuffix(m0Blocks[1].Text, "\n</context_checkpoint>") {
+			t.Fatalf("main request %d m[0].Blocks[1] invalid checkpoint block: %+v", callIdx, m0Blocks[1])
 		}
 		for msgIdx := 1; msgIdx < len(mainReqs[callIdx].Messages); msgIdx++ {
 			if strings.Contains(extractText(mainReqs[callIdx].Messages[msgIdx]), "<session_env>") {
 				t.Fatalf("main request %d duplicated <session_env> in tail message %d", callIdx, msgIdx)
 			}
 		}
+	}
+	if !bytes.Equal(mustMarshalJSON(t, mainReqs[2].Messages[0].Blocks[0]), mustMarshalJSON(t, mainReqs[3].Messages[0].Blocks[0])) {
+		t.Fatalf("<session_env> Block[0] drifted across compactions")
+	}
+	if bytes.Equal(mustMarshalJSON(t, mainReqs[2].Messages[0].Blocks[1]), mustMarshalJSON(t, mainReqs[3].Messages[0].Blocks[1])) {
+		t.Fatalf("expected <context_checkpoint> Block[1] to advance after second compaction")
 	}
 }
 
@@ -681,11 +696,11 @@ func TestCompactionPassSoftDeltaPreservesM0AndArchivesStaleRunCodeOnly(t *testin
 
 	mainAfterTurn2 := client.snapshotMainRequests()
 	initialM0 := mainAfterTurn2[1].Messages[0]
-	if len(initialM0.Blocks) != 1 || !initialM0.Blocks[0].CacheBreakpoint {
-		t.Fatalf("expected initial m[0] CacheBreakpoint=true, got %+v", initialM0)
+	if len(initialM0.Blocks) != 2 || !initialM0.Blocks[0].CacheBreakpoint || !initialM0.Blocks[1].CacheBreakpoint {
+		t.Fatalf("expected initial m[0] with 2 CacheBreakpoint=true blocks (<session_env> + <context_checkpoint>), got %+v", initialM0)
 	}
-	if !strings.Contains(initialM0.Blocks[0].Text, "Initial M0 baseline from turn 1") {
-		t.Fatalf("unexpected initial m[0] text:\n%s", initialM0.Blocks[0].Text)
+	if !strings.Contains(initialM0.Blocks[1].Text, "Initial M0 baseline from turn 1") {
+		t.Fatalf("unexpected initial m[0] checkpoint block:\n%s", initialM0.Blocks[1].Text)
 	}
 
 	clock.Advance(30 * time.Second)
@@ -747,8 +762,8 @@ func TestCompactionPassSoftDeltaPreservesM0AndArchivesStaleRunCodeOnly(t *testin
 	if !bytes.Equal(mustMarshalJSON(t, turn4MainReq.Messages[0]), mustMarshalJSON(t, initialM0)) {
 		t.Fatalf("PassSoftDelta mutated m[0]!\nbefore: %s\nafter:  %s", mustMarshalJSON(t, initialM0), mustMarshalJSON(t, turn4MainReq.Messages[0]))
 	}
-	if !turn4MainReq.Messages[0].Blocks[0].CacheBreakpoint {
-		t.Fatalf("expected m[0].Blocks[0].CacheBreakpoint == true")
+	if len(turn4MainReq.Messages[0].Blocks) != 2 || !turn4MainReq.Messages[0].Blocks[0].CacheBreakpoint || !turn4MainReq.Messages[0].Blocks[1].CacheBreakpoint {
+		t.Fatalf("expected both m[0] blocks to retain CacheBreakpoint == true, got %+v", turn4MainReq.Messages[0].Blocks)
 	}
 
 	m1Text := turn4MainReq.Messages[1].Blocks[0].Text
@@ -890,7 +905,10 @@ func TestCompactionOpportunisticHardFoldAndResumeFidelity(t *testing.T) {
 		}
 
 		turn5MainReq := client.snapshotMainRequests()[6]
-		turn5M0Text := turn5MainReq.Messages[0].Blocks[0].Text
+		if len(turn5MainReq.Messages[0].Blocks) != 2 {
+			t.Fatalf("expected 2 blocks in Turn 5 m[0], got %+v", turn5MainReq.Messages[0].Blocks)
+		}
+		turn5M0Text := turn5MainReq.Messages[0].Blocks[1].Text
 		if !strings.Contains(turn5M0Text, "<context_checkpoint>") ||
 			!strings.Contains(turn5M0Text, "### [C1 ·") ||
 			!strings.Contains(turn5M0Text, "Baseline M0 v1") ||
@@ -1116,7 +1134,10 @@ func TestCompactionOpportunisticHardFoldAndResumeFidelity(t *testing.T) {
 		if len(switchedMain) != 1 {
 			t.Fatalf("expected 1 main request on switchedClient, got %d", len(switchedMain))
 		}
-		switchedM0Text := switchedMain[0].Messages[0].Blocks[0].Text
+		if len(switchedMain[0].Messages[0].Blocks) != 2 {
+			t.Fatalf("expected 2 blocks in switched model m[0], got %+v", switchedMain[0].Messages[0].Blocks)
+		}
+		switchedM0Text := switchedMain[0].Messages[0].Blocks[1].Text
 		if !strings.Contains(switchedM0Text, "<context_checkpoint>") ||
 			!strings.Contains(switchedM0Text, "### [C1 ·") ||
 			!strings.Contains(switchedM0Text, "Initial Claude M0") ||
@@ -1209,7 +1230,7 @@ func TestCompactionSummarizerFailOpenVsManualCompactError(t *testing.T) {
 				testTextResponse(padCompactionTokens("turn-1-reply", 950), model.Usage{}),
 				testTextResponse(padCompactionTokens("turn-2-kept-in-tail", 900), model.Usage{}),
 				func(req model.Request) (model.Response, []model.StreamEvent, error) {
-					if !strings.Contains(req.Messages[0].Blocks[0].Text, "Prior good M0 checkpoint") {
+					if !strings.Contains(extractText(req.Messages[0]), "Prior good M0 checkpoint") {
 						t.Fatalf("expected prior-good m[0] preserved on soft-delta fail-open, got %+v", req.Messages[0])
 					}
 					if len(req.Messages) > 1 && strings.Contains(extractText(req.Messages[1]), "<context_delta>") {
@@ -1579,7 +1600,7 @@ func TestCompactionHardFoldStreamErrorRollsBackUnansweredPromptAcrossResume(t *t
 					if messagesContainText(req.Messages, "DOOMED_UNANSWERED_PROMPT") {
 						t.Fatalf("in-memory retry leaked unanswered failed prompt:\n%+v", req.Messages)
 					}
-					if len(req.Messages) != 2 || !strings.Contains(req.Messages[0].Blocks[0].Text, "Folded Turn 1 before failed stream") {
+					if len(req.Messages) != 2 || !strings.Contains(extractText(req.Messages[0]), "Folded Turn 1 before failed stream") {
 						t.Fatalf("expected [m0, clean_retry_prompt] on in-memory retry, got %+v", req.Messages)
 					}
 					return model.Response{
@@ -1692,7 +1713,7 @@ func TestCompactionHardFoldStreamErrorRollsBackUnansweredPromptAcrossResume(t *t
 					if messagesContainText(req.Messages, "DOOMED_UNANSWERED_PROMPT") {
 						t.Fatalf("resumed session leaked unanswered prompt: %+v", req.Messages)
 					}
-					if len(req.Messages) != 2 || !strings.Contains(req.Messages[0].Blocks[0].Text, "Folded Turn 1 before failed stream") {
+					if len(req.Messages) != 2 || !strings.Contains(extractText(req.Messages[0]), "Folded Turn 1 before failed stream") {
 						t.Fatalf("expected [m0, clean_prompt] on resumed session, got %+v", req.Messages)
 					}
 					return model.Response{
@@ -1796,10 +1817,14 @@ func TestExtractSessionEnvHeaderWithoutProjectDocPreservesQuotedClosingTags(t *t
 	}
 
 	mainReqs := client.snapshotMainRequests()
-	m0Text := mainReqs[2].Messages[0].Blocks[0].Text
-	if !strings.HasPrefix(m0Text, expectedEnv+"\n\n<context_checkpoint>\n") {
-		t.Fatalf("m[0] corrupted session_env header with quoted user prompt:\n%s", m0Text)
+	m0Blocks := mainReqs[2].Messages[0].Blocks
+	if len(m0Blocks) != 2 || m0Blocks[0].Text != expectedEnv || !m0Blocks[0].CacheBreakpoint {
+		t.Fatalf("m[0] corrupted session_env header block:\n%+v", m0Blocks)
 	}
+	if !strings.HasPrefix(m0Blocks[1].Text, "<context_checkpoint>\n") || !m0Blocks[1].CacheBreakpoint {
+		t.Fatalf("m[0] checkpoint block malformed:\n%+v", m0Blocks[1])
+	}
+	m0Text := extractText(mainReqs[2].Messages[0])
 	if strings.Contains(m0Text, "Explain why quoting") || strings.Contains(m0Text, "USER_PROMPT_TAIL_SENTINEL") {
 		t.Fatalf("m[0] swallowed user prompt into pinned sessionEnvHeader:\n%s", m0Text)
 	}
@@ -1814,4 +1839,238 @@ func TestExtractSessionEnvHeaderWithoutProjectDocPreservesQuotedClosingTags(t *t
 	if loaded.SessionEnvHeader != expectedEnv {
 		t.Fatalf("LoadedTrace.SessionEnvHeader = %q, want %q", loaded.SessionEnvHeader, expectedEnv)
 	}
+}
+
+// Case 11 — P1: Default Inherited SummaryReasoningEffort Caps High-Tier Efforts to "low" While Honoring Explicit Overrides.
+func TestCompactionSummaryReasoningEffortCappingAndExplicitOverride(t *testing.T) {
+	ctx := context.Background()
+	msgs := []SequencedMessage{
+		{Seq: 1, Msg: textMessage(model.RoleUser, padCompactionTokens("u1", 200))},
+		{Seq: 2, Msg: textMessage(model.RoleAssistant, padCompactionTokens("a1", 200))},
+		{Seq: 3, Msg: textMessage(model.RoleUser, "tail")},
+	}
+
+	t.Run("default inherited effort caps max/xhigh/high case-insensitively to low and keeps lower tiers intact", func(t *testing.T) {
+		cases := []struct {
+			baseEffort string
+			wantEffort string
+		}{
+			{baseEffort: "max", wantEffort: "low"},
+			{baseEffort: "MAX", wantEffort: "low"},
+			{baseEffort: "xhigh", wantEffort: "low"},
+			{baseEffort: "XHigh", wantEffort: "low"},
+			{baseEffort: "high", wantEffort: "low"},
+			{baseEffort: "  HIGH  ", wantEffort: "low"},
+			{baseEffort: "medium", wantEffort: "medium"},
+			{baseEffort: "low", wantEffort: "low"},
+			{baseEffort: "minimal", wantEffort: "minimal"},
+			{baseEffort: "off", wantEffort: "off"},
+			{baseEffort: "", wantEffort: ""},
+		}
+		for _, tc := range cases {
+			client := &compactionModelClient{
+				summaryResponses: []compactionResponder{
+					testCompartmentResponse(75, "## Goals\n- Effort check", "- Effort P2", "Effort P3.", "effort", model.Usage{}),
+				},
+			}
+			cm := NewContextManager(
+				ContextPolicy{ProtectedTailTokens: 30},
+				func() (model.Client, string, string) { return client, "gpt-5.4", tc.baseEffort },
+				nil,
+				nil,
+			)
+			if _, err := cm.CompactNow(ctx, 1, msgs); err != nil {
+				t.Fatalf("CompactNow(baseEffort=%q): %v", tc.baseEffort, err)
+			}
+			reqs := client.snapshotSummaryRequests()
+			if len(reqs) != 1 || reqs[0].ReasoningEffort != tc.wantEffort {
+				t.Fatalf("baseEffort=%q -> summary ReasoningEffort=%q, want %q", tc.baseEffort, reqs[0].ReasoningEffort, tc.wantEffort)
+			}
+		}
+
+		// End-to-end Session verification: main turns keep "max" while /compact drops to "low".
+		sessClient := &compactionModelClient{
+			provider: "openai",
+			mainResponses: []compactionResponder{
+				testTextResponse(padCompactionTokens("turn-1-reply", 220), model.Usage{}),
+				testTextResponse("turn-2-reply", model.Usage{}),
+			},
+			summaryResponses: []compactionResponder{
+				testCompartmentResponse(80, "## Goals\n- Session max capped", "- Capped P2", "Capped P3.", "capped", model.Usage{}),
+			},
+		}
+		sess, err := NewSession(sessClient, &fakeSandbox{spec: testTraceSandboxSpec()}, Config{
+			Model:           "gpt-5.4",
+			ReasoningEffort: "max",
+			WorkDir:         t.TempDir(),
+			Context:         ContextPolicy{ContextWindowTokens: 50_000, ProtectedTailTokens: 20},
+		})
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		defer func() { _ = sess.Close(ctx) }()
+
+		if _, err := sess.RunTurn(ctx, padCompactionTokens("turn-1-prompt", 200), nil); err != nil {
+			t.Fatalf("RunTurn 1: %v", err)
+		}
+		if comp, err := sess.Compact(ctx); err != nil || !comp.Performed {
+			t.Fatalf("Compact: res=%+v err=%v", comp, err)
+		}
+		if _, err := sess.RunTurn(ctx, "turn-2-prompt", nil); err != nil {
+			t.Fatalf("RunTurn 2: %v", err)
+		}
+		for i, mreq := range sessClient.snapshotMainRequests() {
+			if mreq.ReasoningEffort != "max" {
+				t.Fatalf("main request %d ReasoningEffort = %q, want %q", i, mreq.ReasoningEffort, "max")
+			}
+		}
+		sumReqs := sessClient.snapshotSummaryRequests()
+		if len(sumReqs) != 1 || sumReqs[0].ReasoningEffort != "low" {
+			t.Fatalf("session summary ReasoningEffort = %q, want %q", sumReqs[0].ReasoningEffort, "low")
+		}
+	})
+
+	t.Run("explicit ContextPolicy.SummaryReasoningEffort is honored verbatim", func(t *testing.T) {
+		for _, explicit := range []string{"high", "max", "off"} {
+			client := &compactionModelClient{
+				summaryResponses: []compactionResponder{
+					testCompartmentResponse(75, "## Goals\n- Explicit override", "- Explicit P2", "Explicit P3.", "explicit", model.Usage{}),
+				},
+			}
+			cm := NewContextManager(
+				ContextPolicy{ProtectedTailTokens: 30, SummaryReasoningEffort: "  " + explicit + "  "},
+				func() (model.Client, string, string) { return client, "gpt-5.4", "max" },
+				nil,
+				nil,
+			)
+			if _, err := cm.CompactNow(ctx, 1, msgs); err != nil {
+				t.Fatalf("CompactNow(explicit=%q): %v", explicit, err)
+			}
+			reqs := client.snapshotSummaryRequests()
+			if len(reqs) != 1 || reqs[0].ReasoningEffort != explicit {
+				t.Fatalf("explicit=%q -> summary ReasoningEffort=%q, want %q", explicit, reqs[0].ReasoningEffort, explicit)
+			}
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+// Case 12 — P3a: Separate <session_env> and <context_checkpoint> Blocks Preserve Provider Prefix Cache Across Compactions.
+func TestCompactionM0TwoBlockProviderWireCacheStability(t *testing.T) {
+	ctx := context.Background()
+	envHeader := "<session_env>\nworkdir: /repo\n</session_env>"
+
+	t.Run("renderProjectedMessages block topology for 1-block and 2-block m0 variants", func(t *testing.T) {
+		tail := []SequencedMessage{{Seq: 5, Msg: textMessage(model.RoleUser, "live prompt")}}
+
+		noEnv := renderProjectedMessages("", "### [C1 · seq 1..2 · P1]\nbody", "", 4, nil, tail)
+		if len(noEnv[0].Msg.Blocks) != 1 || !noEnv[0].Msg.Blocks[0].CacheBreakpoint || noEnv[0].Msg.Blocks[0].Text != FormatCompactionCheckpoint("### [C1 · seq 1..2 · P1]\nbody") {
+			t.Fatalf("unexpected m[0] when sessionEnvHeader is empty: %+v", noEnv[0].Msg.Blocks)
+		}
+
+		deltaOnly := renderProjectedMessages(envHeader, "", "### [C1 · seq 1..2 · P1]\ndelta", 4, nil, tail)
+		if len(deltaOnly[0].Msg.Blocks) != 1 || !deltaOnly[0].Msg.Blocks[0].CacheBreakpoint || deltaOnly[0].Msg.Blocks[0].Text != envHeader {
+			t.Fatalf("unexpected m[0] when m0Body is empty: %+v", deltaOnly[0].Msg.Blocks)
+		}
+	})
+
+	t.Run("Anthropic caps total cache_control breakpoints at 4 and keeps <session_env> cached across checkpoint rewrites", func(t *testing.T) {
+		var payloads []map[string]any
+		antClient := &model.AnthropicClient{
+			APIKey:  "sk-ant-test",
+			BaseURL: "https://anthropic.example",
+			HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				raw, _ := io.ReadAll(r.Body)
+				var parsed map[string]any
+				if err := json.Unmarshal(raw, &parsed); err != nil {
+					t.Fatalf("unmarshal anthropic payload: %v", err)
+				}
+				payloads = append(payloads, parsed)
+				sse := "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
+					"event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n" +
+					"event: content_block_stop\ndata: {\"index\":0}\n\n" +
+					"event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(sse))}, nil
+			})},
+		}
+
+		for _, m0Body := range []string{"checkpoint-v1", "checkpoint-v2"} {
+			proj := renderProjectedMessages(envHeader, m0Body, "", 2, nil, []SequencedMessage{
+				{Seq: 3, Msg: textMessage(model.RoleAssistant, "ack")},
+				{Seq: 4, Msg: textMessage(model.RoleUser, "next")},
+			})
+			wire := (&OutboundCall{Messages: proj}).WireMessages()
+			if _, err := antClient.Stream(ctx, model.Request{
+				Model:    "claude-sonnet-4-6",
+				System:   "sys",
+				Tools:    BuiltInToolDefs(),
+				Messages: wire,
+			}, nil); err != nil {
+				t.Fatalf("AnthropicClient.Stream: %v", err)
+			}
+		}
+
+		for idx, p := range payloads {
+			rawJSON, _ := json.Marshal(p)
+			if got := strings.Count(string(rawJSON), `"cache_control"`); got != 4 {
+				t.Fatalf("payload %d cache_control count = %d, want 4:\n%s", idx, got, rawJSON)
+			}
+			msgs := p["messages"].([]any)
+			m0Content := msgs[0].(map[string]any)["content"].([]any)
+			if len(m0Content) != 2 {
+				t.Fatalf("payload %d expected 2 content blocks in messages[0], got %d", idx, len(m0Content))
+			}
+			blk0, blk1 := m0Content[0].(map[string]any), m0Content[1].(map[string]any)
+			if blk0["text"] != envHeader || blk0["cache_control"] == nil {
+				t.Fatalf("payload %d expected cached <session_env> at content[0], got %+v", idx, blk0)
+			}
+			if blk1["cache_control"] != nil {
+				t.Fatalf("payload %d expected content[1] cache_control trimmed to respect 4-slot budget, got %+v", idx, blk1)
+			}
+		}
+	})
+
+	t.Run("OpenAI keeps <session_env> as exact leading user prefix across checkpoint rewrites", func(t *testing.T) {
+		var userMsg0 []string
+		oaiClient := &model.OpenAIClient{
+			APIKey:  "sk-oai-test",
+			BaseURL: "https://openai.example/v1",
+			HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				raw, _ := io.ReadAll(r.Body)
+				var parsed struct {
+					Messages []struct {
+						Role    string `json:"role"`
+						Content string `json:"content"`
+					} `json:"messages"`
+				}
+				if err := json.Unmarshal(raw, &parsed); err != nil {
+					t.Fatalf("unmarshal openai payload: %v", err)
+				}
+				userMsg0 = append(userMsg0, parsed.Messages[1].Content)
+				sse := "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(sse))}, nil
+			})},
+		}
+
+		for _, m0Body := range []string{"checkpoint-v1", "checkpoint-v2"} {
+			proj := renderProjectedMessages(envHeader, m0Body, "", 2, nil, []SequencedMessage{
+				{Seq: 3, Msg: textMessage(model.RoleUser, "next")},
+			})
+			if _, err := oaiClient.Stream(ctx, model.Request{
+				Model:    "gpt-5.4",
+				System:   "sys",
+				Messages: (&OutboundCall{Messages: proj}).WireMessages(),
+			}, nil); err != nil {
+				t.Fatalf("OpenAIClient.Stream: %v", err)
+			}
+		}
+		for idx, content := range userMsg0 {
+			if !strings.HasPrefix(content, envHeader+"<context_checkpoint>\n") {
+				t.Fatalf("OpenAI request %d lost leading <session_env> prefix:\n%s", idx, content)
+			}
+		}
+	})
 }

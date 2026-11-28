@@ -74,7 +74,7 @@ func runAgentSession(opts options) error {
 		lines = startStdinReader(os.Stdin)
 	}
 
-	caps := collectCapabilities(opts.cwd, opts.noWorkspaceCaps, mcpClients)
+	caps := collectCapabilities(opts, mcpClients)
 	var bridge *hydrion.HostBridge
 	if len(caps) > 0 {
 		approver := newTerminalApprover(opts.autoApprove, lines, os.Stdin, os.Stderr)
@@ -85,7 +85,9 @@ func runAgentSession(opts options) error {
 		defer func() { _ = bridge.Close(context.Background()) }()
 	}
 
-	sandbox, err := hydrion.NewLocalBunSandbox("")
+	sandbox, err := hydrion.NewLocalBunSandboxWithOptions(hydrion.LocalBunOptions{
+		ReadOnly: opts.readOnly,
+	})
 	if err != nil {
 		return err
 	}
@@ -132,6 +134,7 @@ func openConfiguredSession(opts options, client model.Client, sandbox hydrion.Sa
 		MaxSteps:        opts.maxSteps,
 		ReasoningEffort: opts.reasoningEffort,
 		DumpLLMRequests: opts.dumpLLMRequests,
+		ReadOnly:        opts.readOnly,
 		Bridge:          bridge,
 	}
 	if opts.resumeSessionID != "" {

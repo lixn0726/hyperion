@@ -4,11 +4,11 @@
 
 ## 核心设计
 
-1. **Code-First 精简静态工具集（`tool_exec.go` / `edit_tool.go` / `search_tool.go`）**：模型面对确定性的内建工具定义（`run_code` 沙箱脚本执行、`edit_file` 工作区多 hunk 原子精确替换并返回 unified diff、`search_history` 跨已衰减分段、归档消息与 `steps/*.out.txt` 的 BM25 + 短语检索及 `O(L)` 滑窗摘要提取），跨轮次保持 Prompt Cache 前缀稳定。
-2. **可插拔 `Sandbox` 与多语言 Runtime Prelude（`sandbox.go` / `sandbox_bun.go` / `runtime_prelude.go`）**：执行环境与宿主能力解耦；`ExecRequest.PreludeCode` 由具体沙箱按原生机制注入（默认 `LocalBunSandbox` 自动挂载 `editFile` 精确编辑助手并映射至 `--preload`，关闭后拦截返回 `ErrSandboxClosed`），支持 `RuntimePreludeContributor` 按语言扩展运行时助手及 `WithCloseHooks` 关闭钩子。
-3. **Extension 能力接缝与双槽渐进衰减上下文管理（`extension.go` / `extension_hooks.go` / `compaction.go` / `context_projection.go` / `decay.go`）**：`Session.messages` 保留带单调 `Seq` 的只读历史事实，扩展按注册序确定性执行；内建 `ContextManager` 采用 `m[0]` 衰减基线（带缓存断点）+ `m[1]` 增量 `P1` 分段的双槽投影（`PassSteadyHit` / `PassSoftDelta` / `PassHardFold`），配合零分配二分预算压力求解器（`SolveBudgetPressure`）按重要度与年龄将不可变 `Compartment` 在 `P1..P5` 间连续衰减，支持独立 Historian 模型路由、增量缓存 `TraceSearchCache`、零 LLM 硬折叠与交互式 `/compact`（`cmd/hydrion/compact.go`）。
-4. **Capability Proxy、动态挂载与权限审批（`bridge.go` / `workspace_caps.go` / `sdkgen.go` / `mcp_client.go` / `mcp_transport.go`）**：外部 stdio MCP 服务（支持分页 `tools/list` 与自定义 `cwd`）与工作区能力经 `globalThis.host` 暴露给沙箱，密钥严格留在宿主进程；支持运行时动态注册能力、中间件拦截与写操作人工审批。
-5. **v2 Executable Trace 单一真相源与实时观测（`trace.go` / `trace_loader.go` / `trace_format.go` / `trace_index.go` / `inspect.go` / `inspect_reconstruct.go`）**：默认按工作区分桶落盘至 `~/.hydrion/traces/--<cwd>--/<session_id>/`，原子持久化 `prompt.json`、`summary.json`、可独立 `bun run` 的 `steps/NNN_*.ts`、脱敏输出 `steps/NNN_*.out.txt` 与 `version: 2`（含 `seq`、`compartment` 与 `compaction`）的 `trace.jsonl`；支持 O(1) 尾部快速校验与崩溃恢复、`TraceObserver` 锁外实时扇出，以及经 `EvalSymlinks` 严格路径禁锢的 `-inspect` / `-inspect-full` 请求重建。
+1. **Code-First 精简静态工具集（`tool_exec.go` / `edit_tool.go` / `search_tool.go` / `search_snippet.go`）**：模型面对确定性的内建工具定义（`run_code` 沙箱脚本执行、`edit_file` 工作区多 hunk 原子精确替换并返回 unified diff、`search_history` 跨已衰减分段、归档消息与 `steps/*.out.txt` 的 BM25 + 短语检索、跨源摘要去重、自适应摘要预算及 `TraceDir` 边界内的 `ref` + `start_line`/`end_line` 行段直读），只读模式下自动隐藏并拦截 `edit_file`，跨轮次保持 Prompt Cache 前缀稳定。
+2. **可插拔 `Sandbox`、只读沙箱隔离与多语言 Runtime Prelude（`sandbox.go` / `sandbox_bun.go` / `runtime_prelude.go`）**：执行环境与宿主能力解耦；`ExecRequest.PreludeCode` 由具体沙箱按原生机制注入（默认 `LocalBunSandbox` 注入 `readSpan(path, startLine?, endLine?)` 按行区间读取助手与 `editFile` 精确编辑助手并映射至 `--preload`，关闭后拦截返回 `ErrSandboxClosed`）；支持 `Config.ReadOnly` 与 `NewLocalBunSandboxWithOptions(LocalBunOptions{ReadOnly: true})`（`workspace-ro` 自动裁剪 `editFile` 并在 macOS 下经 `sandbox-exec` 强制拦截工作区写入），以及 `RuntimePreludeContributor` 与 `WithCloseHooks` 扩展点。
+3. **Extension 能力接缝与双槽渐进衰减上下文管理（`extension.go` / `extension_hooks.go` / `compaction.go` / `context_projection.go` / `context_wire.go` / `decay.go`）**：`Session.messages` 保留带单调 `Seq` 的只读历史事实，扩展按注册序确定性执行；内建 `ContextManager` 采用 `m[0]` 双独立缓存断点文本块（首块固定 `<session_env>` 保前缀缓存命中 + 次块 `<context_checkpoint>` 衰减基线）+ `m[1]` 增量 `P1` 分段的双槽投影（`PassSteadyHit` / `PassSoftDelta` / `PassHardFold`），配合零分配二分预算压力求解器（`SolveBudgetPressure`）将不可变 `Compartment` 在 `P1..P5` 间连续衰减；支持独立 Historian 模型路由（默认将继承自会话的 `max`/`xhigh`/`high` 推理强度收敛至 `low`，显式配置原样透传）、增量缓存 `TraceSearchCache`、零 LLM 硬折叠与交互式 `/compact`（`cmd/hydrion/compact.go`）。
+4. **Capability Proxy、按需挂载与权限审批（`bridge.go` / `workspace_caps.go` / `sdkgen.go` / `mcp_client.go` / `mcp_transport.go`）**：外部 stdio MCP 服务（支持分页 `tools/list` 与自定义 `cwd`）与工作区能力经 `globalThis.host` 暴露给沙箱（`local-bun` 默认跳过冗余 `host.workspace.*` RPC 定义以精简静态提示词前缀，可通过 `-workspace-caps` 显式挂载并在 `-read-only` 下自动过滤写能力），密钥严格留在宿主进程；支持运行时动态注册能力、中间件拦截与写操作人工审批。
+5. **v2 Executable Trace 单一真相源与实时观测（`trace.go` / `trace_loader.go` / `trace_format.go` / `trace_index.go` / `inspect.go` / `inspect_reconstruct.go`）**：默认按工作区分桶落盘至 `~/.hydrion/traces/--<cwd>--/<session_id>/`，原子持久化 `prompt.json`、`summary.json`、可独立 `bun run` 的 `steps/NNN_*.ts`、完整脱敏输出 `steps/NNN_*.out.txt`（在线工具回传采用 UTF-8 安全的 `12 KiB` Head `9 KiB` + Tail `3 KiB` 截断并附总字节数与省略行数提示）及 `version: 2` 的 `trace.jsonl`；支持 O(1) 尾部快速校验与崩溃恢复、`TraceObserver` 锁外实时扇出，以及经 `EvalSymlinks` 严格路径禁锢的 `-inspect` / `-inspect-full` 请求重建。
 
 ## 观测与设计沉淀
 
@@ -24,7 +24,7 @@
 hydrion/
 ├── go.mod                      # module hydrion（仅依赖 Go 标准库）
 ├── cmd/hydrion/                # 终端 CLI / REPL 入口与交互子命令
-│   ├── main.go                 # 参数解析、模型/MCP 装配与单次/续聊会话启动
+│   ├── main.go                 # 参数解析（含 -read-only / -workspace-caps）、模型/MCP 装配与会话启动
 │   ├── repl.go                 # 交互式 REPL、表驱动斜杠命令分发与流式事件渲染
 │   ├── compact.go              # /compact 手动上下文压缩命令与终端回显
 │   ├── inspect.go              # -inspect / -inspect-full 会话审计渲染器
@@ -40,30 +40,32 @@ hydrion/
 │   ├── anthropic.go            # Anthropic Messages SSE 客户端（自动 Prompt Cache 断点）
 │   ├── openai.go               # OpenAI Chat Completions SSE 客户端
 │   └── openai_responses.go     # OpenAI Responses SSE 客户端
-├── session.go                  # Session 构造、ResumeSession 水合、并发安全 Stats 与生命周期控制
+├── session.go                  # Session 构造、Config.ReadOnly 生效边界、ResumeSession 水合与并发安全 Stats
 ├── loop.go                     # Session.RunTurn 双层循环、AddEventSink 事件扇出与消息快照修剪
-├── tool_exec.go                # 内建/扩展工具分发、ToolCallInterceptor 中间件与 1:1 tool_result 补全
+├── tool_exec.go                # 内建/扩展工具分发、只读模式 edit_file 拦截与 1:1 tool_result 补全
 ├── edit_tool.go                # edit_file 多 hunk 原子精确替换与工作区边界校验
 ├── diff.go                     # 有界线性回退 Myers 差分与紧凑 unified diff 生成
-├── search_tool.go              # search_history BM25 + 短语检索、O(L) 滑窗摘录与 TraceSearchCache
+├── search_tool.go              # search_history BM25 + 短语检索、候选打分排序与 TraceSearchCache
+├── search_snippet.go           # O(L) 滑窗摘录、自适应摘要预算、跨源指纹去重与受限 ref 行段直读
 ├── extension.go                # 核心 Extension / ToolExecutor 契约、OutboundCall 与 ExtensionRegistry
 ├── extension_hooks.go          # 可选扩展能力接缝（Prompt / RuntimePrelude / Turn / ToolCall 钩子）
-├── compaction.go               # ContextManager 双槽压缩编排、Historian 路由与 Compartment 持久化
-├── context_projection.go       # 纯函数水位判定、安全工具对切分、自定义分词估算与外发消息投影
+├── compaction.go               # ContextManager 双槽压缩编排、Historian 路由（含默认推理强度上限）与持久化
+├── context_projection.go       # 纯函数水位判定、自定义分词估算与外发消息投影入口
+├── context_wire.go             # m[0] 双块缓存断点（<session_env> + <context_checkpoint>）、陈旧输出冻结与检索装配
 ├── decay.go                    # Compartment 多分辨率 P1..P5 零分配预算压力求解与确定性衰减渲染
 ├── turn_queue.go               # 并发安全的 mid-turn Steer 与 FollowUp 队列
-├── sandbox.go                  # Sandbox 抽象契约、ErrSandboxClosed 与 WithCloseHooks 关闭扩展点
-├── sandbox_bun.go              # LocalBunSandbox 默认实现（内容寻址 --preload 与关闭防泄漏）
-├── runtime_prelude.go          # BuildRuntimePrelude 与内建/扩展沙箱辅助函数（如 TS/JS editFile）
+├── sandbox.go                  # Sandbox 契约、FilesystemWorkspaceRW/RO 与 WithCloseHooks 关闭扩展点
+├── sandbox_bun.go              # LocalBunSandbox 实现（LocalBunOptions{ReadOnly} 与 macOS sandbox-exec 写保护）
+├── runtime_prelude.go          # BuildRuntimePrelude 与内建沙箱辅助函数（readSpan / editFile 及只读自动裁剪）
 ├── bridge.go                   # HostBridge 本地回环 RPC、单步令牌、动态能力注册与中间件链
 ├── workspace_caps.go           # WorkspaceCapabilities 与防符号链接逃逸的工作区路径约束
 ├── sdkgen.go                   # 自动生成 TypeScript declare const host 与预加载代理脚本
 ├── mcp_client.go               # MCPServerConfig 解析、ConnectMCPStdio 与分页 tools/list 发现
 ├── mcp_transport.go            # 标准库 stdio JSON-RPC 2.0 帧传输、并发请求复用与子进程回收
-├── prompt.go                   # Cache-Safe 静态 BuildSystemPrompt 与首轮 BuildSessionEnvBlock
+├── prompt.go                   # Cache-Safe 静态 BuildSystemPrompt（感知只读与 12 KiB 截断边界）与 BuildSessionEnvBlock
 ├── trace.go                    # TraceWriter v2 惰性落盘与 TraceObserver 锁外实时观测扇出
 ├── trace_loader.go             # LoadTrace、O(1) 尾部快速校验 sanitizeTraceTail 与 v2 历史重建
-├── trace_format.go             # JSONL 事件结构、FormatToolResult / FormatCompactionCheckpoint 与脱敏
+├── trace_format.go             # JSONL 事件结构、12 KiB Head+Tail 截断 FormatToolResult（含省略行数）与脱敏
 ├── trace_index.go              # 工作区分桶映射、原子 summary.json 写入与会话索引检索
 ├── inspect.go                  # InspectTrace、PromptSnapshot / LLMCallSnapshot 与时间线解码
 └── inspect_reconstruct.go      # 外发 LLM 请求完整重建与 EvalSymlinks 严格禁锢的产物读取
@@ -83,22 +85,22 @@ hydrion/
 - **`ToolCallInterceptor`**：`BeforeToolCall(ctx context.Context, turn, step int, call *model.Block) (*model.Block, error)`（统一拦截内建 `run_code` / `edit_file` / `search_history` 与扩展工具；返回非 `nil` `*model.Block` 直接短路执行，返回 `error` 在 `ctx.Err() != nil` 时中止批次否则转为 `IsError: true` 的 `BlockToolResult`，严格维持 1:1 `tool_call <-> tool_result` 配对）与 `AfterToolCall(ctx context.Context, turn, step int, call model.Block, result *model.Block)`。
 - **实时事件流与并发安全状态读取**：`Config.EventSinks`（`[]func(Event)`）与 `(*Session).AddEventSink(sink func(Event)) func()` 支持多路订阅及回调内安全重入退订；`(*Session).Stats() SessionStats`（及 `TotalUsage` / `TurnCount` / `StepCount` / `MessageCount` / `PromptSnapshot`）在 `RunTurn` 运行期间可跨 goroutine 无竞态轮询。
 
-### 2. Context & Compaction（`compaction.go` / `context_projection.go` / `decay.go`）
+### 2. Context & Compaction（`compaction.go` / `context_projection.go` / `context_wire.go` / `decay.go`）
 
 `Config.Context`（`ContextPolicy`）提供零破坏性的压缩路由与度量扩展字段：
 
-- **独立 Historian 摘要模型路由**：`ContextPolicy.SummaryClient`（`model.Client`）、`ContextPolicy.SummaryModel`（`string`）、`ContextPolicy.SummaryReasoningEffort`（`string`）可将分段摘要卸载至轻量/低延迟模型，不污染主会话模型与推理强度。
+- **独立 Historian 摘要模型路由**：`ContextPolicy.SummaryClient`（`model.Client`）、`ContextPolicy.SummaryModel`（`string`）、`ContextPolicy.SummaryReasoningEffort`（`string`）可将分段摘要卸载至轻量/低延迟模型，不污染主会话模型与推理强度；未显式指定摘要模型与推理强度时，自动将主会话的 `max`/`xhigh`/`high` 收敛为 `low` 以降低 `/compact` 延迟与推理开销（显式设置 `SummaryReasoningEffort` 则原样采用）。
 - **自定义分词与分段观测**：`ContextPolicy.TokenEstimator`（`func(text string) int64`）替换默认字节估算并接入水位判定与预算求解；`ContextPolicy.CompartmentObserver`（`func(Compartment)`）在每次生成不可变 `Compartment` 时接收深拷贝通知。
 
 ### 3. Trace & Observability（`trace.go`）
 
 - **`TraceObserver` 与实时订阅**：`type TraceObserver func(TraceObservation)` 配合 `(*TraceWriter).AddObserver(obs TraceObserver) (unsubscribe func())`，每当 `trace.jsonl` 追加事件时在 `TraceWriter` 内部锁外推送带独立拷贝 `RawJSON` 的 `TraceObservation`，便于对接 WebSocket、OpenTelemetry 或外部存储而无死锁风险。
 
-### 4. HostBridge, MCP & Sandbox（`bridge.go` / `mcp_client.go` / `sandbox.go`）
+### 4. HostBridge, MCP & Sandbox（`bridge.go` / `mcp_client.go` / `sandbox.go` / `sandbox_bun.go`）
 
 - **`HostBridge` 动态能力与中间件**：`(*HostBridge).RegisterCapability(capDef Capability) error` 支持运行期动态挂载宿主能力（深拷贝 `InputSchema`）；`type CapabilityMiddleware func(ctx context.Context, meta ApprovalRequest, next func(context.Context, json.RawMessage) (any, error)) (any, error)` 与 `(*HostBridge).UseMiddleware(mw CapabilityMiddleware)` 在锁外包裹授权后的能力执行链。
 - **MCP 配置扩展**：`MCPServerConfig.Dir`（JSON 字段 `"cwd,omitempty"`）指定子进程工作目录，`ConnectMCPStdio` 自动处理带循环保护的多页 `tools/list` 游标分页。
-- **自定义 `Sandbox`**：实现 `Sandbox` 接口（`Spec() SandboxSpec`、`Exec(ctx context.Context, req ExecRequest, onChunk func(StreamChunk)) (ExecResult, error)`、`Close(ctx context.Context) error`）即可替换为容器、Seatbelt 或远端执行器，并通过 `Config.OnSandboxClose` / `WithCloseHooks` 绑定生命周期回收逻辑。
+- **只读会话与自定义 `Sandbox`**：设置 `Config.ReadOnly: true` 或使用 `NewLocalBunSandboxWithOptions(LocalBunOptions{ReadOnly: true})`（`FilesystemWorkspaceRO` / `"workspace-ro"`）可一键开启只读会话——自动隐藏并拒绝 `edit_file`、裁剪运行时 `editFile` 助手，并在 macOS 下以 `sandbox-exec` 强制拒绝工作区写入（保留工作区内嵌 `-trace-dir` 落盘权限）；实现 `Sandbox` 接口即可替换为容器或远端执行器，并通过 `Config.OnSandboxClose` / `WithCloseHooks` 绑定回收逻辑。
 
 ### 5. Model Transport & Secret Scrubbing（`model/middleware.go` / `model/sse.go` / `internal/scrub/scrub.go`）
 
@@ -116,9 +118,9 @@ go run ./cmd/hydrion -list-models
 # 2. 交互式 REPL（实时显示每步生成的源码与输出，支持 /compact、/prompt、/inspect [full]、/usage、/sessions、/quit）
 go run ./cmd/hydrion
 
-# 3. 单次执行（默认挂载 host.workspace.*；加 -no-workspace-caps 可切为纯 code-only 模式）
+# 3. 单次执行与只读沙箱模式（local-bun 默认跳过冗余 host.workspace.*，可用 -workspace-caps 按需挂载；-read-only 启用只读会话与 OS 级写保护）
 go run ./cmd/hydrion -p "读取当前目录的 go.mod 并统计所有 .go 文件行数"
-go run ./cmd/hydrion -no-workspace-caps -p "读取当前目录的 go.mod 并统计所有 .go 文件行数"
+go run ./cmd/hydrion -read-only -p "只读审计当前仓库的模块职责与锁顺序，不要修改任何文件"
 
 # 4. 跨重启续聊与历史审计
 go run ./cmd/hydrion -list-sessions

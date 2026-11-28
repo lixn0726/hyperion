@@ -39,7 +39,7 @@ type Config struct {
 	Model, WorkDir, TraceDir, SessionID string
 	MaxSteps, MaxTokens                 int
 	ReasoningEffort                     string
-	DumpLLMRequests                     bool
+	DumpLLMRequests, ReadOnly           bool
 	SDKDecls                            string
 	Bridge                              *HostBridge
 	OnSandboxClose                      []SandboxCloseHook
@@ -50,12 +50,9 @@ type Config struct {
 
 // SessionStats summarizes live session counters, active model settings, and cumulative usage.
 type SessionStats struct {
-	Turns           int
-	Steps           int
-	Messages        int
-	Model           string
-	ReasoningEffort string
-	TotalUsage      model.Usage
+	Turns, Steps, Messages int
+	Model, ReasoningEffort string
+	TotalUsage             model.Usage
 }
 
 // BuiltInToolDefs returns the static built-in tool schemas exposed to the model.
@@ -64,31 +61,36 @@ func BuiltInToolDefs() []model.ToolDef {
 	return []model.ToolDef{RunCodeToolDef(), EditFileToolDef(), SearchHistoryToolDef()}
 }
 
+func builtInToolDefsForMode(readOnly bool) []model.ToolDef {
+	if readOnly {
+		return []model.ToolDef{RunCodeToolDef(), SearchHistoryToolDef()}
+	}
+	return BuiltInToolDefs()
+}
+
 // Session owns conversation state, static prompt/tools, context compaction, extensions, and trace persistence.
 type Session struct {
-	metaMu                   sync.RWMutex
-	client                   model.Client
-	sandbox                  Sandbox
-	cfg                      Config
-	bridge                   *HostBridge
-	prelude                  RuntimePrelude
-	systemPrompt             string
-	messages                 []SequencedMessage
-	archivedMessages         []SequencedMessage
-	lastMsgSeq, turns, steps int
-	hasBaseline              bool
-	llmCalls                 int
-	lastInputTokens          int64
-	lastResponseAt           time.Time
-	contextMgr               *ContextManager
-	extensions               *ExtensionRegistry
-	trace                    traceSink
-	queue                    turnQueue
-	opState                  atomic.Int32
-	totalUsage               model.Usage
-	sinkMu                   sync.RWMutex
-	eventSinks               []eventSinkEntry
-	nextSinkID               uint64
+	metaMu                             sync.RWMutex
+	client                             model.Client
+	sandbox                            Sandbox
+	cfg                                Config
+	bridge                             *HostBridge
+	prelude                            RuntimePrelude
+	systemPrompt                       string
+	messages, archivedMessages         []SequencedMessage
+	lastMsgSeq, turns, steps, llmCalls int
+	hasBaseline                        bool
+	lastInputTokens                    int64
+	lastResponseAt                     time.Time
+	contextMgr                         *ContextManager
+	extensions                         *ExtensionRegistry
+	trace                              traceSink
+	queue                              turnQueue
+	opState                            atomic.Int32
+	totalUsage                         model.Usage
+	sinkMu                             sync.RWMutex
+	eventSinks                         []eventSinkEntry
+	nextSinkID                         uint64
 }
 
 // NewSession validates dependencies, builds the static system prompt, registers extensions, and initializes tracing.
@@ -104,10 +106,7 @@ func NewSession(client model.Client, sandbox Sandbox, cfg Config) (*Session, err
 	if strings.TrimSpace(cfg.SessionID) == "" {
 		cfg.SessionID = generateSessionID()
 	}
-	if len(cfg.OnSandboxClose) > 0 {
-		// Wrap CloseHook at the outermost layer so Session.Close invokes cleanup callbacks uniformly.
-		sandbox = WithCloseHooks(sandbox, cfg.OnSandboxClose...)
-	}
+	sandbox = prepareSessionSandbox(sandbox, cfg)
 
 	var trace traceSink = noopTraceSink{}
 	if strings.TrimSpace(cfg.TraceDir) != "" {
@@ -176,9 +175,7 @@ func ResumeSession(client model.Client, sandbox Sandbox, cfg Config, sessionID s
 			ReasoningEffort: cfg.ReasoningEffort,
 		})
 	}
-	if len(cfg.OnSandboxClose) > 0 {
-		sandbox = WithCloseHooks(sandbox, cfg.OnSandboxClose...)
-	}
+	sandbox = prepareSessionSandbox(sandbox, cfg)
 
 	savedSnap, _ := tw.LoadPromptSnapshot()
 	sdkHint := cfg.SDKDecls
@@ -194,7 +191,7 @@ func ResumeSession(client model.Client, sandbox Sandbox, cfg Config, sessionID s
 		return nil, err
 	}
 	if len(cfg.Extensions) == 0 && cfg.Bridge == nil && strings.TrimSpace(cfg.SDKDecls) == "" &&
-		savedSnap != nil && savedSnap.Sandbox == sandbox.Spec() {
+		savedSnap != nil && savedSnap.Sandbox == sess.effectiveSpec() {
 		if savedSnap.RuntimeDecls != "" {
 			sess.prelude.HelperDecls = savedSnap.RuntimeDecls
 		}
@@ -223,8 +220,21 @@ func validateSessionDeps(client model.Client, sandbox Sandbox) error {
 	return nil
 }
 
+func prepareSessionSandbox(sandbox Sandbox, cfg Config) Sandbox {
+	if cfg.ReadOnly {
+		sandbox = withReadOnlySpec(sandbox)
+	}
+	if len(cfg.OnSandboxClose) > 0 {
+		// Wrap CloseHook at the outermost layer so Session.Close invokes cleanup callbacks uniformly.
+		sandbox = WithCloseHooks(sandbox, cfg.OnSandboxClose...)
+	}
+	return sandbox
+}
+
 func assembleSession(client model.Client, sandbox Sandbox, cfg Config, trace traceSink, sdkHint string) (*Session, error) {
-	spec := sandbox.Spec()
+	if cfg.ReadOnly {
+		sandbox = withReadOnlySpec(sandbox)
+	}
 	sess := &Session{
 		client:  client,
 		sandbox: sandbox,
@@ -232,6 +242,7 @@ func assembleSession(client model.Client, sandbox Sandbox, cfg Config, trace tra
 		bridge:  cfg.Bridge,
 		trace:   trace,
 	}
+	spec := sess.effectiveSpec()
 	sess.contextMgr = NewContextManager(
 		cfg.Context,
 		sess.activeModelConfig,
@@ -268,8 +279,23 @@ func assembleSession(client model.Client, sandbox Sandbox, cfg Config, trace tra
 	return sess, nil
 }
 
+func (s *Session) isReadOnly() bool {
+	return s.cfg.ReadOnly || (s.sandbox != nil && isReadOnlySpec(s.sandbox.Spec()))
+}
+
+func (s *Session) effectiveSpec() SandboxSpec {
+	var spec SandboxSpec
+	if s.sandbox != nil {
+		spec = s.sandbox.Spec()
+	}
+	if s.isReadOnly() {
+		spec.Filesystem = FilesystemWorkspaceRO
+	}
+	return spec
+}
+
 func (s *Session) activeTools() []model.ToolDef {
-	builtIns := BuiltInToolDefs()
+	builtIns := builtInToolDefsForMode(s.isReadOnly())
 	if s.extensions == nil {
 		return builtIns
 	}
@@ -285,10 +311,7 @@ func (s *Session) activeTools() []model.ToolDef {
 	}
 	for _, td := range extTools {
 		name := strings.TrimSpace(td.Name)
-		if name == "" {
-			continue
-		}
-		if _, dup := seen[name]; dup {
+		if _, dup := seen[name]; name == "" || dup {
 			continue
 		}
 		seen[name] = struct{}{}
@@ -323,7 +346,7 @@ func (s *Session) PromptSnapshot() PromptSnapshot {
 		Provider:     client.Provider(),
 		Model:        modelName,
 		WorkDir:      s.cfg.WorkDir,
-		Sandbox:      s.sandbox.Spec(),
+		Sandbox:      s.effectiveSpec(),
 		SystemPrompt: s.systemPrompt,
 		Tools:        s.activeTools(),
 		RuntimeDecls: s.prelude.HelperDecls,
@@ -406,36 +429,17 @@ func (s *Session) Stats() SessionStats {
 }
 
 // TotalUsage returns cumulative token usage across all turns and compactions in this session.
-func (s *Session) TotalUsage() model.Usage {
-	s.metaMu.RLock()
-	defer s.metaMu.RUnlock()
-	return s.totalUsage
-}
+func (s *Session) TotalUsage() model.Usage { return s.Stats().TotalUsage }
 
 // TurnCount returns the number of turns started in this session.
-func (s *Session) TurnCount() int {
-	s.metaMu.RLock()
-	defer s.metaMu.RUnlock()
-	return s.turns
-}
+func (s *Session) TurnCount() int { return s.Stats().Turns }
 
 // StepCount returns the number of tool steps executed in this session.
-func (s *Session) StepCount() int {
-	s.metaMu.RLock()
-	defer s.metaMu.RUnlock()
-	return s.steps
-}
+func (s *Session) StepCount() int { return s.Stats().Steps }
 
 // MessageCount returns the number of conversation messages currently held in session history,
 // counting an active compacted baseline checkpoint plus retained tail messages.
-func (s *Session) MessageCount() int {
-	s.metaMu.RLock()
-	defer s.metaMu.RUnlock()
-	if s.hasBaseline {
-		return 1 + len(s.messages)
-	}
-	return len(s.messages)
-}
+func (s *Session) MessageCount() int { return s.Stats().Messages }
 
 // TraceDir returns the session trace directory, or "" if tracing is disabled.
 func (s *Session) TraceDir() string { return s.trace.Dir() }
@@ -461,21 +465,15 @@ func (s *Session) Close(ctx context.Context) error {
 }
 
 func (s *Session) closeResources(ctx context.Context) error {
-	var errs []error
-	if err := s.extensions.Close(ctx); err != nil {
-		errs = append(errs, err)
-	}
+	extErr := s.extensions.Close(ctx)
+	var sbErr, traceErr error
 	if s.sandbox != nil {
-		if err := s.sandbox.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
+		sbErr = s.sandbox.Close(ctx)
 	}
 	if s.trace != nil {
-		if err := s.trace.Close(); err != nil {
-			errs = append(errs, err)
-		}
+		traceErr = s.trace.Close()
 	}
-	return errors.Join(errs...)
+	return errors.Join(extErr, sbErr, traceErr)
 }
 
 func (s *Session) activeModelConfig() (model.Client, string, string) {

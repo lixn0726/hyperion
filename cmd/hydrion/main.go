@@ -52,8 +52,9 @@ type options struct {
 	providerSet, modelSet, baseURLSet, apiKeySet   bool
 	cwdSet, traceDirSet                            bool
 	listModels, listSessions, allSessions          bool
-	dumpLLMRequests, inspectFull                   bool
-	autoApprove, noWorkspaceCaps, continueLast     bool
+	dumpLLMRequests, inspectFull, readOnly         bool
+	autoApprove, workspaceCaps, noWorkspaceCaps    bool
+	continueLast                                   bool
 }
 
 func (o options) effectiveModel() string {
@@ -148,10 +149,15 @@ func closeMCPClients(clients []*hydrion.MCPClient) {
 	}
 }
 
-func collectCapabilities(workDir string, noWorkspaceCaps bool, mcpClients []*hydrion.MCPClient) []hydrion.Capability {
+func collectCapabilities(opts options, mcpClients []*hydrion.MCPClient) []hydrion.Capability {
 	var caps []hydrion.Capability
-	if !noWorkspaceCaps {
-		caps = append(caps, hydrion.WorkspaceCapabilities(workDir)...)
+	if opts.workspaceCaps && !opts.noWorkspaceCaps {
+		for _, capDef := range hydrion.WorkspaceCapabilities(opts.cwd) {
+			if opts.readOnly && capDef.Risk != hydrion.RiskReadOnly {
+				continue
+			}
+			caps = append(caps, capDef)
+		}
 	}
 	for _, c := range mcpClients {
 		if c != nil {
@@ -183,7 +189,9 @@ func parseOptions(args []string) (options, error) {
 	fs.Var(&opts.mcpSpecs, "mcp", "Mount a stdio MCP server (repeatable: name=command [args...])")
 	fs.StringVar(&opts.mcpConfig, "mcp-config", "", "Load stdio MCP servers from JSON config file")
 	fs.BoolVar(&opts.autoApprove, "auto-approve", false, "Auto-approve mutating host capability calls")
-	fs.BoolVar(&opts.noWorkspaceCaps, "no-workspace-caps", false, "Disable built-in host.workspace.* capabilities (pure code-only unless -mcp is attached)")
+	fs.BoolVar(&opts.readOnly, "read-only", false, "Enforce OS-level read-only sandbox and disable edit_file")
+	fs.BoolVar(&opts.workspaceCaps, "workspace-caps", false, "Mount built-in host.workspace.* RPC capabilities even when local-bun has direct filesystem access")
+	fs.BoolVar(&opts.noWorkspaceCaps, "no-workspace-caps", false, "Disable built-in host.workspace.* capabilities (override; skipped by default in local-bun)")
 	fs.StringVar(&opts.resume, "resume", "", "Resume a saved session by ID or unique prefix")
 	fs.BoolVar(&opts.continueLast, "continue", false, "Resume the latest saved session in -trace-dir")
 

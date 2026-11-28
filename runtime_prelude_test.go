@@ -265,17 +265,28 @@ func TestRuntimePreludeLanguageScopingAndPromptDisciplines(t *testing.T) {
 
 	tsSpec := SandboxSpec{Name: "local-bun", Language: "typescript"}
 	tsPrelude := BuildRuntimePrelude(tsSpec, nil, "")
-	if !strings.Contains(tsPrelude.HelperDecls, "declare function editFile") {
-		t.Fatalf("expected editFile decl for typescript, got %q", tsPrelude.HelperDecls)
+	for _, want := range []string{"declare function readSpan", "declare function editFile"} {
+		if !strings.Contains(tsPrelude.HelperDecls, want) {
+			t.Fatalf("expected %q in typescript HelperDecls, got %q", want, tsPrelude.HelperDecls)
+		}
 	}
-	if !strings.Contains(tsPrelude.Code, "globalThis.editFile = editFile") {
-		t.Fatalf("expected globalThis.editFile binding in JS prelude")
+	for _, want := range []string{"globalThis.readSpan = readSpan", "globalThis.editFile = editFile"} {
+		if !strings.Contains(tsPrelude.Code, want) {
+			t.Fatalf("expected %q in JS prelude", want)
+		}
+	}
+	compatDecls := DefaultRuntimeHelperDecls("typescript")
+	if !strings.Contains(compatDecls, "declare function readSpan") || !strings.Contains(compatDecls, "declare function editFile") {
+		t.Fatalf("DefaultRuntimeHelperDecls must remain backward-compatible with readSpan + editFile, got:\n%s", compatDecls)
 	}
 
 	tsPrompt := BuildSystemPrompt(tsSpec, "")
 	for _, want := range []string{
 		"Sandbox Runtime Helpers",
+		"declare function readSpan",
 		"declare function editFile",
+		"capped at `12 KiB` on the wire",
+		"readSpan(path, startLine, endLine)",
 		"simplest 5-20 line script",
 		"fails twice",
 		defaultSDKDecls,
@@ -285,9 +296,124 @@ func TestRuntimePreludeLanguageScopingAndPromptDisciplines(t *testing.T) {
 		}
 	}
 
+	roSpec := SandboxSpec{Name: "local-bun", Language: "typescript", Filesystem: "workspace-ro"}
+	roDecls := DefaultRuntimeHelperDeclsForSpec(roSpec)
+	if !strings.Contains(roDecls, "declare function readSpan") || strings.Contains(roDecls, "editFile") {
+		t.Fatalf("expected workspace-ro helper decls to expose readSpan without editFile, got:\n%s", roDecls)
+	}
+	roPrelude := BuildRuntimePrelude(roSpec, nil, "")
+	if !strings.Contains(roPrelude.Code, "globalThis.readSpan = readSpan") || strings.Contains(roPrelude.Code, "editFile") {
+		t.Fatalf("expected workspace-ro prelude code to expose readSpan without editFile, got:\n%s", roPrelude.Code)
+	}
+	roPrompt := BuildSystemPromptWithSections(roSpec, "", "## Extra Static Section\n- Read-only check.")
+	if !strings.Contains(roPrompt, "Workspace is mounted read-only (workspace-ro): do not attempt to modify workspace files.") {
+		t.Fatalf("expected workspace-ro boundary note in prompt, got:\n%s", roPrompt)
+	}
+	if !strings.Contains(roPrompt, "declare function readSpan") || strings.Contains(roPrompt, "editFile") || strings.Contains(roPrompt, "edit_file") {
+		t.Fatalf("expected workspace-ro prompt to omit editFile/edit_file while keeping readSpan, got:\n%s", roPrompt)
+	}
+
 	// Ensure JSON marshal/unmarshal keeps PromptSnapshot.RuntimeDecls intact.
 	raw, err := json.Marshal(PromptSnapshot{RuntimeDecls: tsPrelude.HelperDecls})
 	if err != nil || !strings.Contains(string(raw), "runtime_decls") {
 		t.Fatalf("unexpected PromptSnapshot JSON: %s err=%v", string(raw), err)
 	}
+}
+
+func TestRuntimePreludeReadSpanInRealBunSandbox(t *testing.T) {
+	sb, err := NewLocalBunSandbox("")
+	if err != nil {
+		t.Skipf("bun unavailable: %v", err)
+	}
+	ctx := context.Background()
+	defer func() { _ = sb.Close(ctx) }()
+
+	workDir := t.TempDir()
+	var largeLines []string
+	for i := 1; i <= 260; i++ {
+		largeLines = append(largeLines, "line_"+strings.Repeat("x", 8)+"_"+itoaTest(i))
+	}
+	largeContent := strings.Join(largeLines, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(workDir, "large.txt"), []byte(largeContent), 0o600); err != nil {
+		t.Fatalf("write large.txt: %v", err)
+	}
+	crlfContent := "第一行\r\n第二行\r\n第三行"
+	if err := os.WriteFile(filepath.Join(workDir, "crlf.txt"), []byte(crlfContent), 0o600); err != nil {
+		t.Fatalf("write crlf.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "empty.txt"), nil, 0o600); err != nil {
+		t.Fatalf("write empty.txt: %v", err)
+	}
+
+	roSpec := sb.Spec()
+	roSpec.Filesystem = "workspace-ro"
+	roPrelude := BuildRuntimePrelude(roSpec, nil, "")
+
+	script := `
+const defaultSpan = await readSpan("large.txt");
+const defaultOutLines = defaultSpan.split("\n");
+if (defaultOutLines[0] !== "// large.txt (lines 1-200 of 260, " + Buffer.byteLength(` + "`" + `` + "`" + ` + "") + "") {
+  // Checked explicitly below with exact expected header.
+}
+if (!defaultOutLines[0].startsWith("// large.txt (lines 1-200 of 260, ") || defaultOutLines.length !== 201) {
+  throw new Error("unexpected default span header/count: " + defaultOutLines[0] + " len=" + defaultOutLines.length);
+}
+if (defaultOutLines[1] !== "1: line_xxxxxxxx_1" || defaultOutLines[200] !== "200: line_xxxxxxxx_200") {
+  throw new Error("unexpected boundary lines: " + defaultOutLines[1] + " / " + defaultOutLines[200]);
+}
+
+const tailClamp = await readSpan("large.txt", 258, 999);
+if (!tailClamp.includes("// large.txt (lines 258-260 of 260,") || !tailClamp.endsWith("260: line_xxxxxxxx_260")) {
+  throw new Error("unexpected tail clamp:\n" + tailClamp);
+}
+
+const inverted = await readSpan("large.txt", 5.9, 2.1);
+if (!inverted.includes("(lines 5-5 of 260,") || !inverted.endsWith("\n5: line_xxxxxxxx_5")) {
+  throw new Error("unexpected inverted range:\n" + inverted);
+}
+
+const crlfSpan = await readSpan("crlf.txt", 1, 10);
+const wantCRLF = "// crlf.txt (lines 1-3 of 3, 31 bytes)\n1: 第一行\n2: 第二行\n3: 第三行";
+if (crlfSpan !== wantCRLF) {
+  throw new Error("crlf mismatch:\ngot:  " + JSON.stringify(crlfSpan) + "\nwant: " + JSON.stringify(wantCRLF));
+}
+
+const emptySpan = await readSpan("empty.txt");
+if (emptySpan !== "// empty.txt (lines 0-0 of 0, 0 bytes)") {
+  throw new Error("empty mismatch: " + JSON.stringify(emptySpan));
+}
+
+let pathErr = "";
+try { await readSpan("   "); } catch (e) { pathErr = String(e); }
+if (!pathErr.includes("ReadSpanError")) {
+  throw new Error("expected ReadSpanError for blank path, got: " + pathErr);
+}
+
+console.log("RO_CHECK|" + typeof readSpan + "|" + typeof editFile);
+`
+	res, err := sb.Exec(ctx, ExecRequest{
+		Code:        script,
+		WorkDir:     workDir,
+		PreludeCode: roPrelude.Code,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Exec readSpan: %v", err)
+	}
+	if res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "RO_CHECK|function|undefined" {
+		t.Fatalf("unexpected readSpan Bun result: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+}
+
+func itoaTest(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits [20]byte
+	pos := len(digits)
+	for n > 0 {
+		pos--
+		digits[pos] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(digits[pos:])
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,17 +21,25 @@ import (
 )
 
 const (
-	defaultBunTimeout = 60 * time.Second
-	bunVersionTimeout = 3 * time.Second
-	maxStreamRetain   = 64 * 1024
-	streamReadChunk   = 4096
-	termGracePeriod   = 2 * time.Second
+	defaultBunTimeout    = 60 * time.Second
+	bunVersionTimeout    = 3 * time.Second
+	maxStreamRetain      = 64 * 1024
+	streamReadChunk      = 4096
+	termGracePeriod      = 2 * time.Second
+	darwinSandboxExecBin = "/usr/bin/sandbox-exec"
 )
+
+// LocalBunOptions configures a LocalBunSandbox instance.
+type LocalBunOptions struct {
+	BunBin   string
+	ReadOnly bool
+}
 
 // LocalBunSandbox executes agent-authored TypeScript snippets using a local Bun runtime.
 type LocalBunSandbox struct {
-	bunBin string
-	spec   SandboxSpec
+	bunBin   string
+	readOnly bool
+	spec     SandboxSpec
 
 	mu         sync.Mutex
 	closed     bool
@@ -44,9 +53,14 @@ type LocalBunSandbox struct {
 
 var _ Sandbox = (*LocalBunSandbox)(nil)
 
-// NewLocalBunSandbox locates and verifies the Bun binary and returns an initialized Sandbox.
+// NewLocalBunSandbox locates and verifies the Bun binary and returns a read-write Sandbox.
 func NewLocalBunSandbox(bunBin string) (*LocalBunSandbox, error) {
-	resolved, err := resolveBunBinary(bunBin)
+	return NewLocalBunSandboxWithOptions(LocalBunOptions{BunBin: bunBin})
+}
+
+// NewLocalBunSandboxWithOptions locates and verifies the Bun binary and returns a Sandbox configured with opts.
+func NewLocalBunSandboxWithOptions(opts LocalBunOptions) (*LocalBunSandbox, error) {
+	resolved, err := resolveBunBinary(opts.BunBin)
 	if err != nil {
 		return nil, err
 	}
@@ -54,14 +68,19 @@ func NewLocalBunSandbox(bunBin string) (*LocalBunSandbox, error) {
 	if err != nil {
 		return nil, err
 	}
+	filesystem := FilesystemWorkspaceRW
+	if opts.ReadOnly {
+		filesystem = FilesystemWorkspaceRO
+	}
 	return &LocalBunSandbox{
-		bunBin: resolved,
+		bunBin:   resolved,
+		readOnly: opts.ReadOnly,
 		spec: SandboxSpec{
 			Name:        "local-bun",
 			Language:    "typescript",
 			RuntimeInfo: fmt.Sprintf("Bun %s (TypeScript, top-level await)", ver),
 			Network:     "full",
-			Filesystem:  "workspace-rw",
+			Filesystem:  filesystem,
 		},
 	}, nil
 }
@@ -98,15 +117,18 @@ func (s *LocalBunSandbox) Exec(ctx context.Context, req ExecRequest, onChunk fun
 		defer cleanup()
 	}
 
-	args := []string{"run", scriptPath}
+	bunArgs := []string{"run", scriptPath}
 	if strings.TrimSpace(req.PreludeCode) != "" {
 		preludePath, err := s.ensurePreludeFile(req.PreludeCode)
 		if err != nil {
 			return ExecResult{}, err
 		}
-		args = []string{"run", "--preload", preludePath, scriptPath}
+		bunArgs = []string{"run", "--preload", preludePath, scriptPath}
 	}
-	cmd := exec.Command(s.bunBin, args...)
+	cmd, err := s.buildExecCommand(req, bunArgs)
+	if err != nil {
+		return ExecResult{}, err
+	}
 	if req.WorkDir != "" {
 		cmd.Dir = req.WorkDir
 	}
@@ -383,4 +405,77 @@ func extractExitCode(waitErr error) (int, error) {
 		return exitErr.ExitCode(), nil
 	}
 	return 0, waitErr
+}
+
+func (s *LocalBunSandbox) buildExecCommand(req ExecRequest, bunArgs []string) (*exec.Cmd, error) {
+	if !s.readOnly || strings.TrimSpace(req.WorkDir) == "" || !hasDarwinSeatbelt() {
+		return exec.Command(s.bunBin, bunArgs...), nil
+	}
+	profile, err := buildReadOnlySeatbeltProfile(req.WorkDir, req.ScriptPath)
+	if err != nil {
+		return nil, fmt.Errorf("build read-only sandbox profile: %w", err)
+	}
+	seatbeltArgs := make([]string, 0, 3+len(bunArgs))
+	seatbeltArgs = append(seatbeltArgs, "-p", profile, s.bunBin)
+	seatbeltArgs = append(seatbeltArgs, bunArgs...)
+	return exec.Command(darwinSandboxExecBin, seatbeltArgs...), nil
+}
+
+func hasDarwinSeatbelt() bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	_, err := exec.LookPath(darwinSandboxExecBin)
+	return err == nil
+}
+
+func buildReadOnlySeatbeltProfile(workDir, scriptPath string) (string, error) {
+	realWorkDir, err := resolveWorkRoot(workDir)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString("(version 1)\n(allow default)\n")
+	fmt.Fprintf(&b, "(deny file-write* (subpath \"%s\"))\n", escapeSBPLString(realWorkDir))
+	if allowRule := buildTraceScriptAllowRule(realWorkDir, scriptPath); allowRule != "" {
+		b.WriteString(allowRule)
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
+}
+
+func buildTraceScriptAllowRule(realWorkDir, scriptPath string) string {
+	trimmedScript := strings.TrimSpace(scriptPath)
+	if trimmedScript == "" {
+		return ""
+	}
+	candidate := joinWorkspacePath(realWorkDir, trimmedScript)
+	realScript, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		realDir, dirErr := filepath.EvalSymlinks(filepath.Dir(candidate))
+		if dirErr != nil {
+			return ""
+		}
+		realScript = filepath.Join(realDir, filepath.Base(candidate))
+	}
+	realScriptDir := filepath.Dir(realScript)
+	rel, within := relWithinRoot(realWorkDir, realScriptDir)
+	if !within {
+		return ""
+	}
+	if rel == "." {
+		return fmt.Sprintf("(allow file-write* (literal \"%s\"))", escapeSBPLString(realScript))
+	}
+	return fmt.Sprintf("(allow file-write* (subpath \"%s\"))", escapeSBPLString(realScriptDir))
+}
+
+var sbplStringEscaper = strings.NewReplacer(
+	`\`, `\\`,
+	`"`, `\"`,
+	"\n", `\n`,
+	"\r", `\r`,
+)
+
+func escapeSBPLString(raw string) string {
+	return sbplStringEscaper.Replace(raw)
 }

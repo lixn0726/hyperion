@@ -154,7 +154,13 @@ func TestDecayThirtyCompartmentBoundedBudgetCap(t *testing.T) {
 		t.Fatalf("expected [m0, live_user] in projected messages, got %d", len(outbound.Messages))
 	}
 
-	checkpointBody := extractCheckpointInnerBody(t, outbound.Messages[0].Msg.Blocks[0].Text)
+	if len(outbound.Messages[0].Msg.Blocks) != 2 || !outbound.Messages[0].Msg.Blocks[0].CacheBreakpoint || !outbound.Messages[0].Msg.Blocks[1].CacheBreakpoint {
+		t.Fatalf("expected 2 CacheBreakpoint blocks in m[0], got %+v", outbound.Messages[0].Msg.Blocks)
+	}
+	if outbound.Messages[0].Msg.Blocks[0].Text != "<session_env>\nworkdir: /workspace\n</session_env>" {
+		t.Fatalf("unexpected m[0].Blocks[0]: %q", outbound.Messages[0].Msg.Blocks[0].Text)
+	}
+	checkpointBody := extractCheckpointInnerBody(t, outbound.Messages[0].Msg.Blocks[1].Text)
 	estimatedTokens := estimateBaselineTokens(checkpointBody)
 	if estimatedTokens > budgetTokens {
 		t.Fatalf("rendered <context_checkpoint> body exceeded HistoryBudgetTokens: got %d > %d\nbody:\n%s", estimatedTokens, budgetTokens, checkpointBody)
@@ -246,6 +252,9 @@ func TestDecayImportanceHalfLifeInversion(t *testing.T) {
 		t.Fatalf("BeforeModelCall: %v", err)
 	}
 
+	if len(outbound.Messages[0].Msg.Blocks) != 1 || !outbound.Messages[0].Msg.Blocks[0].CacheBreakpoint {
+		t.Fatalf("expected 1 CacheBreakpoint block in env-less m[0], got %+v", outbound.Messages[0].Msg.Blocks)
+	}
 	checkpointBody := extractCheckpointInnerBody(t, outbound.Messages[0].Msg.Blocks[0].Text)
 	if estimateBaselineTokens(checkpointBody) > budgetTokens {
 		t.Fatalf("rendered checkpoint exceeded budget %d: got %d", budgetTokens, estimateBaselineTokens(checkpointBody))
@@ -782,13 +791,19 @@ func TestCompartmentLegacyAndSoftDeltaResumeFidelity(t *testing.T) {
 				len(mainReqs), len(resumedClient.snapshotSummaryRequests()))
 		}
 
-		m0Text := mainReqs[0].Messages[0].Blocks[0].Text
-		wantM0 := envBlock + "\n\n<context_checkpoint>\n" + legacySummary + "\n</context_checkpoint>"
-		if m0Text != wantM0 {
-			t.Fatalf("legacy m[0] replay mismatch:\ngot:\n%s\nwant:\n%s", m0Text, wantM0)
+		m0Blocks := mainReqs[0].Messages[0].Blocks
+		if len(m0Blocks) != 2 {
+			t.Fatalf("expected 2 blocks in legacy resumed m[0], got %+v", m0Blocks)
 		}
-		if strings.Contains(m0Text, "### [C0") || strings.Contains(m0Text, "[C0") {
-			t.Fatalf("legacy m[0] unexpectedly rendered a C0 header:\n%s", m0Text)
+		if !reflect.DeepEqual(m0Blocks[0], model.Block{Kind: model.BlockText, Text: envBlock, CacheBreakpoint: true}) {
+			t.Fatalf("legacy m[0].Blocks[0] mismatch:\ngot:  %+v\nwant: %q", m0Blocks[0], envBlock)
+		}
+		wantCheckpoint := FormatCompactionCheckpoint(legacySummary)
+		if !reflect.DeepEqual(m0Blocks[1], model.Block{Kind: model.BlockText, Text: wantCheckpoint, CacheBreakpoint: true}) {
+			t.Fatalf("legacy m[0].Blocks[1] replay mismatch:\ngot:\n%s\nwant:\n%s", m0Blocks[1].Text, wantCheckpoint)
+		}
+		if strings.Contains(m0Blocks[1].Text, "### [C0") || strings.Contains(m0Blocks[1].Text, "[C0") {
+			t.Fatalf("legacy m[0] unexpectedly rendered a C0 header:\n%s", m0Blocks[1].Text)
 		}
 		if messagesContainText(mainReqs[0].Messages, "evicted legacy prompt") || messagesContainText(mainReqs[0].Messages, "evicted legacy assistant reply") {
 			t.Fatalf("legacy covered messages leaked into resumed wire request: %+v", mainReqs[0].Messages)
@@ -921,7 +936,10 @@ func TestCompartmentLegacyAndSoftDeltaResumeFidelity(t *testing.T) {
 		if len(resumedMain) != 1 || len(resumedMain[0].Messages) < 3 {
 			t.Fatalf("expected [m0, m1, tail...] on resumed request, got %+v", resumedMain)
 		}
-		m0Wire := resumedMain[0].Messages[0].Blocks[0].Text
+		if len(resumedMain[0].Messages[0].Blocks) != 2 {
+			t.Fatalf("expected 2 blocks in resumed m[0], got %+v", resumedMain[0].Messages[0].Blocks)
+		}
+		m0Wire := resumedMain[0].Messages[0].Blocks[1].Text
 		m1Wire := resumedMain[0].Messages[1].Blocks[0].Text
 
 		if !strings.Contains(m0Wire, "<context_checkpoint>") || !strings.Contains(m0Wire, "### [C1 ·") ||

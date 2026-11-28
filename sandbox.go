@@ -17,6 +17,13 @@ import (
 // ErrSandboxClosed is returned when Exec is invoked after Sandbox.Close has completed.
 var ErrSandboxClosed = errors.New("hydrion: sandbox is closed")
 
+const (
+	// FilesystemWorkspaceRW indicates the sandbox may read and write inside WorkDir.
+	FilesystemWorkspaceRW = "workspace-rw"
+	// FilesystemWorkspaceRO indicates the sandbox is restricted from mutating WorkDir.
+	FilesystemWorkspaceRO = "workspace-ro"
+)
+
 // Sandbox is the sole execution seam for running agent-authored code.
 // Implementations (local Bun, macOS seatbelt, Docker, remote workers) own
 // isolation while host capability proxies and secrets remain in the host process.
@@ -172,4 +179,29 @@ func (h *hookedSandbox) Close(ctx context.Context) error {
 		h.closeErr = errors.Join(hookErr, innerErr)
 	})
 	return h.closeErr
+}
+
+type readOnlySpecSandbox struct {
+	inner Sandbox
+}
+
+func withReadOnlySpec(sb Sandbox) Sandbox {
+	if sb == nil || isReadOnlySpec(sb.Spec()) {
+		return sb
+	}
+	return &readOnlySpecSandbox{inner: sb}
+}
+
+func (r *readOnlySpecSandbox) Spec() SandboxSpec {
+	spec := r.inner.Spec()
+	spec.Filesystem = FilesystemWorkspaceRO
+	return spec
+}
+
+func (r *readOnlySpecSandbox) Exec(ctx context.Context, req ExecRequest, onChunk func(StreamChunk)) (ExecResult, error) {
+	return r.inner.Exec(ctx, req, onChunk)
+}
+
+func (r *readOnlySpecSandbox) Close(ctx context.Context) error {
+	return r.inner.Close(ctx)
 }
