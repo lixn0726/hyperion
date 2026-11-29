@@ -117,18 +117,44 @@ func estimateMessageTokensWith(msg model.Message, frozen map[string]string, esti
 	if estimator == nil {
 		var totalBytes int
 		for _, blk := range msg.Blocks {
-			totalBytes += len(projectedBlockText(blk, frozen)) + len(blk.Input)
+			totalBytes += estimateBlockBytes(blk, frozen)
 		}
 		return int64((totalBytes+3)/4) + 16
 	}
 	var totalTokens int64 = 16
 	for _, blk := range msg.Blocks {
-		totalTokens = saturatingAddTokens(totalTokens, estimateTokensWith(projectedBlockText(blk, frozen), estimator))
-		if len(blk.Input) > 0 {
-			totalTokens = saturatingAddTokens(totalTokens, estimateTokensWith(string(blk.Input), estimator))
-		}
+		totalTokens = saturatingAddTokens(totalTokens, estimateBlockTokens(blk, frozen, estimator))
 	}
 	return totalTokens
+}
+
+func estimateBlockBytes(blk model.Block, frozen map[string]string) int {
+	switch blk.Kind {
+	case model.BlockThinking:
+		return len(blk.Text)
+	case model.BlockToolResult:
+		return len(projectedBlockText(blk, frozen))
+	default:
+		return len(blk.Text) + len(blk.Input)
+	}
+}
+
+func estimateBlockTokens(blk model.Block, frozen map[string]string, estimator func(string) int64) int64 {
+	switch blk.Kind {
+	case model.BlockThinking:
+		if blk.Redacted {
+			return defaultTokenEstimate(blk.Text)
+		}
+		return estimateTokensWith(blk.Text, estimator)
+	case model.BlockToolResult:
+		return estimateTokensWith(projectedBlockText(blk, frozen), estimator)
+	default:
+		tokens := estimateTokensWith(blk.Text, estimator)
+		if len(blk.Input) > 0 {
+			tokens = saturatingAddTokens(tokens, estimateTokensWith(string(blk.Input), estimator))
+		}
+		return tokens
+	}
 }
 
 func projectedBlockText(blk model.Block, frozen map[string]string) string {
@@ -149,14 +175,23 @@ func buildArchivedMessageCandidate(seq, turn int, msg model.Message) (searchCand
 	}
 	var parts []string
 	for _, blk := range msg.Blocks {
-		text := blk.Text
-		if blk.Kind == model.BlockText && msg.Role == model.RoleUser && !isToolResult {
-			_, text = extractSessionEnvHeader(text)
-		} else if blk.Kind == model.BlockToolCall {
-			text = fmt.Sprintf("tool_call(%s): %s", blk.Name, string(blk.Input))
-		}
-		if trimmed := strings.TrimSpace(text); trimmed != "" {
-			parts = append(parts, trimmed)
+		switch blk.Kind {
+		case model.BlockThinking:
+			continue
+		case model.BlockText:
+			text := blk.Text
+			if msg.Role == model.RoleUser && !isToolResult {
+				_, text = extractSessionEnvHeader(text)
+			}
+			if trimmed := strings.TrimSpace(text); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		case model.BlockToolCall:
+			parts = append(parts, fmt.Sprintf("tool_call(%s): %s", blk.Name, string(blk.Input)))
+		default:
+			if trimmed := strings.TrimSpace(blk.Text); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
 		}
 	}
 	body := scrub.ScrubText(strings.Join(parts, "\n"))

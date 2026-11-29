@@ -62,6 +62,9 @@ func renderSessionSummary(w io.Writer, insp *hydrion.SessionInspection) {
 	fmt.Fprintf(w, "PROVIDER:   %s\n", firstNonEmpty(insp.Meta.Provider, "-"))
 	fmt.Fprintf(w, "MODEL:      %s\n", firstNonEmpty(insp.Meta.Model, "-"))
 	fmt.Fprintf(w, "WORK_DIR:   %s\n", firstNonEmpty(insp.Meta.WorkDir, "-"))
+	if insp.Meta.GitHead != "" {
+		fmt.Fprintf(w, "GIT_HEAD:   %s\n", scrub.ScrubText(insp.Meta.GitHead))
+	}
 	fmt.Fprintf(w, "TRACE_DIR:  %s\n", firstNonEmpty(insp.TraceDir, "-"))
 	fmt.Fprintf(w, "SANDBOX:    %s\n", formatSandboxSummary(insp.Meta.Sandbox))
 	if insp.Version > 0 {
@@ -165,6 +168,8 @@ func renderInspectedEvent(w io.Writer, ev hydrion.InspectedEvent, showFullMessag
 		}
 	case "code_step":
 		renderCodeStepEvent(w, ev)
+	case "file_edit":
+		renderFileEditEvent(w, ev)
 	case "host_call":
 		renderHostCallEvent(w, ev)
 	case "tool_results":
@@ -216,8 +221,18 @@ func renderCompartmentEvent(w io.Writer, ev hydrion.InspectedEvent, showFullMess
 	if turn == 0 {
 		turn = seg.Turn
 	}
-	fmt.Fprintf(w, "[turn %d] compartment C%d seq=%d..%d importance=%d ts=%s",
-		turn, seg.ID, seg.StartSeq, seg.EndSeq, seg.Importance, firstNonEmpty(ev.TS, "-"))
+	fmt.Fprintf(w, "[turn %d] compartment C%d seq=%d..%d importance=%d",
+		turn, seg.ID, seg.StartSeq, seg.EndSeq, seg.Importance)
+	if seg.Model != "" {
+		fmt.Fprintf(w, " model=%s", scrub.ScrubText(seg.Model))
+	}
+	if seg.ReasoningEffort != "" {
+		fmt.Fprintf(w, " reasoning=%s", scrub.ScrubText(seg.ReasoningEffort))
+	}
+	if seg.DurationMS > 0 {
+		fmt.Fprintf(w, " duration=%dms", seg.DurationMS)
+	}
+	fmt.Fprintf(w, " ts=%s", firstNonEmpty(ev.TS, "-"))
 	usage := seg.Usage
 	if usage == nil {
 		usage = ev.Usage
@@ -309,6 +324,17 @@ func renderLLMCallMessages(w io.Writer, msgs []model.Message) {
 func renderMessageBlocks(w io.Writer, indent string, blocks []model.Block) {
 	for _, blk := range blocks {
 		switch blk.Kind {
+		case model.BlockThinking:
+			if blk.Redacted {
+				if len(blk.Text) > 0 {
+					fmt.Fprintf(w, "%s[thinking redacted=true] (%d bytes)\n", indent, len(blk.Text))
+				} else {
+					fmt.Fprintf(w, "%s[thinking redacted=true]\n", indent)
+				}
+			} else {
+				fmt.Fprintf(w, "%s[thinking]\n", indent)
+				writeIndentedText(w, indent+"  ", scrub.ScrubText(blk.Text))
+			}
 		case model.BlockText:
 			if blk.CacheBreakpoint {
 				fmt.Fprintf(w, "%s[text cache_breakpoint=true]\n", indent)
@@ -334,9 +360,13 @@ func renderMessageBlocks(w io.Writer, indent string, blocks []model.Block) {
 }
 
 func renderCodeStepEvent(w io.Writer, ev hydrion.InspectedEvent) {
-	fmt.Fprintf(w, "[turn %d step %03d] code_step intent=%q exit=%d duration=%dms timed_out=%t truncated=%t script=%s out_file=%s\n",
+	fmt.Fprintf(w, "[turn %d step %03d] code_step intent=%q exit=%d duration=%dms timed_out=%t truncated=%t script=%s out_file=%s",
 		ev.Turn, ev.Step, scrub.ScrubText(ev.Intent), ev.ExitCode, ev.DurationMS,
 		ev.TimedOut, ev.Truncated, firstNonEmpty(ev.Script, "-"), firstNonEmpty(ev.OutFile, "-"))
+	if len(ev.ChangedFiles) > 0 {
+		fmt.Fprintf(w, " changed_files=%s", scrub.ScrubText(strings.Join(ev.ChangedFiles, ",")))
+	}
+	fmt.Fprintln(w)
 	if ev.ScriptContent != "" {
 		fmt.Fprintln(w, "  --- script ---")
 		writeIndentedText(w, "  ", scrub.ScrubText(ev.ScriptContent))
@@ -345,6 +375,20 @@ func renderCodeStepEvent(w io.Writer, ev hydrion.InspectedEvent) {
 		fmt.Fprintln(w, "  --- output ---")
 		writeIndentedText(w, "  ", scrub.ScrubText(ev.OutputContent))
 	}
+}
+
+func renderFileEditEvent(w io.Writer, ev hydrion.InspectedEvent) {
+	if ev.FileEdit == nil {
+		fmt.Fprintf(w, "[turn %d step %03d] file_edit ts=%s\n", ev.Turn, ev.Step, firstNonEmpty(ev.TS, "-"))
+		return
+	}
+	fe := ev.FileEdit
+	fmt.Fprintf(w, "[turn %d step %03d] file_edit path=%s edits=%d bytes=%d",
+		fe.Turn, fe.Step, firstNonEmpty(scrub.ScrubText(fe.Path), "-"), fe.EditsApplied, fe.BytesWritten)
+	if fe.ToolUseID != "" {
+		fmt.Fprintf(w, " tool_use_id=%s", scrub.ScrubText(fe.ToolUseID))
+	}
+	fmt.Fprintln(w)
 }
 
 func renderHostCallEvent(w io.Writer, ev hydrion.InspectedEvent) {

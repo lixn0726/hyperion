@@ -339,6 +339,88 @@ func TestReplayTraceAndCLI(t *testing.T) {
 	}
 }
 
+func TestReplayTraceWithOptionsWorkDirOverride(t *testing.T) {
+	bunBin, err := resolveBunBinary("")
+	if err != nil {
+		t.Skipf("bun unavailable: %v", err)
+	}
+	ctx := context.Background()
+	origDir := t.TempDir()
+	cloneDir := t.TempDir()
+	traceRoot := t.TempDir()
+	sessionID := "sess-replay-workdir-override"
+
+	if err := os.WriteFile(filepath.Join(origDir, "source.txt"), []byte("from-orig\n"), 0o600); err != nil {
+		t.Fatalf("write orig source.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cloneDir, "source.txt"), []byte("from-clone\n"), 0o600); err != nil {
+		t.Fatalf("write clone source.txt: %v", err)
+	}
+
+	sb, err := NewLocalBunSandbox(bunBin)
+	if err != nil {
+		t.Fatalf("NewLocalBunSandbox: %v", err)
+	}
+	defer func() { _ = sb.Close(ctx) }()
+
+	tw, err := NewTraceWriter(traceRoot, sessionID, SessionMeta{
+		SessionID: sessionID,
+		WorkDir:   origDir,
+		Sandbox:   sb.Spec(),
+	})
+	if err != nil {
+		t.Fatalf("NewTraceWriter: %v", err)
+	}
+	tw.SetPreludeCode(BuildRuntimePrelude(sb.Spec(), nil, "").Code)
+	_, out1, rel1, err := tw.PrepareStepScript(1, 1, "Read source file", `console.log(await readSpan("source.txt", 1, 1));`)
+	if err != nil {
+		t.Fatalf("PrepareStepScript 1: %v", err)
+	}
+	if err := tw.RecordStepResult(1, 1, "Read source file", rel1, out1, ExecResult{ExitCode: 0}); err != nil {
+		t.Fatalf("RecordStepResult 1: %v", err)
+	}
+	_, out2, rel2, err := tw.PrepareStepScript(1, 2, "Write marker in cwd", `await Bun.write("replayed.txt", "done\n"); console.log("WROTE_MARKER");`)
+	if err != nil {
+		t.Fatalf("PrepareStepScript 2: %v", err)
+	}
+	if err := tw.RecordStepResult(1, 2, "Write marker in cwd", rel2, out2, ExecResult{ExitCode: 0}); err != nil {
+		t.Fatalf("RecordStepResult 2: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tw.Close: %v", err)
+	}
+
+	// Replaying with opts.WorkDir=cloneDir must execute inside cloneDir without touching origDir.
+	overrideRes, err := ReplayTraceWithOptions(ctx, sb, traceRoot, sessionID, 0, ReplayOptions{WorkDir: cloneDir})
+	if err != nil {
+		t.Fatalf("ReplayTraceWithOptions(cloneDir): %v", err)
+	}
+	if len(overrideRes) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(overrideRes))
+	}
+	if overrideRes[0].ExitCode != 0 || !strings.Contains(overrideRes[0].Stdout, "1: from-clone") || strings.Contains(overrideRes[0].Stdout, "from-orig") {
+		t.Fatalf("expected step 1 to read cloneDir, got: %+v", overrideRes[0])
+	}
+	if overrideRes[1].ExitCode != 0 || !strings.Contains(overrideRes[1].Stdout, "WROTE_MARKER") {
+		t.Fatalf("expected step 2 to succeed in cloneDir, got: %+v", overrideRes[1])
+	}
+	if _, statErr := os.Stat(filepath.Join(cloneDir, "replayed.txt")); statErr != nil {
+		t.Fatalf("expected replayed.txt in cloneDir, stat err=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(origDir, "replayed.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected origDir to stay untouched when WorkDir override is set, stat err=%v", statErr)
+	}
+
+	// Blank / whitespace WorkDir falls back to loaded.Meta.WorkDir (origDir).
+	fallbackRes, err := ReplayTraceWithOptions(ctx, sb, traceRoot, sessionID, 1, ReplayOptions{WorkDir: "   "})
+	if err != nil {
+		t.Fatalf("ReplayTraceWithOptions(blank): %v", err)
+	}
+	if len(fallbackRes) != 1 || !strings.Contains(fallbackRes[0].Stdout, "1: from-orig") {
+		t.Fatalf("expected blank WorkDir to fall back to origDir, got: %+v", fallbackRes)
+	}
+}
+
 func TestUnicodeSlugifyIntentAndRelativeTruncationGuidance(t *testing.T) {
 	cases := []struct {
 		intent string

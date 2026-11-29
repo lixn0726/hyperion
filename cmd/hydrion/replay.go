@@ -16,6 +16,26 @@ import (
 	"hydrion/internal/scrub"
 )
 
+type replayExecutionPlan struct {
+	replayOpts hydrion.ReplayOptions
+	workDir    string
+	readOnly   bool
+}
+
+func resolveReplayExecutionPlan(opts options, loc hydrion.TracedSessionLocation, meta hydrion.SessionMeta) replayExecutionPlan {
+	var replayOpts hydrion.ReplayOptions
+	if opts.cwdSet && strings.TrimSpace(opts.cwd) != "" {
+		replayOpts.WorkDir = strings.TrimSpace(opts.cwd)
+	}
+	sessionReadOnly := strings.TrimSpace(meta.Sandbox.Filesystem) == hydrion.FilesystemWorkspaceRO
+	effectiveReadOnly := opts.readOnly || (!opts.readOnlySet && sessionReadOnly)
+	return replayExecutionPlan{
+		replayOpts: replayOpts,
+		workDir:    firstNonEmpty(replayOpts.WorkDir, meta.WorkDir, loc.WorkDir),
+		readOnly:   effectiveReadOnly,
+	}
+}
+
 func runReplayCommand(w io.Writer, opts options) error {
 	sessionQuery, stepNum, err := parseReplayTarget(opts.replay, opts.extraArgs)
 	if err != nil {
@@ -25,8 +45,14 @@ func runReplayCommand(w io.Writer, opts options) error {
 	if err != nil {
 		return err
 	}
+	loaded, err := hydrion.LoadTrace(loc.TraceRoot, loc.SessionID)
+	if err != nil {
+		return err
+	}
+	plan := resolveReplayExecutionPlan(opts, loc, loaded.Meta)
+
 	sandbox, err := hydrion.NewLocalBunSandboxWithOptions(hydrion.LocalBunOptions{
-		ReadOnly: opts.readOnly,
+		ReadOnly: plan.readOnly,
 	})
 	if err != nil {
 		return err
@@ -36,11 +62,11 @@ func runReplayCommand(w io.Writer, opts options) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	results, err := hydrion.ReplayTrace(ctx, sandbox, loc.TraceRoot, loc.SessionID, stepNum)
+	results, err := hydrion.ReplayTraceWithOptions(ctx, sandbox, loc.TraceRoot, loc.SessionID, stepNum, plan.replayOpts)
 	if err != nil {
 		return err
 	}
-	return renderReplaySummary(w, loc, results, opts.readOnly)
+	return renderReplaySummary(w, loc.SessionID, plan.workDir, results, plan.readOnly)
 }
 
 func parseReplayTarget(rawTarget string, extraArgs []string) (sessionQuery string, stepNum int, err error) {
@@ -73,9 +99,9 @@ func parseReplayTarget(rawTarget string, extraArgs []string) (sessionQuery strin
 	return trimmed, parsedStep, nil
 }
 
-func renderReplaySummary(w io.Writer, loc hydrion.TracedSessionLocation, results []hydrion.ExecResult, readOnly bool) error {
+func renderReplaySummary(w io.Writer, sessionID, workDir string, results []hydrion.ExecResult, readOnly bool) error {
 	fmt.Fprintf(w, "[replay] session=%s work_dir=%s steps=%d read_only=%t\n",
-		loc.SessionID, firstNonEmpty(loc.WorkDir, "-"), len(results), readOnly)
+		sessionID, firstNonEmpty(workDir, "-"), len(results), readOnly)
 	var failed int
 	for i, res := range results {
 		scriptName := filepath.Base(res.ScriptPath)

@@ -435,6 +435,14 @@ func (cm *ContextManager) preparePass(messages []SequencedMessage, modelName str
 	return normalizeContextPolicy(cm.policy, modelName)
 }
 
+type summaryCallResult struct {
+	text            string
+	usage           model.Usage
+	durationMS      int64
+	model           string
+	reasoningEffort string
+}
+
 func (cm *ContextManager) summarizeCompartment(ctx context.Context, id, turn int, slice []SequencedMessage) (Compartment, model.Usage, error) {
 	if len(slice) == 0 {
 		return Compartment{}, model.Usage{}, errors.New("hydrion: cannot summarize empty conversation slice")
@@ -443,15 +451,18 @@ func (cm *ContextManager) summarizeCompartment(ctx context.Context, id, turn int
 	if ref := formatPriorSegmentsRef(cm.m0Compartments, cm.m1Compartments); ref != "" {
 		prompt = "<prior_segments_readonly_reference>\n" + ref + "\n</prior_segments_readonly_reference>\n\n" + prompt
 	}
-	rawText, usage, err := cm.requestSummary(ctx, compartmentSystemPrompt, prompt)
+	res, err := cm.requestSummary(ctx, compartmentSystemPrompt, prompt)
 	if err != nil {
-		return Compartment{}, usage, err
+		return Compartment{}, res.usage, err
 	}
-	seg, err := ParseCompartmentModelOutput(rawText, id, turn, slice[0].Seq, slice[len(slice)-1].Seq, usage)
+	seg, err := ParseCompartmentModelOutput(res.text, id, turn, slice[0].Seq, slice[len(slice)-1].Seq, res.usage)
 	if err != nil {
-		return Compartment{}, usage, err
+		return Compartment{}, res.usage, err
 	}
-	return seg, usage, nil
+	seg.DurationMS = res.durationMS
+	seg.Model = res.model
+	seg.ReasoningEffort = res.reasoningEffort
+	return seg, res.usage, nil
 }
 
 func (cm *ContextManager) resolveSummaryTarget() (model.Client, string, string, error) {
@@ -489,26 +500,35 @@ func capInheritedSummaryEffort(baseEffort string) string {
 	}
 }
 
-func (cm *ContextManager) requestSummary(ctx context.Context, systemPrompt, userPrompt string) (string, model.Usage, error) {
+func (cm *ContextManager) requestSummary(ctx context.Context, systemPrompt, userPrompt string) (summaryCallResult, error) {
 	client, modelName, reasoningEffort, err := cm.resolveSummaryTarget()
 	if err != nil {
-		return "", model.Usage{}, err
+		return summaryCallResult{}, err
 	}
 	var streamed strings.Builder
 	req := model.Request{Model: modelName, System: systemPrompt, ReasoningEffort: reasoningEffort, Messages: []model.Message{{Role: model.RoleUser, Blocks: []model.Block{{Kind: model.BlockText, Text: userPrompt}}}}}
+	start := time.Now()
 	resp, err := client.Stream(ctx, req, func(ev model.StreamEvent) {
 		if ev.Kind == model.StreamTextDelta {
 			streamed.WriteString(ev.Text)
 		}
 	})
+	durationMS := max(int64(0), time.Since(start).Milliseconds())
 	if cm.addUsage != nil && (resp.Usage != model.Usage{}) {
 		cm.addUsage(resp.Usage)
 	}
+	out := summaryCallResult{
+		usage:           resp.Usage,
+		durationMS:      durationMS,
+		model:           modelName,
+		reasoningEffort: reasoningEffort,
+	}
 	if err != nil {
-		return "", resp.Usage, err
+		return out, err
 	}
 	if summary := cmp.Or(strings.TrimSpace(extractText(resp.Message)), strings.TrimSpace(streamed.String())); summary != "" {
-		return summary, resp.Usage, nil
+		out.text = summary
+		return out, nil
 	}
-	return "", resp.Usage, errors.New("hydrion: summarizer returned empty checkpoint")
+	return out, errors.New("hydrion: summarizer returned empty checkpoint")
 }

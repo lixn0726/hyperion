@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	defaultBunTimeout    = 60 * time.Second
+	defaultBunTimeout    = 120 * time.Second
 	bunVersionTimeout    = 3 * time.Second
 	maxStreamRetain      = 512 * 1024
 	streamReadChunk      = 4096

@@ -208,6 +208,9 @@ func formatSliceTranscript(slice []SequencedMessage, frozen map[string]string) s
 
 func formatTranscriptBlock(blk model.Block, frozen map[string]string) string {
 	switch blk.Kind {
+	case model.BlockThinking:
+		// Omit historical reasoning from summarizer transcripts so compartments capture actions, outputs, and decisions.
+		return ""
 	case model.BlockText:
 		_, rem := extractSessionEnvHeader(blk.Text)
 		if strings.TrimSpace(rem) != "" {

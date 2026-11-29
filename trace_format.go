@@ -31,6 +31,7 @@ type traceSink interface {
 	PrepareStepScript(turn, step int, intent, code string) (scriptPath, outPath, relScript string, err error)
 	RecordStepResult(turn, step int, intent, relScript, outPath string, res ExecResult) error
 	RecordCallStepResult(toolUseID string, turn, step int, intent, relScript, outPath string, res ExecResult) error
+	RecordFileEdit(rec FileEditRecord) error
 	RecordUserMessage(turn int, text, wireText string) error
 	RecordAssistantMessage(turn int, msg model.Message) error
 	RecordToolResults(turn int, blocks []model.Block) error
@@ -63,6 +64,7 @@ func (noopTraceSink) RecordStepResult(int, int, string, string, string, ExecResu
 func (noopTraceSink) RecordCallStepResult(string, int, int, string, string, string, ExecResult) error {
 	return nil
 }
+func (noopTraceSink) RecordFileEdit(FileEditRecord) error                           { return nil }
 func (noopTraceSink) RecordUserMessage(int, string, string) error                   { return nil }
 func (noopTraceSink) RecordAssistantMessage(int, model.Message) error               { return nil }
 func (noopTraceSink) RecordToolResults(int, []model.Block) error                    { return nil }
@@ -82,19 +84,26 @@ type sessionStartEvent struct {
 }
 
 type codeStepEvent struct {
-	Type        string `json:"type"`
-	TS          string `json:"ts"`
-	Turn        int    `json:"turn"`
-	Step        int    `json:"step"`
-	ToolUseID   string `json:"tool_use_id,omitempty"`
-	Intent      string `json:"intent"`
-	Script      string `json:"script"`
-	OutFile     string `json:"out_file"`
-	OutputBytes int    `json:"output_bytes,omitempty"`
-	ExitCode    int    `json:"exit_code"`
-	DurationMS  int64  `json:"duration_ms"`
-	TimedOut    bool   `json:"timed_out"`
-	Truncated   bool   `json:"truncated"`
+	Type         string   `json:"type"`
+	TS           string   `json:"ts"`
+	Turn         int      `json:"turn"`
+	Step         int      `json:"step"`
+	ToolUseID    string   `json:"tool_use_id,omitempty"`
+	Intent       string   `json:"intent"`
+	Script       string   `json:"script"`
+	OutFile      string   `json:"out_file"`
+	OutputBytes  int      `json:"output_bytes,omitempty"`
+	ExitCode     int      `json:"exit_code"`
+	DurationMS   int64    `json:"duration_ms"`
+	TimedOut     bool     `json:"timed_out"`
+	Truncated    bool     `json:"truncated"`
+	ChangedFiles []string `json:"changed_files,omitempty"`
+}
+
+type fileEditEvent struct {
+	Type string `json:"type"`
+	TS   string `json:"ts"`
+	FileEditRecord
 }
 
 type userMessageEvent struct {
@@ -156,6 +165,8 @@ func extractObservationFields(ev any, rawJSON []byte) (eventType string, turn, s
 	switch typed := ev.(type) {
 	case codeStepEvent:
 		return typed.Type, typed.Turn, typed.Step, 0
+	case fileEditEvent:
+		return typed.Type, typed.Turn, typed.Step, 0
 	case userMessageEvent:
 		return typed.Type, typed.Turn, 0, typed.Seq
 	case assistantMessageEvent:
@@ -203,6 +214,9 @@ func FormatToolResult(res ExecResult, outPath string) string {
 	fmt.Fprintf(&b, "exit_code: %d\n", res.ExitCode)
 	fmt.Fprintf(&b, "duration_ms: %d\n", res.Duration.Milliseconds())
 	fmt.Fprintf(&b, "timed_out: %t\n", res.TimedOut)
+	if res.TimedOut {
+		b.WriteString("timeout_hint: step exceeded timeout; retry synchronously with a larger timeout_sec (up to 600) instead of backgrounding commands with '&' and polling\n")
+	}
 	if res.ScriptPath != "" {
 		fmt.Fprintf(&b, "script: %s\n", res.ScriptPath)
 	}
@@ -313,7 +327,10 @@ func scrubMessage(msg model.Message) model.Message {
 	}
 	out := model.Message{Role: msg.Role, Blocks: make([]model.Block, len(msg.Blocks))}
 	for i, blk := range msg.Blocks {
-		blk.Text = scrub.ScrubText(blk.Text)
+		// Preserve opaque encrypted payloads on redacted thinking blocks verbatim.
+		if blk.Kind != model.BlockThinking || !blk.Redacted {
+			blk.Text = scrub.ScrubText(blk.Text)
+		}
 		if len(blk.Input) > 0 {
 			scrubbed := []byte(scrub.ScrubText(string(blk.Input)))
 			if json.Valid(scrubbed) {

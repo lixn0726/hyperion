@@ -123,6 +123,116 @@ console.log("EDIT_DIFF_OK\n" + diff);
 	}
 }
 
+func TestEditFileSingleObjectInRealBunSandbox(t *testing.T) {
+	sb, err := NewLocalBunSandbox("")
+	if err != nil {
+		t.Skipf("bun unavailable: %v", err)
+	}
+	ctx := context.Background()
+	defer func() { _ = sb.Close(ctx) }()
+
+	workDir := t.TempDir()
+	target := filepath.Join(workDir, "single.go")
+	initial := strings.Join([]string{
+		"package main",
+		"",
+		"const greeting = \"hello\"",
+		"const removeMe = true",
+		"const nullProtoTarget = \"old\"",
+		"const dup = 1",
+		"const dup2 = 1",
+		"",
+	}, "\n")
+	if err := os.WriteFile(target, []byte(initial), 0o600); err != nil {
+		t.Fatalf("write single.go: %v", err)
+	}
+
+	prelude := BuildRuntimePrelude(sb.Spec(), nil, "").Code
+	script := `
+// 1. Single plain object { oldText, newText } with literal $& / $1 preservation
+const diff1 = await editFile("single.go", { oldText: 'const greeting = "hello"', newText: 'const greeting = "hi $& $1"' });
+if (!diff1.includes('-const greeting = "hello"') || !diff1.includes('+const greeting = "hi $& $1"')) {
+  throw new Error("unexpected single-object diff:\n" + diff1);
+}
+
+// 2. Single plain object deletion (empty string newText)
+const diff2 = await editFile("single.go", { oldText: "const removeMe = true\n", newText: "" });
+if (!diff2.includes("-const removeMe = true")) {
+  throw new Error("unexpected deletion diff:\n" + diff2);
+}
+
+// 3. Null-prototype plain object
+const nullProtoHunk = Object.assign(Object.create(null), { oldText: 'const nullProtoTarget = "old"', newText: 'const nullProtoTarget = "new"' });
+const diff3 = await editFile("single.go", nullProtoHunk);
+if (!diff3.includes('+const nullProtoTarget = "new"')) {
+  throw new Error("unexpected null-proto diff:\n" + diff3);
+}
+
+async function expectErr(label, fn, substr) {
+  let caught = null;
+  try {
+    await fn();
+  } catch (e) {
+    caught = e instanceof Error ? e.message : String(e);
+  }
+  if (!caught || !caught.includes(substr)) {
+    throw new Error(label + ": expected error containing " + JSON.stringify(substr) + ", got " + JSON.stringify(caught));
+  }
+}
+
+// 4. Single-object validation & match errors
+await expectErr("emptyOld", () => editFile("single.go", { oldText: "", newText: "x" }), "EditFileError: hunk #1: oldText must be a non-empty string");
+await expectErr("missingNew", () => editFile("single.go", { oldText: "package main" }), "EditFileError: hunk #1: newText must be a string");
+await expectErr("missingOld", () => editFile("single.go", { newText: "x" }), "EditFileError: hunk #1: oldText must be a non-empty string");
+await expectErr("noop", () => editFile("single.go", { oldText: "package main", newText: "package main" }), "EditFileError: hunk #1: oldText and newText must differ");
+await expectErr("notFound", () => editFile("single.go", { oldText: "NO_SUCH_TEXT", newText: "x" }), "EditFileError: hunk #1: oldText not found");
+await expectErr("ambiguous", () => editFile("single.go", { oldText: "= 1", newText: "= 2" }), "EditFileError: hunk #1: oldText matched 2 times");
+
+// 5. Unrelated plain objects, non-plain objects, and unexpected 3rd arg still fail cleanly
+await expectErr("unrelatedObj", () => editFile("single.go", { foo: "bar" }), "EditFileError: oldText must be a non-empty string");
+await expectErr("extraArg", () => editFile("single.go", { oldText: "package main", newText: "package x" }, "extra"), "EditFileError: oldText must be a non-empty string");
+await expectErr("nullArg", () => editFile("single.go", null), "EditFileError: oldText must be a non-empty string");
+await expectErr("regexArg", () => editFile("single.go", /package/), "EditFileError: oldText must be a non-empty string");
+
+// 6. Existing 3-arg string contract remains intact
+const diff4 = await editFile("single.go", "package main", "package sample");
+if (!diff4.includes("-package main") || !diff4.includes("+package sample")) {
+  throw new Error("unexpected 3-arg diff:\n" + diff4);
+}
+
+console.log("SINGLE_OBJ_EDIT_OK");
+`
+	res, err := sb.Exec(ctx, ExecRequest{
+		Code:        script,
+		WorkDir:     workDir,
+		PreludeCode: prelude,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "SINGLE_OBJ_EDIT_OK") {
+		t.Fatalf("single-object editFile checks failed: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+
+	after, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read single.go: %v", err)
+	}
+	got := string(after)
+	for _, want := range []string{
+		"package sample",
+		`const greeting = "hi $& $1"`,
+		`const nullProtoTarget = "new"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in final single.go, got:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "removeMe") {
+		t.Fatalf("expected removeMe line to be deleted, got:\n%s", got)
+	}
+}
+
 func TestLocalBunSandboxCloseHooksAndPreludeCleanup(t *testing.T) {
 	sb, err := NewLocalBunSandbox("")
 	if err != nil {

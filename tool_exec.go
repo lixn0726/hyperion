@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	defaultExecTimeoutSecs = 60
-	maxExecTimeoutSecs     = 300
+	defaultExecTimeoutSecs = 120
+	maxExecTimeoutSecs     = 600
 	runCodeToolName        = "run_code"
 )
 
@@ -48,7 +48,7 @@ func RunCodeToolDef() model.ToolDef {
 				},
 				"timeout_sec": map[string]any{
 					"type":        "integer",
-					"description": "Optional execution timeout in seconds (1-300; default 60).",
+					"description": "Optional execution timeout in seconds (1-600; default 120). Pass 180-600 for heavy builds or test suites instead of backgrounding commands.",
 				},
 			},
 			"required": []string{"intent", "code"},
@@ -215,6 +215,11 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 		execReq.BridgeAuth = token
 	}
 
+	var beforeSnap workspaceSnapshot
+	if !s.isReadOnly() {
+		beforeSnap = captureWorkspaceSnapshot(ctx, s.cfg.WorkDir)
+	}
+
 	res, err := s.sandbox.Exec(ctx, execReq, func(ch StreamChunk) {
 		s.emitEvent(onEvent, Event{
 			Kind:   EventStepChunk,
@@ -229,6 +234,9 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 			return model.Block{}, ctx.Err()
 		}
 		return toolErrBlock(call.ID, fmt.Sprintf("sandbox execution failed: %s", scrub.ScrubText(err.Error()))), nil
+	}
+	if beforeSnap != nil {
+		res.ChangedFiles = diffWorkspaceSnapshots(beforeSnap, captureWorkspaceSnapshot(ctx, s.cfg.WorkDir))
 	}
 	if res.ScriptPath == "" && relScript != "" {
 		res.ScriptPath = relScript
@@ -302,6 +310,15 @@ func (s *Session) executeEditFileCall(ctx context.Context, turn int, call model.
 		}
 		return toolErrBlock(call.ID, scrub.ScrubText(execErr.Error())), nil
 	}
+
+	_ = s.trace.RecordFileEdit(FileEditRecord{
+		Turn:         turn,
+		Step:         step,
+		ToolUseID:    call.ID,
+		Path:         applied.RelPath,
+		EditsApplied: applied.EditsApplied,
+		BytesWritten: applied.BytesWritten,
+	})
 
 	return model.Block{
 		Kind:      model.BlockToolResult,

@@ -190,6 +190,8 @@ func renderEventTo(out, errOut io.Writer, state *turnRenderState, ev hydrion.Eve
 	switch ev.Kind {
 	case hydrion.EventTextDelta:
 		renderTextDelta(out, state, ev.Text)
+	case hydrion.EventThinkingDelta:
+		// Keep model reasoning out of user-facing stdout so -p output remains pure final reply.
 	case hydrion.EventStepStart:
 		renderStepStart(errOut, ev)
 	case hydrion.EventStepChunk:

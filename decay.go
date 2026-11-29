@@ -44,16 +44,19 @@ const (
 // conversation slice [StartSeq, EndSeq]. Once created, its text tiers and
 // importance never mutate; only its rendered DecayTier shifts deterministically.
 type Compartment struct {
-	ID         int          `json:"id"`
-	Turn       int          `json:"turn,omitempty"`
-	StartSeq   int          `json:"start_seq"`
-	EndSeq     int          `json:"end_seq"`
-	Importance int          `json:"importance"`
-	P1         string       `json:"p1"`
-	P2         string       `json:"p2"`
-	P3         string       `json:"p3"`
-	P4         string       `json:"p4"`
-	Usage      *model.Usage `json:"usage,omitempty"`
+	ID              int          `json:"id"`
+	Turn            int          `json:"turn,omitempty"`
+	StartSeq        int          `json:"start_seq"`
+	EndSeq          int          `json:"end_seq"`
+	Importance      int          `json:"importance"`
+	P1              string       `json:"p1"`
+	P2              string       `json:"p2"`
+	P3              string       `json:"p3"`
+	P4              string       `json:"p4"`
+	Usage           *model.Usage `json:"usage,omitempty"`
+	DurationMS      int64        `json:"duration_ms,omitempty"`
+	Model           string       `json:"model,omitempty"`
+	ReasoningEffort string       `json:"reasoning_effort,omitempty"`
 }
 
 type compartmentByteLayout struct {

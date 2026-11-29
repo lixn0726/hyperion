@@ -76,13 +76,14 @@ type ExecRequest struct {
 
 // ExecResult captures the finalized outcome of one Sandbox.Exec call.
 type ExecResult struct {
-	Stdout     string        `json:"stdout"`
-	Stderr     string        `json:"stderr"`
-	ExitCode   int           `json:"exit_code"`
-	Duration   time.Duration `json:"duration"`
-	TimedOut   bool          `json:"timed_out"`
-	Truncated  bool          `json:"truncated"`
-	ScriptPath string        `json:"script_path,omitempty"`
+	Stdout       string        `json:"stdout"`
+	Stderr       string        `json:"stderr"`
+	ExitCode     int           `json:"exit_code"`
+	Duration     time.Duration `json:"duration"`
+	TimedOut     bool          `json:"timed_out"`
+	Truncated    bool          `json:"truncated"`
+	ScriptPath   string        `json:"script_path,omitempty"`
+	ChangedFiles []string      `json:"changed_files,omitempty"`
 }
 
 // StreamChunk delivers incremental stdout or stderr output from a running step.

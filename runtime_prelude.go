@@ -9,11 +9,15 @@ package hydrion
 
 import "strings"
 
-const jsReadSpanDecl = `/** Read a 1-based inclusive line range from a UTF-8 file with line numbers and total line/byte metadata (defaults: startLine=1, endLine=startLine+199). */
+const jsReadSpanDecl = `/** Read 1-based inclusive lines (default 1..200) with line numbers and size header. */
 declare function readSpan(path: string, startLine?: number, endLine?: number): Promise<string>;`
 
-const jsEditFileDecl = `/** Replace an exact, unique substring in a UTF-8 file atomically and return a unified diff. Throws EditFileError on 0 matches, >1 matches, or no-op edits. */
-declare function editFile(path: string, oldText: string, newText: string): Promise<string>;`
+const jsRunCmdDecl = `/** Run a shell command without throwing on non-zero exit; returns {exitCode,timedOut,durationMs,stdout,stderr,output}. */
+declare function runCmd(command: string, opts?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> }): Promise<{ exitCode: number; timedOut: boolean; durationMs: number; stdout: string; stderr: string; output: string }>;`
+
+const jsEditFileDecl = `/** Atomically replace one unique match or ordered {oldText,newText}[] hunks; returns unified diff or throws EditFileError. */
+declare function editFile(path: string, oldText: string, newText: string): Promise<string>;
+declare function editFile(path: string, edits: Array<{ oldText: string; newText: string }>): Promise<string>;`
 
 // RuntimePrelude holds the language-matched runtime helper declarations, host SDK
 // declarations, and combined prelude source injected into a Sandbox.
@@ -37,9 +41,9 @@ func DefaultRuntimeHelperDeclsForSpec(spec SandboxSpec) string {
 		return ""
 	}
 	if isReadOnlySpec(spec) {
-		return jsReadSpanDecl
+		return jsReadSpanDecl + "\n\n" + jsRunCmdDecl
 	}
-	return jsReadSpanDecl + "\n\n" + jsEditFileDecl
+	return jsReadSpanDecl + "\n\n" + jsRunCmdDecl + "\n\n" + jsEditFileDecl
 }
 
 // BuildRuntimePrelude assembles the runtime helper declarations, host capability
@@ -103,9 +107,9 @@ func generateRuntimeHelpersJS() string {
 
 func generateRuntimeHelpersJSForSpec(spec SandboxSpec) string {
 	if isReadOnlySpec(spec) {
-		return generateReadSpanHelperJS()
+		return generateReadSpanHelperJS() + "\n" + generateRunCmdHelperJS()
 	}
-	return generateReadSpanHelperJS() + "\n" + generateEditFileHelperJS()
+	return generateReadSpanHelperJS() + "\n" + generateRunCmdHelperJS() + "\n" + generateEditFileHelperJS()
 }
 
 // generateReadSpanHelperJS 生成挂载到 globalThis.readSpan 的惰性按行分页读取辅助脚本，
@@ -158,6 +162,210 @@ func generateReadSpanHelperJS() string {
   }
 
   globalThis.readSpan = readSpan;
+})();
+`
+}
+
+// generateRunCmdHelperJS 生成挂载到 globalThis.runCmd 的高保真命令执行助手：
+//  1. 惰性加载 node:child_process，只读脚本零启动开销；
+//  2. 非零退出码不抛异常，完整返回 exitCode / timedOut / durationMs / stdout / stderr / output，
+//     避免模型手写 try { execSync("... | grep error") } catch 吞掉关键编译与单测堆栈；
+//  3. 每条流按 512 KiB（Head 128 KiB + Tail 384 KiB）UTF-8 安全边界保留，兼顾首错与尾部总账；
+//  4. 支持独立进程组超时终止（SIGTERM → 1s → SIGKILL），彻底防止孤儿构建进程残留。
+func generateRunCmdHelperJS() string {
+	return `(() => {
+  const MAX_STREAM_BYTES = 512 * 1024;
+  const HEAD_BYTES = 128 * 1024;
+  const TAIL_BYTES = MAX_STREAM_BYTES - HEAD_BYTES;
+
+  function utf8LeadLen(b) {
+    if (b < 0x80) return 1;
+    if ((b & 0xe0) === 0xc0) return 2;
+    if ((b & 0xf0) === 0xe0) return 3;
+    if ((b & 0xf8) === 0xf0) return 4;
+    return 1;
+  }
+
+  function sliceUtf8End(buf, limit) {
+    let end = Math.min(buf.length, limit);
+    if (end <= 0) return buf.subarray(0, 0);
+    // Walk back past up to 3 trailing continuation bytes to inspect the final rune's lead byte.
+    let lead = end - 1;
+    let cont = 0;
+    while (lead > 0 && cont < 3 && (buf[lead] & 0xc0) === 0x80) {
+      lead--;
+      cont++;
+    }
+    const leadByte = buf[lead];
+    if ((leadByte & 0xc0) === 0x80) {
+      return buf.subarray(0, lead);
+    }
+    if (lead + utf8LeadLen(leadByte) > end) {
+      return buf.subarray(0, lead);
+    }
+    return buf.subarray(0, end);
+  }
+
+  function sliceUtf8Start(buf, startIdx) {
+    let start = Math.max(0, startIdx);
+    let adv = 0;
+    while (start < buf.length && adv < 4 && (buf[start] & 0xc0) === 0x80) {
+      start++;
+      adv++;
+    }
+    return buf.subarray(start);
+  }
+
+  function createStreamCollector() {
+    let total = 0;
+    let truncated = false;
+    const headChunks = [];
+    let headLen = 0;
+    let tailBuf = Buffer.alloc(0);
+
+    return {
+      push(chunk) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+        if (buf.length === 0) return;
+        total += buf.length;
+        if (!truncated && total <= MAX_STREAM_BYTES) {
+          headChunks.push(buf);
+          headLen += buf.length;
+          return;
+        }
+        if (!truncated) {
+          truncated = true;
+          const allSoFar = Buffer.concat(headChunks, headLen);
+          headChunks.length = 0;
+          headChunks.push(allSoFar.subarray(0, Math.min(HEAD_BYTES, allSoFar.length)));
+          headLen = headChunks[0].length;
+          const rest = allSoFar.length > HEAD_BYTES ? allSoFar.subarray(HEAD_BYTES) : Buffer.alloc(0);
+          const merged = rest.length > 0 ? Buffer.concat([rest, buf]) : buf;
+          tailBuf = merged.length > TAIL_BYTES ? merged.subarray(merged.length - TAIL_BYTES) : merged;
+          return;
+        }
+        if (buf.length >= TAIL_BYTES) {
+          tailBuf = buf.subarray(buf.length - TAIL_BYTES);
+        } else {
+          const combined = Buffer.concat([tailBuf, buf], tailBuf.length + buf.length);
+          tailBuf = combined.length > TAIL_BYTES ? combined.subarray(combined.length - TAIL_BYTES) : combined;
+        }
+      },
+      finish() {
+        if (!truncated) {
+          return Buffer.concat(headChunks, headLen).toString("utf8");
+        }
+        const head = sliceUtf8End(headChunks[0], HEAD_BYTES).toString("utf8");
+        const tail = sliceUtf8Start(tailBuf, 0).toString("utf8");
+        const omitted = Math.max(0, total - headChunks[0].length - tailBuf.length);
+        const sep = (head && !head.endsWith("\n") ? "\n" : "") +
+          "... [runCmd stream capped at 512 KiB of " + total + " bytes (" + omitted + " bytes omitted)] ...\n";
+        return head + sep + tail;
+      },
+    };
+  }
+
+  function killProcessTree(child, signal) {
+    if (!child || typeof child.pid !== "number") return;
+    if (process.platform !== "win32") {
+      try {
+        process.kill(-child.pid, signal);
+        return;
+      } catch {}
+    }
+    try {
+      child.kill(signal);
+    } catch {}
+  }
+
+  async function runCmd(command, opts) {
+    if (typeof command !== "string" || command.trim() === "") {
+      throw new Error("RunCmdError: command must be a non-empty string");
+    }
+    const options = opts && typeof opts === "object" ? opts : {};
+    let timeoutMs = 0;
+    if (options.timeoutMs !== undefined && options.timeoutMs !== null) {
+      const parsed = Number(options.timeoutMs);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error("RunCmdError: timeoutMs must be a positive finite number");
+      }
+      timeoutMs = Math.trunc(parsed);
+    }
+
+    const cp = await import("node:child_process");
+    const spawnEnv = options.env && typeof options.env === "object"
+      ? Object.assign({}, process.env, options.env)
+      : process.env;
+
+    return await new Promise((resolve) => {
+      const startMs = Date.now();
+      const outCol = createStreamCollector();
+      const errCol = createStreamCollector();
+      let settled = false;
+      let timedOut = false;
+      let termTimer = null;
+      let killTimer = null;
+
+      function clearTimers() {
+        if (termTimer) { clearTimeout(termTimer); termTimer = null; }
+        if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      }
+
+      function done(exitCode, extraErr) {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        const durationMs = Date.now() - startMs;
+        const stdout = outCol.finish();
+        let stderr = errCol.finish();
+        if (extraErr) {
+          stderr = stderr ? stderr + "\n" + extraErr : extraErr;
+        }
+        const header = "[cmd] exit_code=" + exitCode + " duration_ms=" + durationMs + (timedOut ? " timed_out=true" : "");
+        const sections = [header];
+        if (stdout !== "") sections.push(stdout.replace(/\n$/, ""));
+        if (stderr !== "") sections.push("[stderr]\n" + stderr.replace(/\n$/, ""));
+        resolve({
+          exitCode,
+          timedOut,
+          durationMs,
+          stdout,
+          stderr,
+          output: sections.join("\n"),
+        });
+      }
+
+      const child = cp.spawn(command, {
+        shell: true,
+        cwd: typeof options.cwd === "string" && options.cwd.trim() !== "" ? options.cwd : undefined,
+        env: spawnEnv,
+        detached: process.platform !== "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      if (child.stdout) child.stdout.on("data", (chunk) => outCol.push(chunk));
+      if (child.stderr) child.stderr.on("data", (chunk) => errCol.push(chunk));
+
+      if (timeoutMs > 0) {
+        termTimer = setTimeout(() => {
+          timedOut = true;
+          killProcessTree(child, "SIGTERM");
+          killTimer = setTimeout(() => killProcessTree(child, "SIGKILL"), 1000);
+          if (killTimer.unref) killTimer.unref();
+        }, timeoutMs);
+        if (termTimer.unref) termTimer.unref();
+      }
+
+      child.on("error", (err) => {
+        done(-1, err instanceof Error ? err.message : String(err));
+      });
+      child.on("close", (code) => {
+        done(timedOut ? -1 : (typeof code === "number" ? code : -1), "");
+      });
+    });
+  }
+
+  globalThis.runCmd = runCmd;
 })();
 `
 }
@@ -221,41 +429,85 @@ func generateEditFileHelperJS() string {
     return out.join("\n");
   }
 
-  async function editFile(filePath, oldText, newText) {
-    if (typeof filePath !== "string" || filePath.trim() === "") {
-      throw new Error("EditFileError: path must be a non-empty string");
+  function isPlainObject(v) {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+    const proto = Object.getPrototypeOf(v);
+    return proto === Object.prototype || proto === null;
+  }
+
+  function normalizeEditHunks(oldTextOrEdits, newText) {
+    if (
+      newText === undefined &&
+      isPlainObject(oldTextOrEdits) &&
+      ("oldText" in oldTextOrEdits || "newText" in oldTextOrEdits)
+    ) {
+      oldTextOrEdits = [oldTextOrEdits];
     }
-    if (typeof oldText !== "string" || oldText === "") {
+    if (Array.isArray(oldTextOrEdits)) {
+      if (oldTextOrEdits.length === 0) {
+        throw new Error("EditFileError: edits array must be non-empty");
+      }
+      const hunks = [];
+      for (let i = 0; i < oldTextOrEdits.length; i++) {
+        const h = oldTextOrEdits[i];
+        const tag = "hunk #" + (i + 1) + ": ";
+        if (!h || typeof h !== "object") {
+          throw new Error("EditFileError: " + tag + "edit must be an object with oldText and newText");
+        }
+        if (typeof h.oldText !== "string" || h.oldText === "") {
+          throw new Error("EditFileError: " + tag + "oldText must be a non-empty string");
+        }
+        if (typeof h.newText !== "string") {
+          throw new Error("EditFileError: " + tag + "newText must be a string");
+        }
+        if (h.oldText === h.newText) {
+          throw new Error("EditFileError: " + tag + "oldText and newText must differ");
+        }
+        hunks.push({ oldText: h.oldText, newText: h.newText, label: tag });
+      }
+      return hunks;
+    }
+    if (typeof oldTextOrEdits !== "string" || oldTextOrEdits === "") {
       throw new Error("EditFileError: oldText must be a non-empty string");
     }
     if (typeof newText !== "string") {
       throw new Error("EditFileError: newText must be a string");
     }
-    if (oldText === newText) {
+    if (oldTextOrEdits === newText) {
       throw new Error("EditFileError: oldText and newText must differ");
     }
+    return [{ oldText: oldTextOrEdits, newText, label: "" }];
+  }
+
+  async function editFile(filePath, oldTextOrEdits, newText) {
+    if (typeof filePath !== "string" || filePath.trim() === "") {
+      throw new Error("EditFileError: path must be a non-empty string");
+    }
+    const hunks = normalizeEditHunks(oldTextOrEdits, newText);
 
     const fs = await import("node:fs/promises");
     const path = await import("node:path");
     const crypto = await import("node:crypto");
 
     const before = await fs.readFile(filePath, "utf8");
-    const firstIdx = before.indexOf(oldText);
-    if (firstIdx < 0) {
-      throw new Error("EditFileError: oldText not found in " + filePath);
+    let after = before;
+    for (const hunk of hunks) {
+      const firstIdx = after.indexOf(hunk.oldText);
+      if (firstIdx < 0) {
+        throw new Error("EditFileError: " + hunk.label + "oldText not found in " + filePath);
+      }
+      let count = 0;
+      let pos = firstIdx;
+      while (pos >= 0) {
+        count++;
+        pos = after.indexOf(hunk.oldText, pos + hunk.oldText.length);
+      }
+      if (count > 1) {
+        throw new Error("EditFileError: " + hunk.label + "oldText matched " + count + " times in " + filePath + "; provide more surrounding context");
+      }
+      after = after.slice(0, firstIdx) + hunk.newText + after.slice(firstIdx + hunk.oldText.length);
     }
 
-    let count = 0;
-    let pos = firstIdx;
-    while (pos >= 0) {
-      count++;
-      pos = before.indexOf(oldText, pos + oldText.length);
-    }
-    if (count > 1) {
-      throw new Error("EditFileError: oldText matched " + count + " times in " + filePath + "; provide more surrounding context");
-    }
-
-    const after = before.slice(0, firstIdx) + newText + before.slice(firstIdx + oldText.length);
     const dir = path.dirname(filePath);
     const stagingPath = path.join(dir, ".hydrion-edit-" + crypto.randomBytes(6).toString("hex") + ".tmp");
 

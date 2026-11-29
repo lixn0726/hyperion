@@ -183,19 +183,22 @@ func convertResponsesUser(blocks []Block) []any {
 	}
 
 	for _, b := range blocks {
-		if b.Kind == BlockToolResult {
+		switch b.Kind {
+		case BlockToolResult:
 			flushText()
 			out = append(out, responsesFunctionCallOutputItem{
 				Type:   "function_call_output",
 				CallID: b.ToolUseID,
 				Output: b.Text,
 			})
+		case BlockThinking:
 			continue
+		default:
+			textParts = append(textParts, responsesContentPart{
+				Type: "input_text",
+				Text: b.Text,
+			})
 		}
-		textParts = append(textParts, responsesContentPart{
-			Type: "input_text",
-			Text: b.Text,
-		})
 	}
 	flushText()
 	return out
@@ -207,16 +210,19 @@ func convertResponsesAssistant(blocks []Block) []any {
 	var calls []any
 
 	for _, b := range blocks {
-		if b.Kind == BlockToolCall {
+		switch b.Kind {
+		case BlockToolCall:
 			calls = append(calls, responsesFunctionCallItem{
 				Type:      "function_call",
 				CallID:    b.ID,
 				Name:      b.Name,
 				Arguments: string(rawJSONOrEmptyObj(b.Input)),
 			})
+		case BlockThinking:
 			continue
+		case BlockText, "":
+			text.WriteString(b.Text)
 		}
-		text.WriteString(b.Text)
 	}
 
 	if text.Len() > 0 {
@@ -236,13 +242,15 @@ type responsesPendingCall struct {
 }
 
 type responsesStreamState struct {
-	onEvent      func(StreamEvent)
-	text         strings.Builder
-	sawTextDelta bool
-	calls        map[int]*responsesPendingCall
-	itemIndex    map[string]int
-	status       string
-	usage        Usage
+	onEvent          func(StreamEvent)
+	thinking         strings.Builder
+	sawThinkingDelta bool
+	text             strings.Builder
+	sawTextDelta     bool
+	calls            map[int]*responsesPendingCall
+	itemIndex        map[string]int
+	status           string
+	usage            Usage
 }
 
 func newResponsesStreamState(onEvent func(StreamEvent)) *responsesStreamState {
@@ -267,6 +275,8 @@ func (s *responsesStreamState) consumeEvent(ev sseEvent) error {
 	eventType := firstNonEmpty(envelope.Type, ev.Event)
 
 	switch eventType {
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		return s.onThinkingDelta(ev.Data)
 	case "response.output_text.delta":
 		return s.onTextDelta(ev.Data)
 	case "response.output_item.added":
@@ -284,6 +294,24 @@ func (s *responsesStreamState) consumeEvent(ev sseEvent) error {
 	default:
 		return nil
 	}
+}
+
+func (s *responsesStreamState) onThinkingDelta(rawJSON string) error {
+	var ev struct {
+		Delta string `json:"delta"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &ev); err != nil {
+		return fmt.Errorf("decode response reasoning delta: %w", err)
+	}
+	if ev.Delta == "" {
+		return nil
+	}
+	s.sawThinkingDelta = true
+	s.thinking.WriteString(ev.Delta)
+	if s.onEvent != nil {
+		s.onEvent(StreamEvent{Kind: StreamThinkingDelta, Text: ev.Delta})
+	}
+	return nil
 }
 
 func (s *responsesStreamState) onTextDelta(rawJSON string) error {
@@ -310,7 +338,11 @@ type responsesStreamItem struct {
 	CallID    string `json:"call_id"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
-	Content   []struct {
+	Summary   []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"summary"`
+	Content []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
@@ -397,6 +429,28 @@ func (s *responsesStreamState) onOutputItemDone(rawJSON string) error {
 		for _, part := range ev.Item.Content {
 			if part.Type == "output_text" && part.Text != "" {
 				s.text.WriteString(part.Text)
+			}
+		}
+	case "reasoning":
+		if s.sawThinkingDelta {
+			return nil
+		}
+		for _, part := range ev.Item.Summary {
+			if (part.Type == "" || part.Type == "summary_text") && part.Text != "" {
+				if s.thinking.Len() > 0 {
+					s.thinking.WriteByte('\n')
+				}
+				s.thinking.WriteString(part.Text)
+			}
+		}
+		if s.thinking.Len() == 0 {
+			for _, part := range ev.Item.Content {
+				if part.Type == "reasoning_text" && part.Text != "" {
+					if s.thinking.Len() > 0 {
+						s.thinking.WriteByte('\n')
+					}
+					s.thinking.WriteString(part.Text)
+				}
 			}
 		}
 	}
@@ -523,6 +577,12 @@ func firstNonEmpty(values ...string) string {
 
 func (s *responsesStreamState) finalize() Response {
 	var blocks []Block
+	if s.thinking.Len() > 0 {
+		blocks = append(blocks, Block{
+			Kind: BlockThinking,
+			Text: s.thinking.String(),
+		})
+	}
 	if s.text.Len() > 0 {
 		blocks = append(blocks, Block{
 			Kind: BlockText,

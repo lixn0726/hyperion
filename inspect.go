@@ -70,11 +70,13 @@ type InspectedEvent struct {
 	DurationMS      int64              `json:"duration_ms,omitempty"`
 	TimedOut        bool               `json:"timed_out,omitempty"`
 	Truncated       bool               `json:"truncated,omitempty"`
+	ChangedFiles    []string           `json:"changed_files,omitempty"`
 	Blocks          []model.Block      `json:"blocks,omitempty"`
 	Usage           *model.Usage       `json:"usage,omitempty"`
 	StopReason      string             `json:"stop_reason,omitempty"`
 	Error           string             `json:"error,omitempty"`
 	HostCall        *HostCallRecord    `json:"host_call,omitempty"`
+	FileEdit        *FileEditRecord    `json:"file_edit,omitempty"`
 	LLMCall         *LLMCallSnapshot   `json:"llm_call,omitempty"`
 	Compaction      *CompactionRecord  `json:"compaction,omitempty"`
 	Compartment     *Compartment       `json:"compartment,omitempty"`
@@ -202,6 +204,8 @@ func applyInspectLine(dir string, raw []byte, out *SessionInspection, proj *trac
 		return applyInspectModelChange(raw, out)
 	case "code_step":
 		return applyInspectCodeStep(dir, raw, out)
+	case "file_edit":
+		return applyInspectFileEdit(raw, out)
 	case "turn_summary":
 		return applyInspectTurnSummary(raw, out, proj)
 	case "host_call":
@@ -309,11 +313,14 @@ func applyInspectCompartment(raw []byte, out *SessionInspection) error {
 		usageCopy = &copiedEventUsage
 	}
 	out.Events = append(out.Events, InspectedEvent{
-		Type:        ev.Type,
-		TS:          ev.TS,
-		Turn:        ev.Turn,
-		Usage:       usageCopy,
-		Compartment: &segCopy,
+		Type:            ev.Type,
+		TS:              ev.TS,
+		Turn:            ev.Turn,
+		Model:           segCopy.Model,
+		ReasoningEffort: segCopy.ReasoningEffort,
+		DurationMS:      segCopy.DurationMS,
+		Usage:           usageCopy,
+		Compartment:     &segCopy,
 	})
 	return nil
 }
@@ -377,6 +384,23 @@ func applyInspectCodeStep(dir string, raw []byte, out *SessionInspection) error 
 		DurationMS:    ev.DurationMS,
 		TimedOut:      ev.TimedOut,
 		Truncated:     ev.Truncated,
+		ChangedFiles:  ev.ChangedFiles,
+	})
+	return nil
+}
+
+func applyInspectFileEdit(raw []byte, out *SessionInspection) error {
+	var ev fileEditEvent
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return err
+	}
+	rec := ev.FileEditRecord
+	out.Events = append(out.Events, InspectedEvent{
+		Type:     ev.Type,
+		TS:       ev.TS,
+		Turn:     rec.Turn,
+		Step:     rec.Step,
+		FileEdit: &rec,
 	})
 	return nil
 }

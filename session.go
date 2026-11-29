@@ -117,6 +117,7 @@ func NewSession(client model.Client, sandbox Sandbox, cfg Config) (*Session, err
 			Model:           cfg.Model,
 			ReasoningEffort: strings.TrimSpace(cfg.ReasoningEffort),
 			WorkDir:         cfg.WorkDir,
+			GitHead:         detectGitHead(cfg.WorkDir),
 			Sandbox:         sandbox.Spec(),
 		})
 		if err != nil {

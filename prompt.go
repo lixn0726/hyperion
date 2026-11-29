@@ -47,26 +47,22 @@ func buildSystemPrompt(spec SandboxSpec, runtimeDecls, sdkDecls string, sections
 	//   - 显式披露 12 KiB 流上限与 readSpan 分页助手，消除大文件盲目整份打印引发的反复重读税；
 	//   - 读写工作区局部修改优先用 edit_file / editFile，只读工作区（workspace-ro）明确声明禁止写文件。
 	b.WriteString("## 1. Execution Model (Code-First)\n")
-	fmt.Fprintf(&b, "- Act primarily via the `run_code` tool inside sandbox %q (language: %s).\n",
-		fallbackStr(spec.Name, "default"), fallbackStr(spec.Language, "typescript"))
-	fmt.Fprintf(&b, "- Sandbox boundaries: network=%s, filesystem=%s.\n",
+	fmt.Fprintf(&b, "- Act primarily via `run_code` inside sandbox %q (language: %s; network=%s, filesystem=%s).\n",
+		fallbackStr(spec.Name, "default"), fallbackStr(spec.Language, "typescript"),
 		fallbackStr(spec.Network, "unspecified"), fallbackStr(spec.Filesystem, "unspecified"))
-	b.WriteString("- Combine multi-step reads, filtering, analysis, and edits into one cohesive script instead of issuing many tiny tool calls.\n")
-	b.WriteString("- Prefer the simplest 5-20 line script in the sandbox's native language; avoid generating temporary programs in another language unless strictly required.\n")
-	b.WriteString("- Each `run_code` stream (`stdout` / `stderr`) is capped at `12 KiB` on the wire (Head 9 KiB + Tail 3 KiB preview, full output saved to `steps/*.out.txt`); for large or unfamiliar files, inspect line counts/symbols first or call `readSpan(path, startLine, endLine)` (when available) rather than dumping multiple whole files to `stdout`.\n")
+	b.WriteString("- Combine multi-step reads, analysis, and edits into the simplest 5-20 line script in the sandbox's native language.\n")
+	b.WriteString("- Each `run_code` stream is capped at `12 KiB` on the wire (full output in `steps/*.out.txt`); use `readSpan(path, startLine, endLine)` for large files instead of dumping whole files.\n")
+	b.WriteString("- Run shell/build/test commands via `await runCmd(cmd)` (avoid `execSync`/`grep` error filtering); pass `timeout_sec` (default 120, max 600) for slow builds instead of `&` polling.\n")
 	if isReadOnlySpec(spec) {
 		b.WriteString("- Workspace is mounted read-only (workspace-ro): do not attempt to modify workspace files.\n")
 	} else {
-		b.WriteString("- For targeted edits to existing files, prefer the native `edit_file` tool (or `editFile(path, oldText, newText)` inside scripts when available) over raw `String.replace` or full-file rewrites, and inspect the returned diff.\n")
+		b.WriteString("- Prefer `editFile`/`edit_file` over regex replace and batch related edits before building/testing; reuse/refactor existing core parsers/resolvers rather than duplicating parallel logic, and write real behavioral unit tests (never source-text grep tests).\n")
 	}
-	b.WriteString("- When earlier conversation turns or step outputs have been compacted/archived (e.g. `[... older history segment(s) archived ...]` or `[step output archived ...]`), use `search_history` to recall prior decisions, messages, or `steps/*.out.txt` snippets before re-running redundant probes.\n")
-	b.WriteString("- Print concise, high-signal summaries to stdout; write large intermediate payloads or reports to artifact files rather than flooding stdout.\n\n")
+	b.WriteString("- Use `search_history` to inspect archived turns or `steps/*.out.txt` instead of re-running probes; keep stdout concise.\n\n")
 
 	// 第 2 节：强制要求单句 intent，与代码一同落盘为 trace 里的「Why + What」。
 	b.WriteString("## 2. Executable Trace Contract (Why + What)\n")
-	b.WriteString("- Every `run_code` invocation is persisted as a numbered, replayable step script in the session trace.\n")
-	b.WriteString("- Always supply a sharp, single-sentence `intent` stating why the step runs and what it expects to observe or change.\n")
-	b.WriteString("- Keep read-only probes separate from state-mutating scripts so failures are easy to diagnose and replay.\n\n")
+	b.WriteString("- Each `run_code` step is saved as a replayable trace script: pass a sharp single-sentence `intent`, and keep read-only probes separate from mutations.\n\n")
 
 	// 沙箱内嵌 Runtime Helpers 与宿主 Host Capabilities 分节声明：
 	// 前者跟随沙箱语言（如 JS/TS 的 editFile），在沙箱本地运行、无需 HostBridge；
@@ -106,9 +102,7 @@ func buildSystemPrompt(spec SandboxSpec, runtimeDecls, sdkDecls string, sections
 	// 验证与防死磕纪律：针对实测中「模型连续猜错 API 仍给旧脚本打补丁」的上下文锚定惯性，
 	// 明确要求连续失败 2 次必须推翻当前临时脚本方案、换更直接的路线。
 	fmt.Fprintf(&b, "## %d. Verification & Honesty\n", nextSec)
-	b.WriteString("- Never claim tests, linters, or builds passed unless you executed them and observed exit code 0.\n")
-	b.WriteString("- If a throwaway script fails twice on syntax, library API, or runtime errors, abandon that approach and switch to a simpler, more direct method instead of patching it blindly.\n")
-	b.WriteString("- Report only directly observed outputs, file paths, and results; if the same approach fails twice, pause and revise your hypothesis instead of looping blindly.\n")
+	b.WriteString("- Report only directly observed outputs and exit-code-0 verifications; if an approach fails twice, pause and switch to a simpler method instead of looping.\n")
 
 	for _, rawSection := range sections {
 		if trimmed := strings.TrimSpace(rawSection); trimmed != "" {

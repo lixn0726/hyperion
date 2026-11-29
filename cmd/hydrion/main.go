@@ -51,7 +51,7 @@ type options struct {
 	extraArgs                                      []string
 	maxSteps                                       int
 	providerSet, modelSet, baseURLSet, apiKeySet   bool
-	cwdSet, traceDirSet                            bool
+	cwdSet, traceDirSet, readOnlySet               bool
 	listModels, listSessions, allSessions          bool
 	dumpLLMRequests, inspectFull, readOnly         bool
 	autoApprove, workspaceCaps, noWorkspaceCaps    bool
@@ -226,6 +226,7 @@ func recordExplicitSwitches(fs *flag.FlagSet, opts *options) {
 	setters := map[string]*bool{
 		"provider": &opts.providerSet, "model": &opts.modelSet, "base-url": &opts.baseURLSet,
 		"api-key": &opts.apiKeySet, "cwd": &opts.cwdSet, "trace-dir": &opts.traceDirSet,
+		"read-only": &opts.readOnlySet,
 	}
 	fs.Visit(func(f *flag.Flag) {
 		if dst, ok := setters[f.Name]; ok {

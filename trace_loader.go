@@ -316,6 +316,8 @@ func applyTraceLine(raw []byte, loaded *LoadedTrace, proj *traceProjection, firs
 		loaded.Meta.ReasoningEffort = firstNonEmpty(ev.ReasoningEffort, loaded.Meta.ReasoningEffort)
 	case "code_step":
 		return applyLoadedCodeStep(raw, loaded)
+	case "file_edit":
+		return applyLoadedFileEdit(raw, loaded)
 	case "turn_summary":
 		var ev turnSummaryEvent
 		if err := json.Unmarshal(raw, &ev); err != nil {
@@ -373,6 +375,15 @@ func applyLoadedCodeStep(raw []byte, loaded *LoadedTrace) error {
 			loaded.ToolArtifacts = make(map[string]ArchivedOutputRef)
 		}
 		loaded.ToolArtifacts[ev.ToolUseID] = ArchivedOutputRef{OutFile: ev.OutFile, ByteCount: ev.OutputBytes}
+	}
+	loaded.Steps, loaded.Turns = max(loaded.Steps, ev.Step), max(loaded.Turns, ev.Turn)
+	return nil
+}
+
+func applyLoadedFileEdit(raw []byte, loaded *LoadedTrace) error {
+	var ev fileEditEvent
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return err
 	}
 	loaded.Steps, loaded.Turns = max(loaded.Steps, ev.Step), max(loaded.Turns, ev.Turn)
 	return nil

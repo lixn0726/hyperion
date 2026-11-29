@@ -25,6 +25,7 @@ type SessionMeta struct {
 	Model           string      `json:"model"`
 	ReasoningEffort string      `json:"reasoning_effort,omitempty"`
 	WorkDir         string      `json:"work_dir"`
+	GitHead         string      `json:"git_head,omitempty"`
 	Sandbox         SandboxSpec `json:"sandbox"`
 }
 
@@ -45,6 +46,16 @@ type ModelChangeRecord struct {
 	Provider        string `json:"provider,omitempty"`
 	Model           string `json:"model"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+}
+
+// FileEditRecord captures a committed first-class edit_file mutation persisted to trace.jsonl.
+type FileEditRecord struct {
+	Turn         int    `json:"turn"`
+	Step         int    `json:"step"`
+	ToolUseID    string `json:"tool_use_id,omitempty"`
+	Path         string `json:"path"`
+	EditsApplied int    `json:"edits_applied"`
+	BytesWritten int    `json:"bytes_written"`
 }
 
 // TraceObservation captures an immutable snapshot of one persisted JSONL trace event.
@@ -257,17 +268,31 @@ func (w *TraceWriter) RecordCallStepResult(toolUseID string, turn, step int, int
 	ts := time.Now().UTC()
 	ev := codeStepEvent{
 		Type: "code_step", TS: ts.Format(time.RFC3339Nano), Turn: turn, Step: step,
-		ToolUseID:   scrub.ScrubText(strings.TrimSpace(toolUseID)),
-		Intent:      scrub.ScrubText(singleLine(intent)),
-		Script:      relScript,
-		OutFile:     w.relativeTracePath(outPath),
-		OutputBytes: len(scrubbedOut) + len(scrubbedErr),
-		ExitCode:    res.ExitCode, DurationMS: res.Duration.Milliseconds(),
-		TimedOut: res.TimedOut, Truncated: res.Truncated,
+		ToolUseID:    scrub.ScrubText(strings.TrimSpace(toolUseID)),
+		Intent:       scrub.ScrubText(singleLine(intent)),
+		Script:       relScript,
+		OutFile:      w.relativeTracePath(outPath),
+		OutputBytes:  len(scrubbedOut) + len(scrubbedErr),
+		ExitCode:     res.ExitCode,
+		DurationMS:   res.Duration.Milliseconds(),
+		TimedOut:     res.TimedOut,
+		Truncated:    res.Truncated,
+		ChangedFiles: slices.Clone(res.ChangedFiles),
 	}
 	return w.appendEvent(func() (any, error) {
 		w.steps, w.turns, w.updatedAt = max(w.steps, step), max(w.turns, turn), ts
 		return ev, nil
+	}, false)
+}
+
+// RecordFileEdit scrubs path/tool ID metadata and appends a file_edit event to trace.jsonl.
+func (w *TraceWriter) RecordFileEdit(rec FileEditRecord) error {
+	ts := time.Now().UTC()
+	rec.ToolUseID = scrub.ScrubText(strings.TrimSpace(rec.ToolUseID))
+	rec.Path = scrub.ScrubText(strings.TrimSpace(rec.Path))
+	return w.appendEvent(func() (any, error) {
+		w.steps, w.turns, w.updatedAt = max(w.steps, rec.Step), max(w.turns, rec.Turn), ts
+		return fileEditEvent{Type: "file_edit", TS: ts.Format(time.RFC3339Nano), FileEditRecord: rec}, nil
 	}, false)
 }
 
@@ -386,6 +411,8 @@ func (w *TraceWriter) RecordCompartment(seg Compartment) error {
 	ts := time.Now().UTC()
 	seg.P1, seg.P2 = scrub.ScrubText(seg.P1), scrub.ScrubText(seg.P2)
 	seg.P3, seg.P4 = scrub.ScrubText(seg.P3), scrub.ScrubText(seg.P4)
+	seg.Model = scrub.ScrubText(strings.TrimSpace(seg.Model))
+	seg.ReasoningEffort = scrub.ScrubText(strings.TrimSpace(seg.ReasoningEffort))
 	if seg.Usage != nil {
 		copied := *seg.Usage
 		seg.Usage = &copied

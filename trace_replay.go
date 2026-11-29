@@ -83,10 +83,23 @@ func formatStepScript(turn, step int, intent, code string, includePreludeImport 
 	return b.String()
 }
 
+// ReplayOptions customizes trace replay execution.
+type ReplayOptions struct {
+	// WorkDir overrides loaded.Meta.WorkDir when non-empty.
+	WorkDir string
+}
+
 // ReplayTrace loads the saved trace for sessionID under traceRoot and replays
 // either a single step script (stepNum > 0) or all recorded code_step scripts in order
 // (stepNum == 0) inside loaded.Meta.WorkDir.
 func ReplayTrace(ctx context.Context, sb Sandbox, traceRoot, sessionID string, stepNum int) ([]ExecResult, error) {
+	return ReplayTraceWithOptions(ctx, sb, traceRoot, sessionID, stepNum, ReplayOptions{})
+}
+
+// ReplayTraceWithOptions loads the saved trace for sessionID under traceRoot and replays
+// either a single step script (stepNum > 0) or all recorded code_step scripts in order
+// (stepNum == 0). When opts.WorkDir is non-empty, it overrides loaded.Meta.WorkDir.
+func ReplayTraceWithOptions(ctx context.Context, sb Sandbox, traceRoot, sessionID string, stepNum int, opts ReplayOptions) ([]ExecResult, error) {
 	if sb == nil {
 		return nil, errors.New("hydrion: sandbox is required")
 	}
@@ -110,6 +123,7 @@ func ReplayTrace(ctx context.Context, sb Sandbox, traceRoot, sessionID string, s
 		return nil, err
 	}
 
+	effectiveWorkDir := cmp.Or(strings.TrimSpace(opts.WorkDir), loaded.Meta.WorkDir)
 	fallbackPrelude := BuildRuntimePrelude(sb.Spec(), nil, "").Code
 	hasPreludeFile := regularFileExists(filepath.Join(stepsDir, stepPreludeFileName))
 	results := make([]ExecResult, 0, len(targets))
@@ -117,7 +131,7 @@ func ReplayTrace(ctx context.Context, sb Sandbox, traceRoot, sessionID string, s
 		if err := ctx.Err(); err != nil {
 			return results, err
 		}
-		res, err := executeReplayTarget(ctx, sb, sessionDir, loaded.Meta.WorkDir, target, hasPreludeFile, fallbackPrelude)
+		res, err := executeReplayTarget(ctx, sb, sessionDir, effectiveWorkDir, target, hasPreludeFile, fallbackPrelude)
 		if err != nil {
 			return results, err
 		}

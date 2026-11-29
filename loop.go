@@ -27,15 +27,16 @@ var ErrMaxStepsReached = errors.New("hydrion: max steps reached")
 type EventKind string
 
 const (
-	EventTextDelta  EventKind = "text_delta"
-	EventStepStart  EventKind = "step_start"
-	EventStepChunk  EventKind = "step_chunk"
-	EventStepEnd    EventKind = "step_end"
-	EventHostCall   EventKind = "host_call"
-	EventSteering   EventKind = "steering"
-	EventFollowUp   EventKind = "follow_up"
-	EventCompaction EventKind = "compaction"
-	EventUsage      EventKind = "usage"
+	EventTextDelta     EventKind = "text_delta"
+	EventThinkingDelta EventKind = "thinking_delta"
+	EventStepStart     EventKind = "step_start"
+	EventStepChunk     EventKind = "step_chunk"
+	EventStepEnd       EventKind = "step_end"
+	EventHostCall      EventKind = "host_call"
+	EventSteering      EventKind = "steering"
+	EventFollowUp      EventKind = "follow_up"
+	EventCompaction    EventKind = "compaction"
+	EventUsage         EventKind = "usage"
 )
 
 // Event delivers real-time streaming updates from Session.RunTurn to callers and registered EventSinks.
@@ -348,12 +349,23 @@ func (s *Session) streamStepWith(
 	}
 	startedAt := s.now()
 	resp, err := client.Stream(ctx, req, func(ev model.StreamEvent) {
-		if ev.Kind == model.StreamTextDelta && ev.Text != "" {
-			s.emitEvent(onEvent, Event{
-				Kind: EventTextDelta,
-				Turn: turn,
-				Text: ev.Text,
-			})
+		switch ev.Kind {
+		case model.StreamTextDelta:
+			if ev.Text != "" {
+				s.emitEvent(onEvent, Event{
+					Kind: EventTextDelta,
+					Turn: turn,
+					Text: ev.Text,
+				})
+			}
+		case model.StreamThinkingDelta:
+			if ev.Text != "" {
+				s.emitEvent(onEvent, Event{
+					Kind: EventThinkingDelta,
+					Turn: turn,
+					Text: ev.Text,
+				})
+			}
 		}
 	})
 	completedAt := s.now()

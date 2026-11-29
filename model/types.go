@@ -16,11 +16,12 @@ const (
 	RoleAssistant Role = "assistant"
 )
 
-// BlockKind distinguishes text, tool calls, and tool results within a message.
+// BlockKind distinguishes thinking, text, tool calls, and tool results within a message.
 type BlockKind string
 
 const (
 	BlockText       BlockKind = "text"
+	BlockThinking   BlockKind = "thinking"
 	BlockToolCall   BlockKind = "tool_call"
 	BlockToolResult BlockKind = "tool_result"
 )
@@ -29,6 +30,8 @@ const (
 type Block struct {
 	Kind            BlockKind       `json:"kind"`
 	Text            string          `json:"text,omitempty"`
+	Signature       string          `json:"signature,omitempty"`
+	Redacted        bool            `json:"redacted,omitempty"`
 	ID              string          `json:"id,omitempty"`
 	Name            string          `json:"name,omitempty"`
 	Input           json.RawMessage `json:"input,omitempty"`
@@ -97,7 +100,8 @@ func (u Usage) CacheHitRatio() float64 {
 type StreamEventKind string
 
 const (
-	StreamTextDelta StreamEventKind = "text_delta"
+	StreamTextDelta     StreamEventKind = "text_delta"
+	StreamThinkingDelta StreamEventKind = "thinking_delta"
 )
 
 // StreamEvent represents one incremental token/text delta from the model.

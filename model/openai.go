@@ -94,10 +94,11 @@ type openAIToolCall struct {
 }
 
 type openAIMessage struct {
-	Role       string           `json:"role"`
-	Content    string           `json:"content,omitempty"`
-	ToolCallID string           `json:"tool_call_id,omitempty"`
-	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
+	Role             string           `json:"role"`
+	Content          string           `json:"content,omitempty"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ToolCallID       string           `json:"tool_call_id,omitempty"`
+	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
 }
 
 type openAIRequest struct {
@@ -171,17 +172,20 @@ func convertOpenAIUser(blocks []Block) []openAIMessage {
 	}
 
 	for _, b := range blocks {
-		if b.Kind == BlockToolResult {
+		switch b.Kind {
+		case BlockToolResult:
 			flushText()
 			out = append(out, openAIMessage{
 				Role:       "tool",
 				ToolCallID: b.ToolUseID,
 				Content:    b.Text,
 			})
+		case BlockThinking:
 			continue
+		default:
+			text.WriteString(b.Text)
+			hasTextBlock = true
 		}
-		text.WriteString(b.Text)
-		hasTextBlock = true
 	}
 	flushText()
 	return out
@@ -189,9 +193,11 @@ func convertOpenAIUser(blocks []Block) []openAIMessage {
 
 func convertOpenAIAssistant(blocks []Block) openAIMessage {
 	var text strings.Builder
+	var thinkingParts []string
 	var toolCalls []openAIToolCall
 	for _, b := range blocks {
-		if b.Kind == BlockToolCall {
+		switch b.Kind {
+		case BlockToolCall:
 			toolCalls = append(toolCalls, openAIToolCall{
 				ID:   b.ID,
 				Type: "function",
@@ -200,14 +206,19 @@ func convertOpenAIAssistant(blocks []Block) openAIMessage {
 					Arguments: string(rawJSONOrEmptyObj(b.Input)),
 				},
 			})
-			continue
+		case BlockThinking:
+			if !b.Redacted && b.Text != "" {
+				thinkingParts = append(thinkingParts, b.Text)
+			}
+		case BlockText, "":
+			text.WriteString(b.Text)
 		}
-		text.WriteString(b.Text)
 	}
 	return openAIMessage{
-		Role:      "assistant",
-		Content:   text.String(),
-		ToolCalls: toolCalls,
+		Role:             "assistant",
+		Content:          text.String(),
+		ReasoningContent: strings.Join(thinkingParts, "\n"),
+		ToolCalls:        toolCalls,
 	}
 }
 
@@ -220,6 +231,7 @@ type openAIPendingToolCall struct {
 type openAIStreamState struct {
 	onEvent    func(StreamEvent)
 	done       bool
+	thinking   strings.Builder
 	text       strings.Builder
 	toolCalls  map[int]*openAIPendingToolCall
 	stopReason string
@@ -234,8 +246,10 @@ func newOpenAIStreamState(onEvent func(StreamEvent)) *openAIStreamState {
 }
 
 type openAIChoiceDelta struct {
-	Content   string `json:"content"`
-	ToolCalls []struct {
+	Content          string `json:"content"`
+	ReasoningContent string `json:"reasoning_content"`
+	Reasoning        string `json:"reasoning"`
+	ToolCalls        []struct {
 		Index    int    `json:"index"`
 		ID       string `json:"id"`
 		Function struct {
@@ -290,6 +304,12 @@ func (s *openAIStreamState) consumeEvent(ev sseEvent) error {
 }
 
 func (s *openAIStreamState) applyChoice(delta openAIChoiceDelta, finishReason string) {
+	if reasoning := firstNonEmpty(delta.ReasoningContent, delta.Reasoning); reasoning != "" {
+		s.thinking.WriteString(reasoning)
+		if s.onEvent != nil {
+			s.onEvent(StreamEvent{Kind: StreamThinkingDelta, Text: reasoning})
+		}
+	}
 	if delta.Content != "" {
 		s.text.WriteString(delta.Content)
 		if s.onEvent != nil {
@@ -349,6 +369,12 @@ func mapOpenAIFinishReason(reason string) string {
 
 func (s *openAIStreamState) finalize() Response {
 	var blocks []Block
+	if s.thinking.Len() > 0 {
+		blocks = append(blocks, Block{
+			Kind: BlockThinking,
+			Text: s.thinking.String(),
+		})
+	}
 	if s.text.Len() > 0 {
 		blocks = append(blocks, Block{
 			Kind: BlockText,

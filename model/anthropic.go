@@ -96,6 +96,9 @@ type anthropicTool struct {
 type anthropicContentBlock struct {
 	Type         string                 `json:"type"`
 	Text         string                 `json:"text,omitempty"`
+	Thinking     string                 `json:"thinking,omitempty"`
+	Signature    string                 `json:"signature,omitempty"`
+	Data         string                 `json:"data,omitempty"`
 	ID           string                 `json:"id,omitempty"`
 	Name         string                 `json:"name,omitempty"`
 	Input        json.RawMessage        `json:"input,omitempty"`
@@ -167,20 +170,30 @@ func buildAnthropicRequest(req Request) anthropicRequest {
 // applyMessageCacheBreakpoints enforces Anthropic's 4-breakpoint ceiling across
 // system + tools + messages by reserving one slot for the rolling message tail
 // and granting remaining slots to explicit breakpoints in earliest-first order.
+// Thinking and redacted_thinking blocks are excluded because Anthropic rejects
+// cache_control on them.
 func applyMessageCacheBreakpoints(messages []anthropicMessage, remaining int, ephemeral *anthropicCacheControl) {
-	blocks := collectMessageContentBlocks(messages)
-	if len(blocks) == 0 {
+	allBlocks := collectMessageContentBlocks(messages)
+	cacheable := make([]*anthropicContentBlock, 0, len(allBlocks))
+	for _, block := range allBlocks {
+		if isAnthropicThinkingBlock(block) {
+			block.CacheControl = nil
+			continue
+		}
+		cacheable = append(cacheable, block)
+	}
+	if len(cacheable) == 0 {
 		return
 	}
 	if remaining <= 0 {
-		for _, block := range blocks {
+		for _, block := range cacheable {
 			block.CacheControl = nil
 		}
 		return
 	}
 
 	explicitBudget := remaining - 1
-	for _, block := range blocks[:len(blocks)-1] {
+	for _, block := range cacheable[:len(cacheable)-1] {
 		if block.CacheControl == nil {
 			continue
 		}
@@ -191,7 +204,11 @@ func applyMessageCacheBreakpoints(messages []anthropicMessage, remaining int, ep
 		}
 		block.CacheControl = nil
 	}
-	blocks[len(blocks)-1].CacheControl = ephemeral
+	cacheable[len(cacheable)-1].CacheControl = ephemeral
+}
+
+func isAnthropicThinkingBlock(block *anthropicContentBlock) bool {
+	return block.Type == "thinking" || block.Type == "redacted_thinking"
 }
 
 func collectMessageContentBlocks(messages []anthropicMessage) []*anthropicContentBlock {
@@ -213,7 +230,15 @@ func convertAnthropicMessages(msgs []Message) []anthropicMessage {
 		}
 		blocks := make([]anthropicContentBlock, 0, len(msg.Blocks))
 		for _, b := range msg.Blocks {
-			blocks = append(blocks, convertAnthropicBlock(b))
+			if msg.Role != RoleAssistant && b.Kind == BlockThinking {
+				continue
+			}
+			if converted, ok := convertAnthropicBlock(b); ok {
+				blocks = append(blocks, converted)
+			}
+		}
+		if len(blocks) == 0 {
+			continue
 		}
 		role := string(msg.Role)
 		// Merge adjacent messages sharing the same role (e.g. tool_results followed by steering/follow-up)
@@ -230,12 +255,28 @@ func convertAnthropicMessages(msgs []Message) []anthropicMessage {
 	return out
 }
 
-func convertAnthropicBlock(b Block) anthropicContentBlock {
+func convertAnthropicBlock(b Block) (anthropicContentBlock, bool) {
 	var cacheControl *anthropicCacheControl
 	if b.CacheBreakpoint {
 		cacheControl = &anthropicCacheControl{Type: "ephemeral"}
 	}
 	switch b.Kind {
+	case BlockThinking:
+		// Anthropic rejects cache_control on thinking blocks and rejects unsigned thinking blocks.
+		if b.Redacted {
+			return anthropicContentBlock{
+				Type: "redacted_thinking",
+				Data: b.Text,
+			}, true
+		}
+		if b.Signature == "" {
+			return anthropicContentBlock{}, false
+		}
+		return anthropicContentBlock{
+			Type:      "thinking",
+			Thinking:  b.Text,
+			Signature: b.Signature,
+		}, true
 	case BlockToolCall:
 		return anthropicContentBlock{
 			Type:         "tool_use",
@@ -243,7 +284,7 @@ func convertAnthropicBlock(b Block) anthropicContentBlock {
 			Name:         b.Name,
 			Input:        rawJSONOrEmptyObj(b.Input),
 			CacheControl: cacheControl,
-		}
+		}, true
 	case BlockToolResult:
 		return anthropicContentBlock{
 			Type:         "tool_result",
@@ -251,13 +292,13 @@ func convertAnthropicBlock(b Block) anthropicContentBlock {
 			Content:      b.Text,
 			IsError:      b.IsError,
 			CacheControl: cacheControl,
-		}
+		}, true
 	default:
 		return anthropicContentBlock{
 			Type:         "text",
 			Text:         b.Text,
 			CacheControl: cacheControl,
-		}
+		}, true
 	}
 }
 
@@ -269,12 +310,14 @@ func rawJSONOrEmptyObj(raw json.RawMessage) json.RawMessage {
 }
 
 type anthropicPendingBlock struct {
-	kind  BlockKind
-	id    string
-	name  string
-	text  strings.Builder
-	input strings.Builder
-	done  bool
+	kind      BlockKind
+	id        string
+	name      string
+	text      strings.Builder
+	signature strings.Builder
+	redacted  bool
+	input     strings.Builder
+	done      bool
 }
 
 type anthropicStreamState struct {
@@ -342,10 +385,13 @@ func (s *anthropicStreamState) onBlockStart(rawJSON string) error {
 	var ev struct {
 		Index        int `json:"index"`
 		ContentBlock struct {
-			Type string `json:"type"`
-			ID   string `json:"id"`
-			Name string `json:"name"`
-			Text string `json:"text"`
+			Type      string `json:"type"`
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			Text      string `json:"text"`
+			Thinking  string `json:"thinking"`
+			Signature string `json:"signature"`
+			Data      string `json:"data"`
 		} `json:"content_block"`
 	}
 	if err := json.Unmarshal([]byte(rawJSON), &ev); err != nil {
@@ -358,6 +404,20 @@ func (s *anthropicStreamState) onBlockStart(rawJSON string) error {
 		pb.kind = BlockToolCall
 		pb.id = ev.ContentBlock.ID
 		pb.name = ev.ContentBlock.Name
+	case "thinking":
+		pb.kind = BlockThinking
+		if ev.ContentBlock.Thinking != "" {
+			pb.text.WriteString(ev.ContentBlock.Thinking)
+		}
+		if ev.ContentBlock.Signature != "" {
+			pb.signature.WriteString(ev.ContentBlock.Signature)
+		}
+	case "redacted_thinking":
+		pb.kind = BlockThinking
+		pb.redacted = true
+		if ev.ContentBlock.Data != "" {
+			pb.text.WriteString(ev.ContentBlock.Data)
+		}
 	default:
 		pb.kind = BlockText
 		if ev.ContentBlock.Text != "" {
@@ -374,6 +434,8 @@ func (s *anthropicStreamState) onBlockDelta(rawJSON string) error {
 		Delta struct {
 			Type        string `json:"type"`
 			Text        string `json:"text"`
+			Thinking    string `json:"thinking"`
+			Signature   string `json:"signature"`
 			PartialJSON string `json:"partial_json"`
 		} `json:"delta"`
 	}
@@ -391,6 +453,13 @@ func (s *anthropicStreamState) onBlockDelta(rawJSON string) error {
 		if s.onEvent != nil && ev.Delta.Text != "" {
 			s.onEvent(StreamEvent{Kind: StreamTextDelta, Text: ev.Delta.Text})
 		}
+	case "thinking_delta":
+		pb.text.WriteString(ev.Delta.Thinking)
+		if s.onEvent != nil && ev.Delta.Thinking != "" {
+			s.onEvent(StreamEvent{Kind: StreamThinkingDelta, Text: ev.Delta.Thinking})
+		}
+	case "signature_delta":
+		pb.signature.WriteString(ev.Delta.Signature)
 	case "input_json_delta":
 		pb.input.WriteString(ev.Delta.PartialJSON)
 	}
@@ -415,7 +484,8 @@ func (s *anthropicStreamState) finalizeBlock(idx int, pb *anthropicPendingBlock)
 		return
 	}
 	pb.done = true
-	if pb.kind == BlockToolCall {
+	switch pb.kind {
+	case BlockToolCall:
 		raw := strings.TrimSpace(pb.input.String())
 		if raw == "" {
 			raw = "{}"
@@ -426,11 +496,18 @@ func (s *anthropicStreamState) finalizeBlock(idx int, pb *anthropicPendingBlock)
 			Name:  pb.name,
 			Input: json.RawMessage(raw),
 		}
-		return
-	}
-	s.finalized[idx] = Block{
-		Kind: BlockText,
-		Text: pb.text.String(),
+	case BlockThinking:
+		s.finalized[idx] = Block{
+			Kind:      BlockThinking,
+			Text:      pb.text.String(),
+			Signature: pb.signature.String(),
+			Redacted:  pb.redacted,
+		}
+	default:
+		s.finalized[idx] = Block{
+			Kind: BlockText,
+			Text: pb.text.String(),
+		}
 	}
 }
 
