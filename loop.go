@@ -14,7 +14,11 @@ import (
 	"hydrion/model"
 )
 
-const defaultMaxSteps = 20
+const (
+	defaultMaxSteps         = 20
+	maxStepsSynthesisStop   = "max_steps_synthesized"
+	maxStepsSynthesisPrompt = "[Step budget reached: do not call any more tools. Synthesize your complete, detailed final response now based on all evidence gathered so far.]"
+)
 
 // ErrMaxStepsReached indicates a turn hit Config.MaxSteps before the model produced a final reply.
 var ErrMaxStepsReached = errors.New("hydrion: max steps reached")
@@ -238,16 +242,80 @@ func (s *Session) runInnerLoop(
 		}
 	}
 
-	return "", "max_steps", ErrMaxStepsReached
+	if !s.cfg.SynthesizeOnMaxSteps {
+		return "", "max_steps", ErrMaxStepsReached
+	}
+	return s.runMaxStepsSynthesis(ctx, turn, turnUsage, onEvent)
+}
+
+func (s *Session) runMaxStepsSynthesis(
+	ctx context.Context,
+	turn int,
+	turnUsage *model.Usage,
+	onEvent func(Event),
+) (string, string, error) {
+	resp, err := s.streamSynthesisStep(ctx, turn, onEvent)
+	s.trimBaselineMessages(0)
+	if err != nil {
+		return "", "", err
+	}
+	turnUsage.Add(resp.Usage)
+	cumulativeUsage := s.addTotalUsage(resp.Usage)
+	s.emitEvent(onEvent, Event{
+		Kind:       EventUsage,
+		Turn:       turn,
+		TurnUsage:  *turnUsage,
+		TotalUsage: cumulativeUsage,
+	})
+	synthMsg := sanitizeSynthesisMessage(resp.Message)
+	s.appendAssistantMessage(turn, synthMsg)
+	return extractText(synthMsg), maxStepsSynthesisStop, nil
+}
+
+func sanitizeSynthesisMessage(msg model.Message) model.Message {
+	kept := make([]model.Block, 0, len(msg.Blocks))
+	for _, blk := range msg.Blocks {
+		if blk.Kind != model.BlockToolCall {
+			kept = append(kept, blk)
+		}
+	}
+	if len(kept) == 0 {
+		kept = []model.Block{{Kind: model.BlockText, Text: ""}}
+	}
+	return model.Message{Role: model.RoleAssistant, Blocks: kept}
 }
 
 func (s *Session) streamStep(ctx context.Context, turn int, onEvent func(Event)) (model.Response, error) {
+	return s.streamStepWith(ctx, turn, s.activeTools(), "", onEvent)
+}
+
+func (s *Session) streamSynthesisStep(ctx context.Context, turn int, onEvent func(Event)) (model.Response, error) {
+	return s.streamStepWith(ctx, turn, nil, maxStepsSynthesisPrompt, onEvent)
+}
+
+func (s *Session) streamStepWith(
+	ctx context.Context,
+	turn int,
+	tools []model.ToolDef,
+	transientPrompt string,
+	onEvent func(Event),
+) (model.Response, error) {
 	client, modelName, reasoningEffort := s.activeModelConfig()
+	msgs := s.snapshotMessages()
+	if transientPrompt != "" {
+		msgs = append(msgs, SequencedMessage{
+			Seq: s.peekNextSeq(msgs),
+			Msg: model.Message{
+				Role:   model.RoleUser,
+				Blocks: []model.Block{{Kind: model.BlockText, Text: transientPrompt}},
+			},
+		})
+	}
 	call := OutboundCall{
 		Turn:            turn,
 		Model:           modelName,
 		System:          s.systemPrompt,
-		Messages:        s.snapshotMessages(),
+		Messages:        msgs,
 		LastInputTokens: s.lastInputTokens,
 		LastResponseAt:  s.lastResponseAt,
 		OnCompacted: func(res CompactionResult) {
@@ -274,7 +342,7 @@ func (s *Session) streamStep(ctx context.Context, turn int, onEvent func(Event))
 		Model:           call.Model,
 		System:          call.System,
 		Messages:        call.WireMessages(),
-		Tools:           s.activeTools(),
+		Tools:           tools,
 		MaxTokens:       s.cfg.MaxTokens,
 		ReasoningEffort: reasoningEffort,
 	}
@@ -333,6 +401,16 @@ func (s *Session) snapshotMessages() []SequencedMessage {
 	s.metaMu.RLock()
 	defer s.metaMu.RUnlock()
 	return CloneSequencedMessages(s.messages)
+}
+
+func (s *Session) peekNextSeq(msgs []SequencedMessage) int {
+	s.metaMu.RLock()
+	seq := s.lastMsgSeq
+	s.metaMu.RUnlock()
+	if n := len(msgs); n > 0 {
+		seq = max(seq, msgs[n-1].Seq)
+	}
+	return seq + 1
 }
 
 func (s *Session) snapshotArchivedMessages() []SequencedMessage {

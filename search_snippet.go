@@ -20,7 +20,7 @@ const (
 	defaultRefInspectLines = 80
 	maxRefInspectLines     = 200
 	maxRefInspectBytes     = 4096
-	maxRefSourceBytes      = 2 * 1024 * 1024
+	maxRefSourceBytes      = 2 * 1024 * 1024 // >= 2x 512 KiB sandbox stream retention cap plus .out.txt envelope
 )
 
 func snippetByteBudgetForLimit(limit int) int {
@@ -213,18 +213,13 @@ func inspectCompartmentRef(input HistorySearchInput, compID, startLine, endLine 
 }
 
 func inspectHiddenStepRef(input HistorySearchInput, targetRef string, startLine, endLine int) ([]HistorySearchHit, error) {
-	trimmed := strings.TrimSpace(targetRef)
-	slashed := filepath.ToSlash(strings.ReplaceAll(trimmed, "\\", "/"))
-	if slashed == "" || strings.HasPrefix(slashed, "/") || filepath.IsAbs(trimmed) || slices.Contains(strings.Split(slashed, "/"), "..") {
-		return nil, fmt.Errorf("invalid archived ref %q: path must be a relative session artifact", targetRef)
-	}
-	cleanRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(slashed)))
-	if cleanRel == "." || cleanRel == "" || strings.HasPrefix(cleanRel, "../") || !input.HiddenStepFiles[cleanRel] {
-		return nil, fmt.Errorf("ref %q is not an archived or truncated step output", cleanRel)
-	}
-	traceRoot, err := resolveWorkRoot(input.TraceDir)
+	traceRoot, cleanRel, err := normalizeStepRefPath(input.TraceDir, targetRef)
 	if err != nil {
-		return nil, fmt.Errorf("resolve session trace directory: %w", err)
+		return nil, err
+	}
+	isHidden := input.HiddenStepFiles[cleanRel]
+	if !isHidden && !isConfinedStepOutRel(cleanRel) {
+		return nil, fmt.Errorf("ref %q is not an archived or truncated step output", cleanRel)
 	}
 	resolved, resolvedRel, err := resolveReadTarget(traceRoot, filepath.FromSlash(cleanRel))
 	if err != nil || filepath.ToSlash(resolvedRel) != cleanRel {
@@ -234,7 +229,67 @@ func inspectHiddenStepRef(input HistorySearchInput, targetRef string, startLine,
 	if !ok {
 		return nil, fmt.Errorf("archived step output %q could not be read", cleanRel)
 	}
+	if !isHidden && !isTruncatedStepOutputContent(content) {
+		return nil, fmt.Errorf("ref %q is not an archived or truncated step output", cleanRel)
+	}
 	return formatNumberedRefSpan(cleanRel, cleanRel, SearchSourceStepOutput, scrub.ScrubText(strings.TrimRight(content, "\r\n")), startLine, endLine)
+}
+
+func normalizeStepRefPath(traceDir, targetRef string) (string, string, error) {
+	trimmed := strings.TrimSpace(targetRef)
+	slashed := filepath.ToSlash(strings.ReplaceAll(trimmed, "\\", "/"))
+	if slashed == "" || slices.Contains(strings.Split(slashed, "/"), "..") {
+		return "", "", fmt.Errorf("invalid archived ref %q: path must be a confined session artifact", targetRef)
+	}
+	traceRoot, err := resolveWorkRoot(traceDir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve session trace directory: %w", err)
+	}
+	if strings.HasPrefix(slashed, "/") || filepath.IsAbs(trimmed) {
+		relFromAbs, ok := resolveAbsRefWithinRoot(traceRoot, filepath.Clean(filepath.FromSlash(slashed)))
+		if !ok {
+			return "", "", fmt.Errorf("invalid archived ref %q: path escapes session trace directory", targetRef)
+		}
+		slashed = relFromAbs
+	}
+	cleanRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(slashed)))
+	if cleanRel == "." || cleanRel == "" || strings.HasPrefix(cleanRel, "../") {
+		return "", "", fmt.Errorf("invalid archived ref %q: path must be a confined session artifact", targetRef)
+	}
+	return traceRoot, cleanRel, nil
+}
+
+func resolveAbsRefWithinRoot(traceRoot, absPath string) (string, bool) {
+	parentReal, err := filepath.EvalSymlinks(filepath.Dir(absPath))
+	if err != nil {
+		return "", false
+	}
+	rel, ok := relWithinRoot(traceRoot, filepath.Join(parentReal, filepath.Base(absPath)))
+	if !ok || rel == "." {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+func isConfinedStepOutRel(cleanRel string) bool {
+	return filepath.ToSlash(filepath.Dir(cleanRel)) == "steps" &&
+		strings.HasSuffix(cleanRel, ".out.txt") &&
+		!strings.HasPrefix(filepath.Base(cleanRel), "_")
+}
+
+func isTruncatedStepOutputContent(content string) bool {
+	header, rest, hasStdout := strings.Cut(content, "\n--- stdout ---\n")
+	if !hasStdout {
+		return len(content) > maxToolStreamBytes
+	}
+	if strings.Contains(header+"\n", "\ntruncated: true\n") {
+		return true
+	}
+	stdoutPart, stderrPart, hasStderr := strings.Cut(rest, "\n--- stderr ---\n")
+	if !hasStderr {
+		return len(rest) > maxToolStreamBytes
+	}
+	return len(stdoutPart) > maxToolStreamBytes || len(stderrPart) > maxToolStreamBytes
 }
 
 func formatNumberedRefSpan(headerLabel, refBase string, source HistorySearchSourceKind, scrubbedBody string, startLine, endLine int) ([]HistorySearchHit, error) {

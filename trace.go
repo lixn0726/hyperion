@@ -87,6 +87,8 @@ type TraceWriter struct {
 	totalUsage      model.Usage
 	updatedAt       time.Time
 	dumpLLMRequests bool
+	preludeCode     string
+	preludeWritten  bool
 	nextObserverID  uint64
 	observers       []traceObserverEntry
 }
@@ -220,18 +222,17 @@ func (w *TraceWriter) PrepareStepScript(turn, step int, intent, code string) (sc
 	outPath = filepath.Join(w.stepsDir, outName)
 	relScript = filepath.ToSlash(filepath.Join("steps", scriptName))
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "// step: %03d | turn: %d\n// intent: %s\n\n%s", step, turn, singleLine(intent), code)
-	if !strings.HasSuffix(code, "\n") {
-		b.WriteByte('\n')
-	}
-
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.ensureFlushedLocked(); err != nil {
 		return "", "", "", err
 	}
-	if err := os.WriteFile(scriptPath, []byte(b.String()), 0o600); err != nil {
+	hasPrelude, err := w.ensureStepPreludeLocked()
+	if err != nil {
+		return "", "", "", err
+	}
+	scriptBody := formatStepScript(turn, step, intent, code, hasPrelude)
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o600); err != nil {
 		return "", "", "", fmt.Errorf("write step script: %w", err)
 	}
 	return scriptPath, outPath, relScript, nil

@@ -12,16 +12,29 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"hydrion/internal/scrub"
 )
+
+// DefaultStreamIdleTimeout bounds how long an open SSE stream may wait without
+// receiving an event: or data: line before failing with ErrStreamIdleTimeout.
+const DefaultStreamIdleTimeout = 120 * time.Second
+
+// ErrStreamIdleTimeout indicates an SSE stream stalled without delivering event: or data: frames.
+var ErrStreamIdleTimeout = errors.New("sse stream idle timeout")
 
 const (
 	sseInitBufSize       = 64 * 1024
 	sseMaxBufSize        = 4 * 1024 * 1024
 	maxErrBodySize       = 8 * 1024
 	maxRetryAfterSeconds = 86400
+
+	sseStateActive   int32 = 0
+	sseStateDone     int32 = 1
+	sseStateTimedOut int32 = 2
 )
 
 type sseEvent struct {
@@ -55,9 +68,101 @@ type streamTransportError struct {
 func (e *streamTransportError) Error() string { return e.msg }
 func (e *streamTransportError) Unwrap() error { return e.cause }
 
+func resolveStreamIdleTimeout(configured time.Duration) time.Duration {
+	if configured == 0 {
+		return DefaultStreamIdleTimeout
+	}
+	if configured < 0 {
+		return 0
+	}
+	return configured
+}
+
+// readSSEBody reads an SSE response body, closing body and returning a retryable
+// *streamTransportError if idleTimeout > 0 elapses without any event: or data: line.
+// SSE comment lines (such as ": keepalive") do not reset the idle timer.
+func readSSEBody(ctx context.Context, body io.ReadCloser, idleTimeout time.Duration, onEvent func(sseEvent) error) error {
+	closeBody := sync.OnceFunc(func() { _ = body.Close() })
+	defer closeBody()
+
+	if idleTimeout <= 0 {
+		return readSSE(ctx, body, onEvent)
+	}
+
+	start := time.Now()
+	var lastActivityOffset atomic.Int64
+	var state atomic.Int32
+	doneCh := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		watchSSEIdle(ctx, idleTimeout, start, &lastActivityOffset, &state, doneCh, closeBody)
+	}()
+
+	err := readSSEWithActivity(ctx, body, func() {
+		lastActivityOffset.Store(int64(time.Since(start)))
+	}, onEvent)
+	state.CompareAndSwap(sseStateActive, sseStateDone)
+	close(doneCh)
+	wg.Wait()
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if state.Load() == sseStateTimedOut {
+		return &streamTransportError{
+			msg:   fmt.Sprintf("sse stream idle timeout (%s) waiting for data event", idleTimeout),
+			cause: ErrStreamIdleTimeout,
+		}
+	}
+	return err
+}
+
+func watchSSEIdle(
+	ctx context.Context,
+	idleTimeout time.Duration,
+	start time.Time,
+	lastActivityOffset *atomic.Int64,
+	state *atomic.Int32,
+	doneCh <-chan struct{},
+	closeBody func(),
+) {
+	timer := time.NewTimer(idleTimeout)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-doneCh:
+			return
+		case <-ctx.Done():
+			closeBody()
+			return
+		case <-timer.C:
+			remaining := idleTimeout - (time.Since(start) - time.Duration(lastActivityOffset.Load()))
+			if remaining > 0 {
+				timer.Reset(remaining)
+				continue
+			}
+			if state.CompareAndSwap(sseStateActive, sseStateTimedOut) {
+				closeBody()
+			}
+			return
+		}
+	}
+}
+
 // readSSE parses a Server-Sent Events stream from r and invokes onEvent for each
 // complete event. It stops cleanly on EOF or when ctx is cancelled.
 func readSSE(ctx context.Context, r io.Reader, onEvent func(sseEvent) error) error {
+	return readSSEWithActivity(ctx, r, nil, onEvent)
+}
+
+func readSSEWithActivity(ctx context.Context, r io.Reader, onActivity func(), onEvent func(sseEvent) error) error {
+	if onActivity == nil {
+		onActivity = func() {}
+	}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, sseInitBufSize), sseMaxBufSize)
 
@@ -93,10 +198,12 @@ func readSSE(ctx context.Context, r io.Reader, onEvent func(sseEvent) error) err
 			continue
 		}
 		if val, ok := parseSSEField(line, "event:"); ok {
+			onActivity()
 			eventName = val
 			continue
 		}
 		if val, ok := parseSSEField(line, "data:"); ok {
+			onActivity()
 			payloadLines = append(payloadLines, val)
 		}
 	}

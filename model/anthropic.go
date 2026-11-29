@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"hydrion/internal/scrub"
 )
@@ -24,10 +25,11 @@ var _ Client = (*AnthropicClient)(nil)
 // AnthropicClient streams turns against the Anthropic Messages API with
 // explicit prompt-cache breakpoints on system, tools, and latest turn tail.
 type AnthropicClient struct {
-	APIKey     string
-	BaseURL    string
-	Headers    map[string]string
-	HTTPClient *http.Client
+	APIKey            string
+	BaseURL           string
+	Headers           map[string]string
+	HTTPClient        *http.Client
+	StreamIdleTimeout time.Duration
 }
 
 // Provider returns the provider identifier ("anthropic").
@@ -54,7 +56,7 @@ func (c *AnthropicClient) Stream(ctx context.Context, req Request, onEvent func(
 	defer func() { _ = resp.Body.Close() }()
 
 	state := newAnthropicStreamState(onEvent)
-	if err := readSSE(ctx, resp.Body, state.consumeEvent); err != nil {
+	if err := readSSEBody(ctx, resp.Body, resolveStreamIdleTimeout(c.StreamIdleTimeout), state.consumeEvent); err != nil {
 		return Response{}, err
 	}
 	return state.finalize(), nil

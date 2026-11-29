@@ -40,6 +40,7 @@ type Config struct {
 	MaxSteps, MaxTokens                 int
 	ReasoningEffort                     string
 	DumpLLMRequests, ReadOnly           bool
+	SynthesizeOnMaxSteps                bool
 	SDKDecls                            string
 	Bridge                              *HostBridge
 	OnSandboxClose                      []SandboxCloseHook
@@ -270,6 +271,9 @@ func assembleSession(client model.Client, sandbox Sandbox, cfg Config, trace tra
 	}
 	sess.extensions = reg
 	sess.prelude = BuildRuntimePrelude(spec, cfg.Bridge, sdkHint, reg.snapshot()...)
+	if trace != nil {
+		trace.SetPreludeCode(sess.prelude.Code)
+	}
 	sess.systemPrompt = buildSystemPrompt(spec, sess.prelude.HelperDecls, sess.prelude.HostDecls, reg.SystemPromptSections())
 	for _, sink := range cfg.EventSinks {
 		if sink != nil {

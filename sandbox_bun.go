@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"hydrion/internal/scrub"
 )
@@ -23,10 +24,11 @@ import (
 const (
 	defaultBunTimeout    = 60 * time.Second
 	bunVersionTimeout    = 3 * time.Second
-	maxStreamRetain      = 64 * 1024
+	maxStreamRetain      = 512 * 1024
 	streamReadChunk      = 4096
 	termGracePeriod      = 2 * time.Second
 	darwinSandboxExecBin = "/usr/bin/sandbox-exec"
+	retainedCapNotice    = "\n... [sandbox stream retained cap reached at 512 KiB] ...\n"
 )
 
 // LocalBunOptions configures a LocalBunSandbox instance.
@@ -370,17 +372,41 @@ func readStream(r io.Reader, streamName string, onChunk func(StreamChunk), mu *s
 		n, err := r.Read(buf)
 		if n > 0 {
 			truncated = appendCapped(&retained, buf[:n]) || truncated
-			if onChunk != nil {
-				mu.Lock()
-				onChunk(StreamChunk{Stream: streamName, Text: string(buf[:n])})
-				mu.Unlock()
-			}
+			emitStreamChunk(onChunk, mu, streamName, buf[:n])
 		}
 		if err != nil {
 			break
 		}
 	}
-	return retained.String(), truncated
+	if !truncated {
+		return strings.ToValidUTF8(retained.String(), ""), false
+	}
+	trimmed := trimTrailingIncompleteUTF8(retained.Bytes())
+	clean := strings.ToValidUTF8(string(trimmed), "")
+	return clean + retainedCapNotice, true
+}
+
+func emitStreamChunk(onChunk func(StreamChunk), mu *sync.Mutex, streamName string, chunk []byte) {
+	if onChunk == nil {
+		return
+	}
+	mu.Lock()
+	onChunk(StreamChunk{Stream: streamName, Text: string(chunk)})
+	mu.Unlock()
+}
+
+func trimTrailingIncompleteUTF8(raw []byte) []byte {
+	limit := max(0, len(raw)-(utf8.UTFMax-1))
+	for i := len(raw) - 1; i >= limit; i-- {
+		if !utf8.RuneStart(raw[i]) {
+			continue
+		}
+		if raw[i] >= utf8.RuneSelf && !utf8.FullRune(raw[i:]) {
+			return raw[:i]
+		}
+		return raw
+	}
+	return raw
 }
 
 func appendCapped(dst *bytes.Buffer, chunk []byte) bool {

@@ -713,7 +713,7 @@ console.log("oai=" + (process.env.OPENAI_API_KEY ?? ""));
 
 	t.Run("stdout_truncation", func(t *testing.T) {
 		res, err := sb.Exec(ctx, ExecRequest{
-			Code:    `console.log("x".repeat(80 * 1024));`,
+			Code:    `console.log("x".repeat(600 * 1024));`,
 			WorkDir: t.TempDir(),
 		}, nil)
 		if err != nil {
@@ -722,8 +722,11 @@ console.log("oai=" + (process.env.OPENAI_API_KEY ?? ""));
 		if !res.Truncated {
 			t.Fatalf("expected Truncated=true, got false")
 		}
-		if len(res.Stdout) > 64*1024 {
-			t.Fatalf("expected len(Stdout) <= 64 KiB, got %d", len(res.Stdout))
+		if !strings.HasSuffix(res.Stdout, retainedCapNotice) {
+			t.Fatalf("expected retainedCapNotice suffix in truncated stdout")
+		}
+		if len(res.Stdout) != maxStreamRetain+len(retainedCapNotice) {
+			t.Fatalf("expected len(Stdout) == %d, got %d", maxStreamRetain+len(retainedCapNotice), len(res.Stdout))
 		}
 	})
 }

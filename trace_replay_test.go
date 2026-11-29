@@ -1,0 +1,406 @@
+package hydrion
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"hydrion/model"
+)
+
+func TestStepPreludeStandaloneBareBunRunAndBridgeCoexistence(t *testing.T) {
+	bunBin, err := resolveBunBinary("")
+	if err != nil {
+		t.Skipf("bun unavailable: %v", err)
+	}
+	ctx := context.Background()
+	workDir := t.TempDir()
+	traceRoot := t.TempDir()
+	sessionID := "sess-standalone-prelude"
+
+	fixturePath := filepath.Join(workDir, "ledger.sql")
+	fixtureBody := "-- line 1\nSELECT customer_id, balance FROM t_quota_account;\n-- line 3\n"
+	if err := os.WriteFile(fixturePath, []byte(fixtureBody), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	sb, err := NewLocalBunSandbox(bunBin)
+	if err != nil {
+		t.Fatalf("NewLocalBunSandbox: %v", err)
+	}
+
+	bridge, err := NewHostBridge([]Capability{{
+		Namespace:   "audit",
+		Name:        "ping",
+		Description: "Return static pong.",
+		Risk:        RiskReadOnly,
+		Invoke: func(context.Context, json.RawMessage) (any, error) {
+			return map[string]any{"pong": true}, nil
+		},
+	}}, nil)
+	if err != nil {
+		_ = sb.Close(ctx)
+		t.Fatalf("NewHostBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close(ctx) }()
+
+	stepCode := `const span = await readSpan("ledger.sql", 2, 2);
+const hostTag = typeof host !== "undefined" && typeof host.call === "function" ? "has_host" : "no_host";
+console.log(span + "\nTAG=" + hostTag);`
+
+	cm := &fakeModel{
+		provider: "anthropic",
+		responses: []func(model.Request) (model.Response, []model.StreamEvent, error){
+			testToolCallResponse("tc-prelude-1", "读取配额账本 SQL 第 2 行并核验运行环境", stepCode, model.Usage{}),
+			assertLivePreludeToolResult(t, "tc-prelude-1", "2: SELECT customer_id, balance FROM t_quota_account;"),
+		},
+	}
+
+	sess, err := NewSession(cm, sb, Config{
+		Model:     "claude-test",
+		WorkDir:   workDir,
+		TraceDir:  traceRoot,
+		SessionID: sessionID,
+		Bridge:    bridge,
+	})
+	if err != nil {
+		_ = sb.Close(ctx)
+		t.Fatalf("NewSession: %v", err)
+	}
+	if _, err := sess.RunTurn(ctx, "check ledger.sql", nil); err != nil {
+		_ = sess.Close(ctx)
+		t.Fatalf("RunTurn: %v", err)
+	}
+	traceDir := sess.TraceDir()
+	// Closing session closes LocalBunSandbox and deletes its temporary --preload directory.
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("sess.Close: %v", err)
+	}
+
+	preludePath := filepath.Join(traceDir, "steps", stepPreludeFileName)
+	preludeRaw, err := os.ReadFile(preludePath)
+	if err != nil {
+		t.Fatalf("expected persisted %s: %v", preludePath, err)
+	}
+	if !strings.Contains(string(preludeRaw), "__hydrionPreludeLoaded") || !strings.Contains(string(preludeRaw), "export {};") {
+		t.Fatalf("unexpected _prelude.ts contents:\n%s", string(preludeRaw))
+	}
+
+	scriptPath := singleGlobMatch(t, filepath.Join(traceDir, "steps", "001_*.ts"))
+	if !strings.Contains(filepath.Base(scriptPath), "读取配额账本-sql") {
+		t.Fatalf("expected Unicode CJK slug in script filename, got %q", filepath.Base(scriptPath))
+	}
+	scriptRaw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read step script: %v", err)
+	}
+	if !strings.Contains(string(scriptRaw), `import "./_prelude.ts";`) {
+		t.Fatalf("expected step script to import ./_prelude.ts:\n%s", string(scriptRaw))
+	}
+
+	// Execute bare `bun run <scriptPath>` WITHOUT `--preload` after sandbox teardown!
+	bareCmd := exec.CommandContext(ctx, bunBin, "run", scriptPath)
+	bareCmd.Dir = workDir
+	bareOut, err := bareCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bare `bun run %s` failed (%v):\n%s", scriptPath, err, string(bareOut))
+	}
+	gotOut := string(bareOut)
+	if !strings.Contains(gotOut, "2: SELECT customer_id, balance FROM t_quota_account;") {
+		t.Fatalf("bare bun run missing readSpan output:\n%s", gotOut)
+	}
+	if strings.Contains(gotOut, "ReferenceError") {
+		t.Fatalf("bare bun run threw ReferenceError:\n%s", gotOut)
+	}
+}
+
+func TestSetPreludeCodeRefreshAndHostCallLiveTokenPreserved(t *testing.T) {
+	bunBin, err := resolveBunBinary("")
+	if err != nil {
+		t.Skipf("bun unavailable: %v", err)
+	}
+	ctx := context.Background()
+	workDir := t.TempDir()
+	traceRoot := t.TempDir()
+
+	// 1. Verify SetPreludeCode refreshes _prelude.ts when updated with new code.
+	tw, err := NewTraceWriter(traceRoot, "sess-prelude-refresh", SessionMeta{
+		SessionID: "sess-prelude-refresh",
+		WorkDir:   workDir,
+		Sandbox:   SandboxSpec{Name: "local-bun", Language: "typescript"},
+	})
+	if err != nil {
+		t.Fatalf("NewTraceWriter: %v", err)
+	}
+	tw.SetPreludeCode("globalThis.__ver = 1;")
+	if _, _, _, err := tw.PrepareStepScript(1, 1, "first", "console.log(1);"); err != nil {
+		t.Fatalf("PrepareStepScript 1: %v", err)
+	}
+	tw.SetPreludeCode("globalThis.__ver = 2;")
+	if _, _, _, err := tw.PrepareStepScript(1, 2, "second", "console.log(2);"); err != nil {
+		t.Fatalf("PrepareStepScript 2: %v", err)
+	}
+	_ = tw.Close()
+
+	refreshed, err := os.ReadFile(filepath.Join(tw.Dir(), "steps", stepPreludeFileName))
+	if err != nil {
+		t.Fatalf("read refreshed _prelude.ts: %v", err)
+	}
+	if !strings.Contains(string(refreshed), "globalThis.__ver = 2;") {
+		t.Fatalf("expected _prelude.ts to refresh when SetPreludeCode changes, got:\n%s", string(refreshed))
+	}
+
+	// 2. Verify live HostBridge RPC works when both --preload AND import "./_prelude.ts" are present.
+	sb, err := NewLocalBunSandbox(bunBin)
+	if err != nil {
+		t.Fatalf("NewLocalBunSandbox: %v", err)
+	}
+	defer func() { _ = sb.Close(ctx) }()
+
+	bridge, err := NewHostBridge([]Capability{{
+		Namespace: "svc",
+		Name:      "echo",
+		Risk:      RiskReadOnly,
+		Invoke: func(_ context.Context, raw json.RawMessage) (any, error) {
+			return string(raw), nil
+		},
+	}}, nil)
+	if err != nil {
+		t.Fatalf("NewHostBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close(ctx) }()
+
+	cm := &fakeModel{
+		provider: "anthropic",
+		responses: []func(model.Request) (model.Response, []model.StreamEvent, error){
+			testToolCallResponse("tc-host-1", "Invoke host echo", `const r = await host.svc.echo({ ok: 1 }); console.log("HOST_RES=" + r);`, model.Usage{}),
+			assertLivePreludeToolResult(t, "tc-host-1", "HOST_RES="),
+		},
+	}
+	sess, err := NewSession(cm, sb, Config{
+		Model:     "claude-test",
+		WorkDir:   workDir,
+		TraceDir:  traceRoot,
+		SessionID: "sess-bridge-live",
+		Bridge:    bridge,
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer func() { _ = sess.Close(ctx) }()
+	if _, err := sess.RunTurn(ctx, "call host", nil); err != nil {
+		t.Fatalf("RunTurn with live host bridge: %v", err)
+	}
+}
+
+func TestReplayTraceAndCLI(t *testing.T) {
+	bunBin, err := resolveBunBinary("")
+	if err != nil {
+		t.Skipf("bun unavailable: %v", err)
+	}
+	ctx := context.Background()
+	workDir := t.TempDir()
+	traceRoot := t.TempDir()
+	sessionID := "sess-replay-e2e"
+
+	if err := os.WriteFile(filepath.Join(workDir, "notes.txt"), []byte("row-alpha\nrow-beta\nrow-gamma\n"), 0o600); err != nil {
+		t.Fatalf("write notes.txt: %v", err)
+	}
+
+	sbCreate, err := NewLocalBunSandbox(bunBin)
+	if err != nil {
+		t.Fatalf("NewLocalBunSandbox: %v", err)
+	}
+	cm := &fakeModel{
+		provider: "anthropic",
+		responses: []func(model.Request) (model.Response, []model.StreamEvent, error){
+			testToolCallResponse("tc-r1", "核验第一段内容", `console.log(await readSpan("notes.txt", 1, 1));`, model.Usage{}),
+			testToolCallResponse("tc-r2", "核验第二段内容", `console.log(await readSpan("notes.txt", 2, 3));`, model.Usage{}),
+			testTextResponse("done", model.Usage{}),
+		},
+	}
+	sess, err := NewSession(cm, sbCreate, Config{
+		Model:     "claude-test",
+		WorkDir:   workDir,
+		TraceDir:  traceRoot,
+		SessionID: sessionID,
+	})
+	if err != nil {
+		_ = sbCreate.Close(ctx)
+		t.Fatalf("NewSession: %v", err)
+	}
+	if _, err := sess.RunTurn(ctx, "read notes", nil); err != nil {
+		_ = sess.Close(ctx)
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("sess.Close: %v", err)
+	}
+
+	sbReplay, err := NewLocalBunSandboxWithOptions(LocalBunOptions{BunBin: bunBin, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("NewLocalBunSandboxWithOptions: %v", err)
+	}
+	defer func() { _ = sbReplay.Close(ctx) }()
+
+	allResults, err := ReplayTrace(ctx, sbReplay, traceRoot, sessionID, 0)
+	if err != nil {
+		t.Fatalf("ReplayTrace(all): %v", err)
+	}
+	if len(allResults) != 2 {
+		t.Fatalf("expected 2 replayed results, got %d", len(allResults))
+	}
+	if allResults[0].ExitCode != 0 || !strings.Contains(allResults[0].Stdout, "1: row-alpha") {
+		t.Fatalf("unexpected step 1 replay result: %+v", allResults[0])
+	}
+	if allResults[1].ExitCode != 0 || !strings.Contains(allResults[1].Stdout, "2: row-beta") {
+		t.Fatalf("unexpected step 2 replay result: %+v", allResults[1])
+	}
+
+	singleResults, err := ReplayTrace(ctx, sbReplay, traceRoot, sessionID, 2)
+	if err != nil {
+		t.Fatalf("ReplayTrace(step=2): %v", err)
+	}
+	if len(singleResults) != 1 || !strings.Contains(singleResults[0].Stdout, "3: row-gamma") {
+		t.Fatalf("unexpected single step replay result: %+v", singleResults)
+	}
+
+	if _, err := ReplayTrace(ctx, sbReplay, traceRoot, sessionID, 99); err == nil {
+		t.Fatal("expected error for missing step 99")
+	}
+	if _, err := ReplayTrace(ctx, sbReplay, traceRoot, sessionID, -1); err == nil {
+		t.Fatal("expected error for negative stepNum")
+	}
+
+	// Build hydrion CLI binary once and verify offline `-replay` modes without any API keys.
+	binPath := filepath.Join(t.TempDir(), "hydrion-test-bin")
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "./cmd/hydrion")
+	if buildOut, buildErr := buildCmd.CombinedOutput(); buildErr != nil {
+		t.Fatalf("go build ./cmd/hydrion failed (%v):\n%s", buildErr, string(buildOut))
+	}
+
+	cleanEnv := append(os.Environ(),
+		"ANTHROPIC_API_KEY=",
+		"OPENAI_API_KEY=",
+		"HYDRION_MODEL=",
+		"HOME="+t.TempDir(),
+	)
+
+	for _, args := range [][]string{
+		{"-trace-dir", traceRoot, "-all", "-read-only", "-replay", "latest"},
+		{"-trace-dir", traceRoot, "-cwd", workDir, "-replay", sessionID + ":2"},
+		{"-trace-dir", traceRoot, "-cwd", workDir, "-replay", sessionID, "1"},
+	} {
+		cliCmd := exec.CommandContext(ctx, binPath, args...)
+		cliCmd.Env = cleanEnv
+		cliOut, cliErr := cliCmd.CombinedOutput()
+		if cliErr != nil {
+			t.Fatalf("hydrion %v failed (%v):\n%s", args, cliErr, string(cliOut))
+		}
+		outStr := string(cliOut)
+		if !strings.Contains(outStr, "[replay]") || !strings.Contains(outStr, "exit=0") || !strings.Contains(outStr, "duration=") {
+			t.Fatalf("unexpected CLI replay output for %v:\n%s", args, outStr)
+		}
+	}
+
+	// Verify -read-only enforcement on -replay when a step attempts to mutate the workspace on macOS.
+	if runtime.GOOS == "darwin" {
+		mutSessionID := "sess-mutating-step"
+		tw, err := NewTraceWriter(traceRoot, mutSessionID, SessionMeta{
+			SessionID: mutSessionID,
+			WorkDir:   workDir,
+			Sandbox:   sbCreate.Spec(),
+		})
+		if err != nil {
+			t.Fatalf("NewTraceWriter mutating: %v", err)
+		}
+		_, outPath, relScript, err := tw.PrepareStepScript(1, 1, "Attempt write", `import * as fs from "node:fs"; fs.writeFileSync("forbidden.txt", "boom");`)
+		if err != nil {
+			t.Fatalf("PrepareStepScript mutating: %v", err)
+		}
+		_ = tw.RecordStepResult(1, 1, "Attempt write", relScript, outPath, ExecResult{ExitCode: 0})
+		_ = tw.Close()
+
+		roCmd := exec.CommandContext(ctx, binPath, "-trace-dir", traceRoot, "-cwd", workDir, "-read-only", "-replay", mutSessionID)
+		roCmd.Env = cleanEnv
+		roOut, roErr := roCmd.CombinedOutput()
+		if roErr == nil {
+			t.Fatalf("expected -read-only -replay to fail on workspace write, output:\n%s", string(roOut))
+		}
+		if _, statErr := os.Stat(filepath.Join(workDir, "forbidden.txt")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected forbidden.txt to be blocked by -read-only, statErr=%v", statErr)
+		}
+	}
+}
+
+func TestUnicodeSlugifyIntentAndRelativeTruncationGuidance(t *testing.T) {
+	cases := []struct {
+		intent string
+		want   string
+	}{
+		{"Run initial check!", "run-initial-check"},
+		{"排查配额账本与 SQL 迁移逻辑", "排查配额账本与-sql-迁移逻辑"},
+		{"检查 ArticleService 状态流转 (13)", "检查-articleservice-状态流转-13"},
+		{"检查 ArticleStateMachine 状态流转 (13 states)", "检查-articlestatemachine-状态流转-13-state"},
+		{"   --- 🚀 ??? ---   ", "step"},
+		{"", "step"},
+	}
+	for _, tc := range cases {
+		if got := slugifyIntent(tc.intent); got != tc.want {
+			t.Fatalf("slugifyIntent(%q) = %q, want %q", tc.intent, got, tc.want)
+		}
+	}
+
+	// Verify 48-byte UTF-8-safe truncation never splits multi-byte Chinese runes or leaves trailing hyphens.
+	longCJK := strings.Repeat("配额对账", 10) // 10 * 12 = 120 bytes
+	slug := slugifyIntent(longCJK)
+	if len(slug) > maxSlugLen || !utf8.ValidString(slug) || strings.HasSuffix(slug, "-") || slug == "step" {
+		t.Fatalf("unexpected truncated CJK slug %q (len=%d valid=%t)", slug, len(slug), utf8.ValidString(slug))
+	}
+	mixedBoundary := strings.Repeat("a", 46) + "-界" // '-' at byte 47, 3-byte rune would exceed 48 bytes
+	mixedSlug := slugifyIntent(mixedBoundary)
+	if len(mixedSlug) > maxSlugLen || !utf8.ValidString(mixedSlug) || strings.HasSuffix(mixedSlug, "-") {
+		t.Fatalf("unexpected mixed boundary slug %q (len=%d)", mixedSlug, len(mixedSlug))
+	}
+
+	// Verify FormatToolResult normalizes steps/<basename> and includes search_history(ref=...) hint.
+	bigStdout := strings.Repeat("line_payload_1234567890\n", 700)
+	formatted := FormatToolResult(ExecResult{
+		Stdout:     bigStdout,
+		ExitCode:   0,
+		ScriptPath: "steps/005_排查配额账本.ts",
+	}, "/var/folders/trace/sess-1/steps/005_排查配额账本.out.txt")
+
+	for _, want := range []string{
+		"full_output_file: steps/005_排查配额账本.out.txt",
+		`call search_history(ref="steps/005_排查配额账本.out.txt", start_line=..., end_line=...) to inspect omitted lines] ...`,
+	} {
+		if !strings.Contains(formatted, want) {
+			t.Fatalf("FormatToolResult missing %q in:\n%s", want, formatted)
+		}
+	}
+
+	// Verify prompt.go clarifies globalThis.readSpan without redefining or importing.
+	tsPrompt := BuildSystemPrompt(SandboxSpec{Name: "local-bun", Language: "typescript", Filesystem: "workspace-ro"}, "")
+	wantPromptLine := "- Preloaded on globalThis (call directly as await readSpan(...) without redefining or importing):"
+	if !strings.Contains(tsPrompt, wantPromptLine) {
+		t.Fatalf("BuildSystemPrompt missing %q in:\n%s", wantPromptLine, tsPrompt)
+	}
+}
+
+func assertLivePreludeToolResult(t *testing.T, toolUseID, wantSubstr string) func(model.Request) (model.Response, []model.StreamEvent, error) {
+	t.Helper()
+	return func(req model.Request) (model.Response, []model.StreamEvent, error) {
+		tr := lastToolResult(t, req.Messages, toolUseID)
+		if tr.IsError || !strings.Contains(tr.Text, wantSubstr) {
+			t.Fatalf("expected tool result %s to succeed with %q, got:\n%s", toolUseID, wantSubstr, tr.Text)
+		}
+		return testTextResponse("verified", model.Usage{})(req)
+	}
+}

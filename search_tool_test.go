@@ -1722,6 +1722,165 @@ func TestSearchEndToEndSessionRefReadThrough(t *testing.T) {
 	}
 }
 
+func TestSearchActiveTurnTruncatedRefReadThroughAndAbsNormalization(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	traceRoot := t.TempDir()
+	sessionID := "active_turn_truncated_ref"
+	sessTraceDir := filepath.Join(traceRoot, sessionID)
+
+	// Build a ~22 KiB stdout where HAIER_CUSTOMER_ID = 12503 sits in the omitted middle gap (after 9 KiB head, before 3 KiB tail).
+	var stepOutLines []string
+	for idx := 1; idx <= 260; idx++ {
+		stepOutLines = append(stepOutLines, fmt.Sprintf("head-pad-%03d: tenant_audit_record_padding_for_nine_kib_head_window", idx))
+	}
+	omittedTargetLineIdx := len(stepOutLines) + 1
+	stepOutLines = append(stepOutLines, "MIDDLE_GAP_SENTINEL: HAIER_CUSTOMER_ID = 12503 (verified campaign isolation)")
+	for idx := 1; idx <= 120; idx++ {
+		stepOutLines = append(stepOutLines, fmt.Sprintf("tail-pad-%03d: tenant_audit_record_padding_for_three_kib_tail_window", idx))
+	}
+	largeStdout := strings.Join(stepOutLines, "\n") + "\n"
+
+	sbx := &fakeSandbox{
+		spec: SandboxSpec{Name: "fake-bun", Language: "typescript", Filesystem: "workspace-rw"},
+		results: []func(ExecRequest) (ExecResult, []StreamChunk, error){
+			func(ExecRequest) (ExecResult, []StreamChunk, error) {
+				return ExecResult{Stdout: largeStdout, ExitCode: 0}, nil, nil
+			},
+			func(ExecRequest) (ExecResult, []StreamChunk, error) {
+				return ExecResult{Stdout: "small-active-step-output\n", ExitCode: 0}, nil, nil
+			},
+		},
+	}
+
+	var (
+		inlineStep1Result string
+		relRefToolText    string
+		absRefToolText    string
+		smallAbsRefErrBlk model.Block
+	)
+
+	// In .out.txt, formatStepOutputFile prepends 6 header lines before stdout line 1.
+	targetOutLine := omittedTargetLineIdx + 6
+	relStep1Out := "steps/001_dump-tenants.out.txt"
+	absStep1Out := filepath.Join(sessTraceDir, "steps", "001_dump-tenants.out.txt")
+	absStep2SmallOut := filepath.Join(sessTraceDir, "steps", "002_small-probe.out.txt")
+
+	fm := &fakeModel{
+		responses: []func(req model.Request) (model.Response, []model.StreamEvent, error){
+			// 1. Same active Turn 1, Step 1: run >12 KiB step + small step.
+			func(model.Request) (model.Response, []model.StreamEvent, error) {
+				return model.Response{
+					StopReason: "tool_use",
+					Message: model.Message{
+						Role: model.RoleAssistant,
+						Blocks: []model.Block{
+							{
+								Kind:  model.BlockToolCall,
+								ID:    "call_big_1",
+								Name:  runCodeToolName,
+								Input: json.RawMessage(`{"intent":"dump tenants","code":"console.log('big')"}`),
+							},
+							{
+								Kind:  model.BlockToolCall,
+								ID:    "call_small_2",
+								Name:  runCodeToolName,
+								Input: json.RawMessage(`{"intent":"small probe","code":"console.log('small')"}`),
+							},
+						},
+					},
+				}, nil, nil
+			},
+			// 2. Same active Turn 1 (zero compactions!), Step 2: paginate omitted middle lines via both relative and in-trace absolute ref!
+			func(req model.Request) (model.Response, []model.StreamEvent, error) {
+				inlineStep1Result = findToolResultByID(req.Messages, "call_big_1")
+				relArgs, _ := json.Marshal(searchHistoryArgs{
+					Ref:       relStep1Out,
+					StartLine: targetOutLine - 2,
+					EndLine:   targetOutLine + 2,
+				})
+				absArgs, _ := json.Marshal(searchHistoryArgs{
+					Ref: fmt.Sprintf("%s:L%d-L%d", absStep1Out, targetOutLine-1, targetOutLine+1),
+				})
+				smallAbsArgs, _ := json.Marshal(searchHistoryArgs{
+					Ref: absStep2SmallOut,
+				})
+				return model.Response{
+					StopReason: "tool_use",
+					Message: model.Message{
+						Role: model.RoleAssistant,
+						Blocks: []model.Block{
+							{Kind: model.BlockToolCall, ID: "ref_rel_active", Name: searchHistoryToolName, Input: relArgs},
+							{Kind: model.BlockToolCall, ID: "ref_abs_active", Name: searchHistoryToolName, Input: absArgs},
+							{Kind: model.BlockToolCall, ID: "ref_abs_small", Name: searchHistoryToolName, Input: smallAbsArgs},
+						},
+					},
+				}, nil, nil
+			},
+			// 3. Observe paginated omitted lines and conclude Turn 1.
+			func(req model.Request) (model.Response, []model.StreamEvent, error) {
+				relRefToolText = findToolResultByID(req.Messages, "ref_rel_active")
+				absRefToolText = findToolResultByID(req.Messages, "ref_abs_active")
+				lastMsg := req.Messages[len(req.Messages)-1]
+				for _, blk := range lastMsg.Blocks {
+					if blk.ToolUseID == "ref_abs_small" {
+						smallAbsRefErrBlk = blk
+					}
+				}
+				return makeTextResponse("Confirmed HAIER_CUSTOMER_ID = 12503 from omitted lines."), nil, nil
+			},
+		},
+	}
+
+	sess, err := NewSession(fm, sbx, Config{
+		Model:     "claude-sonnet-4-5",
+		WorkDir:   workDir,
+		TraceDir:  traceRoot,
+		SessionID: sessionID,
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer func() { _ = sess.Close(ctx) }()
+
+	res, err := sess.RunTurn(ctx, "Find Haier customer ID.", nil)
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if !strings.Contains(res.Reply, "12503") {
+		t.Fatalf("unexpected reply: %q", res.Reply)
+	}
+	if strings.Contains(inlineStep1Result, "HAIER_CUSTOMER_ID = 12503") {
+		t.Fatalf("expected HAIER_CUSTOMER_ID = 12503 to be omitted from 12 KiB inline result")
+	}
+	for label, got := range map[string]string{"relative": relRefToolText, "in-trace-abs": absRefToolText} {
+		if !strings.Contains(got, "HAIER_CUSTOMER_ID = 12503") || !strings.Contains(got, "[step_output] "+relStep1Out+":L") {
+			t.Fatalf("%s active-turn ref read-through failed to recover omitted line or normalize ref:\n%s", label, got)
+		}
+	}
+	if !smallAbsRefErrBlk.IsError {
+		t.Fatalf("expected small un-truncated active step abs ref to be rejected, got %+v", smallAbsRefErrBlk)
+	}
+
+	// Direct SearchSessionHistory with HiddenStepFiles==nil also allows >12 KiB confined step ref while rejecting external symlinks.
+	directHits, err := SearchSessionHistory(HistorySearchInput{
+		Ref:       absStep1Out,
+		StartLine: targetOutLine - 1,
+		EndLine:   targetOutLine + 1,
+		TraceDir:  sessTraceDir,
+	})
+	if err != nil || len(directHits) != 1 || !strings.Contains(directHits[0].Snippet, "HAIER_CUSTOMER_ID = 12503") {
+		t.Fatalf("direct SearchSessionHistory on >12KiB step without HiddenStepFiles failed: hits=%+v err=%v", directHits, err)
+	}
+	extDir := t.TempDir()
+	extLink := filepath.Join(extDir, "sneaky.out.txt")
+	if os.Symlink(absStep1Out, extLink) == nil {
+		if _, symErr := SearchSessionHistory(HistorySearchInput{Ref: extLink, TraceDir: sessTraceDir}); symErr == nil {
+			t.Fatalf("expected external symlink pointing into traceDir to be rejected")
+		}
+	}
+}
+
 func textMessage(role model.Role, text string) model.Message {
 	return model.Message{
 		Role:   role,

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"hydrion/internal/scrub"
 )
@@ -17,10 +18,11 @@ var _ Client = (*OpenAIResponsesClient)(nil)
 
 // OpenAIResponsesClient streams turns against the OpenAI Responses API.
 type OpenAIResponsesClient struct {
-	APIKey     string
-	BaseURL    string
-	Headers    map[string]string
-	HTTPClient *http.Client
+	APIKey            string
+	BaseURL           string
+	Headers           map[string]string
+	HTTPClient        *http.Client
+	StreamIdleTimeout time.Duration
 }
 
 // Provider returns the provider identifier ("openai-responses").
@@ -48,7 +50,7 @@ func (c *OpenAIResponsesClient) Stream(ctx context.Context, req Request, onEvent
 	defer func() { _ = resp.Body.Close() }()
 
 	state := newResponsesStreamState(onEvent)
-	if err := readSSE(ctx, resp.Body, state.consumeEvent); err != nil {
+	if err := readSSEBody(ctx, resp.Body, resolveStreamIdleTimeout(c.StreamIdleTimeout), state.consumeEvent); err != nil {
 		return Response{}, err
 	}
 	return state.finalize(), nil

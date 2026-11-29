@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"hydrion/internal/scrub"
@@ -17,13 +18,14 @@ const (
 	maxToolStreamBytes  = 12 * 1024
 	headToolStreamBytes = 9 * 1024
 	tailToolStreamBytes = 3 * 1024
-	maxSlugLen          = 32
+	maxSlugLen          = 48
 )
 
 type traceSink interface {
 	Dir() string
 	FilePath() string
 	LastSeq() int
+	SetPreludeCode(code string)
 	SavePromptSnapshot(snap PromptSnapshot) error
 	LoadPromptSnapshot() (*PromptSnapshot, error)
 	PrepareStepScript(turn, step int, intent, code string) (scriptPath, outPath, relScript string, err error)
@@ -51,6 +53,7 @@ type noopTraceSink struct{}
 func (noopTraceSink) Dir() string                                  { return "" }
 func (noopTraceSink) FilePath() string                             { return "" }
 func (noopTraceSink) LastSeq() int                                 { return 0 }
+func (noopTraceSink) SetPreludeCode(string)                        {}
 func (noopTraceSink) SavePromptSnapshot(PromptSnapshot) error      { return nil }
 func (noopTraceSink) LoadPromptSnapshot() (*PromptSnapshot, error) { return nil, nil }
 func (noopTraceSink) PrepareStepScript(int, int, string, string) (string, string, string, error) {
@@ -191,8 +194,9 @@ func FormatCompactionCheckpoint(summary string) string {
 // output stream at 12 KiB (Head 9 KiB + Tail 3 KiB with UTF-8 safe boundaries)
 // and referencing outPath when output is truncated.
 func FormatToolResult(res ExecResult, outPath string) string {
-	stdout, stdoutTrunc := truncateToolStream("stdout", scrub.ScrubText(res.Stdout))
-	stderr, stderrTrunc := truncateToolStream("stderr", scrub.ScrubText(res.Stderr))
+	displayOutPath, relOutPath := normalizeStepOutPath(outPath)
+	stdout, stdoutTrunc := truncateToolStreamWithRef("stdout", scrub.ScrubText(res.Stdout), relOutPath)
+	stderr, stderrTrunc := truncateToolStreamWithRef("stderr", scrub.ScrubText(res.Stderr), relOutPath)
 	truncated := res.Truncated || stdoutTrunc || stderrTrunc
 
 	var b strings.Builder
@@ -202,8 +206,8 @@ func FormatToolResult(res ExecResult, outPath string) string {
 	if res.ScriptPath != "" {
 		fmt.Fprintf(&b, "script: %s\n", res.ScriptPath)
 	}
-	if truncated && outPath != "" {
-		fmt.Fprintf(&b, "full_output_file: %s\n", outPath)
+	if truncated && displayOutPath != "" {
+		fmt.Fprintf(&b, "full_output_file: %s\n", displayOutPath)
 	}
 
 	writeStreamSection(&b, "stdout", stdout)
@@ -213,7 +217,24 @@ func FormatToolResult(res ExecResult, outPath string) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+func normalizeStepOutPath(outPath string) (displayPath, stepRef string) {
+	trimmed := strings.TrimSpace(outPath)
+	if trimmed == "" {
+		return "", ""
+	}
+	clean := filepath.Clean(trimmed)
+	if filepath.Base(filepath.Dir(clean)) == "steps" {
+		rel := filepath.ToSlash(filepath.Join("steps", filepath.Base(clean)))
+		return rel, rel
+	}
+	return trimmed, ""
+}
+
 func truncateToolStream(streamName, s string) (string, bool) {
+	return truncateToolStreamWithRef(streamName, s, "")
+}
+
+func truncateToolStreamWithRef(streamName, s, relOutPath string) (string, bool) {
 	if len(s) <= maxToolStreamBytes {
 		return s, false
 	}
@@ -225,13 +246,18 @@ func truncateToolStream(streamName, s string) (string, bool) {
 	omittedLines := strings.Count(omitted, "\n")
 
 	var b strings.Builder
-	b.Grow(len(head) + len(tail) + 128)
+	b.Grow(len(head) + len(tail) + 192)
 	b.WriteString(head)
 	if head != "" && !strings.HasSuffix(head, "\n") {
 		b.WriteByte('\n')
 	}
-	fmt.Fprintf(&b, "... [%s truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB] ...\n",
-		streamName, len(s), omittedLines)
+	if relOutPath != "" {
+		fmt.Fprintf(&b, "... [%s truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB — call search_history(ref=%q, start_line=..., end_line=...) to inspect omitted lines] ...\n",
+			streamName, len(s), omittedLines, relOutPath)
+	} else {
+		fmt.Fprintf(&b, "... [%s truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB] ...\n",
+			streamName, len(s), omittedLines)
+	}
 	b.WriteString(tail)
 	return b.String(), true
 }
@@ -302,13 +328,9 @@ func scrubMessage(msg model.Message) model.Message {
 func slugifyIntent(intent string) string {
 	var b strings.Builder
 	lastHyphen := false
-	for i := 0; i < len(intent); i++ {
-		c := intent[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
-			b.WriteByte(c)
+	for _, r := range intent {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(unicode.ToLower(r))
 			lastHyphen = false
 			continue
 		}
@@ -319,7 +341,8 @@ func slugifyIntent(intent string) string {
 	}
 	slug := strings.Trim(b.String(), "-")
 	if len(slug) > maxSlugLen {
-		slug = strings.TrimRight(slug[:maxSlugLen], "-")
+		trimmed, _ := truncateUTF8(slug, maxSlugLen)
+		slug = strings.TrimRight(trimmed, "-")
 	}
 	if slug == "" {
 		return "step"

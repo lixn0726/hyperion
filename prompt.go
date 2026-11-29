@@ -79,7 +79,11 @@ func buildSystemPrompt(spec SandboxSpec, runtimeDecls, sdkDecls string, sections
 			fenceLang = strings.ToLower(strings.TrimSpace(spec.Language))
 		}
 		fmt.Fprintf(&b, "## %d. Sandbox Runtime Helpers\n", nextSec)
-		b.WriteString("- The sandbox preloads these lightweight local helpers (in-sandbox, no host bridge required):\n")
+		if isJSTSLanguage(spec.Language) {
+			b.WriteString("- Preloaded on globalThis (call directly as await readSpan(...) without redefining or importing):\n")
+		} else {
+			b.WriteString("- The sandbox preloads these lightweight local helpers (in-sandbox, no host bridge required):\n")
+		}
 		fmt.Fprintf(&b, "```%s\n", fenceLang)
 		b.WriteString(helperDecls)
 		b.WriteString("\n```\n\n")

@@ -688,3 +688,156 @@ func TestSteeringQueuedDuringStreamSkipsEntireToolBatch(t *testing.T) {
 			len(sb.reqs), res.Steps, sess.StepCount(), sess.PendingSteering())
 	}
 }
+
+func TestSynthesizeOnMaxStepsGracefulFinalTurnAndResume(t *testing.T) {
+	ctx := context.Background()
+	traceRoot := t.TempDir()
+	workDir := t.TempDir()
+	sessionID := "sess-max-steps-synth"
+
+	sb := &fakeSandbox{
+		spec: SandboxSpec{Name: "fake"},
+		results: []func(ExecRequest) (ExecResult, []StreamChunk, error){
+			func(ExecRequest) (ExecResult, []StreamChunk, error) {
+				return ExecResult{Stdout: "EVIDENCE_FACT_ALPHA\n", ExitCode: 0}, nil, nil
+			},
+			func(ExecRequest) (ExecResult, []StreamChunk, error) {
+				return ExecResult{Stdout: "EVIDENCE_FACT_BETA\n", ExitCode: 0}, nil, nil
+			},
+		},
+	}
+
+	cm := &fakeModel{
+		provider: "anthropic",
+		responses: []func(model.Request) (model.Response, []model.StreamEvent, error){
+			// Iteration 1 (step 1 of 2): tool call.
+			func(req model.Request) (model.Response, []model.StreamEvent, error) {
+				if len(req.Tools) == 0 {
+					t.Fatalf("expected tools enabled on step 1")
+				}
+				a1, _ := json.Marshal(runCodeArgs{Intent: "gather alpha", Code: `console.log("alpha")`})
+				return model.Response{
+					Message: model.Message{
+						Role:   model.RoleAssistant,
+						Blocks: []model.Block{{Kind: model.BlockToolCall, ID: "tc-s1", Name: "run_code", Input: a1}},
+					},
+					StopReason: "tool_use",
+					Usage:      model.Usage{InputTokens: 100, OutputTokens: 20},
+				}, nil, nil
+			},
+			// Iteration 2 (step 2 of 2): tool call exhausts MaxSteps=2.
+			func(req model.Request) (model.Response, []model.StreamEvent, error) {
+				a2, _ := json.Marshal(runCodeArgs{Intent: "gather beta", Code: `console.log("beta")`})
+				return model.Response{
+					Message: model.Message{
+						Role:   model.RoleAssistant,
+						Blocks: []model.Block{{Kind: model.BlockToolCall, ID: "tc-s2", Name: "run_code", Input: a2}},
+					},
+					StopReason: "tool_use",
+					Usage:      model.Usage{InputTokens: 150, OutputTokens: 25},
+				}, nil, nil
+			},
+			// Final synthesis call (step budget exhausted): Tools MUST be nil and synthesis prompt MUST be last user message.
+			func(req model.Request) (model.Response, []model.StreamEvent, error) {
+				if len(req.Tools) != 0 {
+					t.Fatalf("expected Tools: nil on final synthesis step, got %+v", req.Tools)
+				}
+				lastMsg := req.Messages[len(req.Messages)-1]
+				if lastMsg.Role != model.RoleUser || !strings.Contains(extractText(lastMsg), "[Step budget reached: do not call any more tools.") {
+					t.Fatalf("expected transient synthesis prompt as final user message, got %+v", lastMsg)
+				}
+				reply := "Synthesized report with EVIDENCE_FACT_ALPHA and EVIDENCE_FACT_BETA."
+				// Also include a stray BlockToolCall to verify sanitizeSynthesisMessage strips it cleanly.
+				strayArgs, _ := json.Marshal(runCodeArgs{Intent: "ignored", Code: `console.log("never")`})
+				return model.Response{
+					Message: model.Message{
+						Role: model.RoleAssistant,
+						Blocks: []model.Block{
+							{Kind: model.BlockText, Text: reply},
+							{Kind: model.BlockToolCall, ID: "tc-stray", Name: "run_code", Input: strayArgs},
+						},
+					},
+					StopReason: "end_turn",
+					Usage:      model.Usage{InputTokens: 200, OutputTokens: 60},
+				}, []model.StreamEvent{{Kind: model.StreamTextDelta, Text: reply}}, nil
+			},
+		},
+	}
+
+	sess, err := NewSession(cm, sb, Config{
+		Model:                "claude-test",
+		WorkDir:              workDir,
+		TraceDir:             traceRoot,
+		SessionID:            sessionID,
+		MaxSteps:             2,
+		SynthesizeOnMaxSteps: true,
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	var streamed strings.Builder
+	res, err := sess.RunTurn(ctx, "Audit alpha and beta.", func(ev Event) {
+		if ev.Kind == EventTextDelta {
+			streamed.WriteString(ev.Text)
+		}
+	})
+	if err != nil {
+		t.Fatalf("expected graceful synthesis instead of ErrMaxStepsReached, got err=%v", err)
+	}
+	wantReply := "Synthesized report with EVIDENCE_FACT_ALPHA and EVIDENCE_FACT_BETA."
+	if res.StopReason != "max_steps_synthesized" || res.Reply != wantReply || streamed.String() != wantReply {
+		t.Fatalf("unexpected synthesis result: res=%+v streamed=%q", res, streamed.String())
+	}
+	if res.Steps != 2 || len(sb.reqs) != 2 {
+		t.Fatalf("expected exactly 2 sandbox steps executed, got res.Steps=%d sb.reqs=%d", res.Steps, len(sb.reqs))
+	}
+	wantUsage := model.Usage{InputTokens: 450, OutputTokens: 105}
+	if res.Usage != wantUsage {
+		t.Fatalf("Usage = %+v, want %+v", res.Usage, wantUsage)
+	}
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Resume session for Turn 2 and verify clean message pairing without transient synthesis prompt clutter or stray tool_call.
+	cm2 := &fakeModel{
+		provider: "anthropic",
+		responses: []func(model.Request) (model.Response, []model.StreamEvent, error){
+			func(req model.Request) (model.Response, []model.StreamEvent, error) {
+				for idx, msg := range req.Messages {
+					if strings.Contains(extractText(msg), "[Step budget reached:") {
+						t.Fatalf("transient synthesis prompt leaked into Turn 2 message[%d]: %+v", idx, msg)
+					}
+					for _, blk := range msg.Blocks {
+						if blk.Kind == model.BlockToolCall && blk.ID == "tc-stray" {
+							t.Fatalf("unpaired stray tool_call leaked into Turn 2 history: %+v", msg)
+						}
+					}
+				}
+				prevAssistant := req.Messages[len(req.Messages)-2]
+				if prevAssistant.Role != model.RoleAssistant || extractText(prevAssistant) != wantReply {
+					t.Fatalf("expected Turn 1 synthesized assistant message before Turn 2 user prompt, got %+v", prevAssistant)
+				}
+				return model.Response{
+					Message:    model.Message{Role: model.RoleAssistant, Blocks: []model.Block{{Kind: model.BlockText, Text: "Turn 2 follow-up complete."}}},
+					StopReason: "end_turn",
+				}, nil, nil
+			},
+		},
+	}
+	resumed, err := ResumeSession(cm2, &fakeSandbox{spec: SandboxSpec{Name: "fake"}}, Config{
+		TraceDir:             traceRoot,
+		MaxSteps:             2,
+		SynthesizeOnMaxSteps: true,
+	}, sessionID)
+	if err != nil {
+		t.Fatalf("ResumeSession: %v", err)
+	}
+	defer func() { _ = resumed.Close(ctx) }()
+
+	res2, err := resumed.RunTurn(ctx, "Now deliver Turn 2 migration plan.", nil)
+	if err != nil || res2.Reply != "Turn 2 follow-up complete." {
+		t.Fatalf("resumed Turn 2 failed: res=%+v err=%v", res2, err)
+	}
+}

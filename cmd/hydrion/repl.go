@@ -128,14 +128,15 @@ func openConfiguredSession(opts options, client model.Client, sandbox hydrion.Sa
 		traceDir = hydrion.WorkspaceTraceDir(opts.baseTraceDir, opts.cwd)
 	}
 	cfg := hydrion.Config{
-		Model:           opts.effectiveModel(),
-		WorkDir:         opts.cwd,
-		TraceDir:        traceDir,
-		MaxSteps:        opts.maxSteps,
-		ReasoningEffort: opts.reasoningEffort,
-		DumpLLMRequests: opts.dumpLLMRequests,
-		ReadOnly:        opts.readOnly,
-		Bridge:          bridge,
+		Model:                opts.effectiveModel(),
+		WorkDir:              opts.cwd,
+		TraceDir:             traceDir,
+		MaxSteps:             opts.maxSteps,
+		ReasoningEffort:      opts.reasoningEffort,
+		DumpLLMRequests:      opts.dumpLLMRequests,
+		ReadOnly:             opts.readOnly,
+		SynthesizeOnMaxSteps: true,
+		Bridge:               bridge,
 	}
 	if opts.resumeSessionID != "" {
 		return hydrion.ResumeSession(client, sandbox, cfg, opts.resumeSessionID)
@@ -162,6 +163,9 @@ func executeTurn(ctx context.Context, sess *hydrion.Session, prompt string) erro
 	res, err := sess.RunTurn(ctx, prompt, func(ev hydrion.Event) {
 		renderEvent(&state, ev)
 	})
+	if !state.streamedText && res.Reply != "" {
+		renderTextDelta(os.Stdout, &state, res.Reply)
+	}
 	if state.streamedText && !state.endsWithNewline {
 		fmt.Fprintln(os.Stdout)
 	}
@@ -170,6 +174,9 @@ func executeTurn(ctx context.Context, sess *hydrion.Session, prompt string) erro
 			printUsage("usage", res.Usage)
 		}
 		return err
+	}
+	if res.StopReason == "max_steps_synthesized" {
+		fmt.Fprintf(os.Stderr, "[max-steps] step budget (%d) reached; synthesized final response\n", res.Steps)
 	}
 	printUsage("usage", res.Usage)
 	return nil

@@ -44,10 +44,11 @@ func (s *repeatableArgs) Set(val string) error {
 type options struct {
 	provider, model, requestModel, reasoningEffort string
 	baseURL, apiKey, cwd, traceDir, baseTraceDir   string
-	prompt, inspect, mcpConfig, resume             string
+	prompt, inspect, replay, mcpConfig, resume     string
 	resumeSessionID                                string
 	headers                                        map[string]string
 	mcpSpecs                                       repeatableArgs
+	extraArgs                                      []string
 	maxSteps                                       int
 	providerSet, modelSet, baseURLSet, apiKeySet   bool
 	cwdSet, traceDirSet                            bool
@@ -90,6 +91,9 @@ func run(args []string) error {
 }
 
 func runStandaloneQueryCommand(opts options) (bool, error) {
+	if strings.TrimSpace(opts.replay) != "" {
+		return true, runReplayCommand(os.Stdout, opts)
+	}
 	if strings.TrimSpace(opts.inspect) != "" {
 		loc, err := hydrion.FindTraceLocation(opts.baseTraceDir, opts.sessionScopeWorkDir(), opts.inspect)
 		if err != nil {
@@ -186,6 +190,7 @@ func parseOptions(args []string) (options, error) {
 	fs.BoolVar(&opts.dumpLLMRequests, "dump-llm-requests", false, "Write full per-call request payloads to llm_calls/call_NNN.json")
 	fs.StringVar(&opts.inspect, "inspect", "", "Inspect a saved session by ID, unique prefix, or 'latest' and exit")
 	fs.BoolVar(&opts.inspectFull, "inspect-full", false, "Expand full outbound messages[] in -inspect output")
+	fs.StringVar(&opts.replay, "replay", "", "Replay saved trace step(s) in sandbox (e.g. 'latest', '<session_id>', or '<session_id>:8') and exit")
 	fs.Var(&opts.mcpSpecs, "mcp", "Mount a stdio MCP server (repeatable: name=command [args...])")
 	fs.StringVar(&opts.mcpConfig, "mcp-config", "", "Load stdio MCP servers from JSON config file")
 	fs.BoolVar(&opts.autoApprove, "auto-approve", false, "Auto-approve mutating host capability calls")
@@ -198,6 +203,7 @@ func parseOptions(args []string) (options, error) {
 	if err := fs.Parse(args); err != nil {
 		return options{}, err
 	}
+	opts.extraArgs = fs.Args()
 	recordExplicitSwitches(fs, &opts)
 	opts.baseTraceDir = opts.traceDir
 
@@ -207,7 +213,7 @@ func parseOptions(args []string) (options, error) {
 	if err := normalizeCwd(&opts); err != nil {
 		return options{}, err
 	}
-	if opts.listModels || opts.listSessions || strings.TrimSpace(opts.inspect) != "" {
+	if opts.listModels || opts.listSessions || strings.TrimSpace(opts.inspect) != "" || strings.TrimSpace(opts.replay) != "" {
 		return opts, nil
 	}
 	if err := resolveOptions(&opts); err != nil {

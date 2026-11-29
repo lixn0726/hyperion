@@ -60,13 +60,13 @@ func TestFormatToolResultHeadTailTruncationAndOmittedLineCount(t *testing.T) {
 		"exit_code: 1",
 		"duration_ms: 42",
 		"script: steps/007_probe.ts",
-		"full_output_file: " + outPath,
+		"full_output_file: steps/007_probe.out.txt",
 		"HEAD_SENTINEL_START",
 		"TAIL_SENTINEL_END",
 		"STDERR_HEAD_MARKER",
 		"STDERR_TAIL_MARKER",
 		"stdout truncated at 12 KiB of ",
-		"showing first 9 KiB and last 3 KiB] ...",
+		`showing first 9 KiB and last 3 KiB — call search_history(ref="steps/007_probe.out.txt", start_line=..., end_line=...) to inspect omitted lines] ...`,
 		"stderr truncated at 12 KiB of ",
 	} {
 		if !strings.Contains(got, want) {
@@ -86,7 +86,7 @@ func TestFormatToolResultHeadTailTruncationAndOmittedLineCount(t *testing.T) {
 	tailStart := trimUTF8Start(largeStdout, len(largeStdout)-tailToolStreamBytes)
 	wantOmittedLines := strings.Count(largeStdout[headEnd:tailStart], "\n")
 	wantNotice := fmt.Sprintf(
-		"... [stdout truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB] ...",
+		`... [stdout truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB — call search_history(ref="steps/007_probe.out.txt", start_line=..., end_line=...) to inspect omitted lines] ...`,
 		len(largeStdout),
 		wantOmittedLines,
 	)
