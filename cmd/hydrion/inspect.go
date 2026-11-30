@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"hydrion"
-	"hydrion/internal/scrub"
 	"hydrion/model"
+	"hydrion/sdk"
 )
 
 // printSessionInspection resolves a saved session (ID, unique prefix, or "latest")
@@ -32,7 +32,7 @@ func printSessionInspection(w io.Writer, traceDir, sessionQuery string, showFull
 }
 
 // printCurrentPrompt prints the active session's static prompt snapshot and
-// initial environment block for the REPL /prompt command.
+// effective environment block (including extension-contributed sections) for /prompt.
 func printCurrentPrompt(w io.Writer, sess *hydrion.Session) {
 	if w == nil || sess == nil {
 		return
@@ -40,7 +40,7 @@ func printCurrentPrompt(w io.Writer, sess *hydrion.Session) {
 	snap := sess.PromptSnapshot()
 	renderPromptSection(w, &snap)
 	fmt.Fprintln(w, "--- Session Env Block ---")
-	fmt.Fprintln(w, scrub.ScrubText(hydrion.BuildSessionEnvBlock(snap.WorkDir, snap.Sandbox)))
+	fmt.Fprintln(w, hydrion.ScrubText(sess.EffectiveSessionEnv()))
 }
 
 func resolveInspectSessionLocation(traceDir, preferredWorkDir, sessionQuery string) (hydrion.TracedSessionLocation, error) {
@@ -53,7 +53,7 @@ func resolveInspectSessionLocation(traceDir, preferredWorkDir, sessionQuery stri
 	if query == "" {
 		return hydrion.TracedSessionLocation{}, errors.New("session query is required (pass a session ID, unique prefix, or \"latest\")")
 	}
-	return hydrion.FindTraceLocation(dir, preferredWorkDir, query)
+	return sdk.NewSessionManager(dir).Find(preferredWorkDir, query, strings.TrimSpace(preferredWorkDir) == "")
 }
 
 func renderSessionSummary(w io.Writer, insp *hydrion.SessionInspection) {
@@ -63,7 +63,7 @@ func renderSessionSummary(w io.Writer, insp *hydrion.SessionInspection) {
 	fmt.Fprintf(w, "MODEL:      %s\n", firstNonEmpty(insp.Meta.Model, "-"))
 	fmt.Fprintf(w, "WORK_DIR:   %s\n", firstNonEmpty(insp.Meta.WorkDir, "-"))
 	if insp.Meta.GitHead != "" {
-		fmt.Fprintf(w, "GIT_HEAD:   %s\n", scrub.ScrubText(insp.Meta.GitHead))
+		fmt.Fprintf(w, "GIT_HEAD:   %s\n", hydrion.ScrubText(insp.Meta.GitHead))
 	}
 	fmt.Fprintf(w, "TRACE_DIR:  %s\n", firstNonEmpty(insp.TraceDir, "-"))
 	fmt.Fprintf(w, "SANDBOX:    %s\n", formatSandboxSummary(insp.Meta.Sandbox))
@@ -71,7 +71,7 @@ func renderSessionSummary(w io.Writer, insp *hydrion.SessionInspection) {
 		fmt.Fprintf(w, "VERSION:    v%d\n", insp.Version)
 	}
 	if insp.Meta.ReasoningEffort != "" {
-		fmt.Fprintf(w, "REASONING:  %s\n", scrub.ScrubText(insp.Meta.ReasoningEffort))
+		fmt.Fprintf(w, "REASONING:  %s\n", hydrion.ScrubText(insp.Meta.ReasoningEffort))
 	}
 }
 
@@ -101,29 +101,29 @@ func renderPromptSection(w io.Writer, snap *hydrion.PromptSnapshot) {
 	if strings.TrimSpace(snap.SystemPrompt) == "" {
 		fmt.Fprintln(w, "(empty)")
 	} else {
-		writeBlockText(w, scrub.ScrubText(snap.SystemPrompt))
+		writeBlockText(w, hydrion.ScrubText(snap.SystemPrompt))
 	}
 
 	fmt.Fprintf(w, "--- Tools (%d) ---\n", len(snap.Tools))
 	for _, tool := range snap.Tools {
-		fmt.Fprintf(w, "- %s: %s\n", tool.Name, scrub.ScrubText(tool.Description))
+		fmt.Fprintf(w, "- %s: %s\n", tool.Name, hydrion.ScrubText(tool.Description))
 		if len(tool.Parameters) > 0 {
 			if raw, err := json.Marshal(tool.Parameters); err == nil {
-				fmt.Fprintf(w, "  parameters: %s\n", scrub.ScrubText(string(raw)))
+				fmt.Fprintf(w, "  parameters: %s\n", hydrion.ScrubText(string(raw)))
 			}
 		}
 	}
 
 	if strings.TrimSpace(snap.RuntimeDecls) != "" {
 		fmt.Fprintln(w, "--- RuntimeDecls ---")
-		writeBlockText(w, scrub.ScrubText(snap.RuntimeDecls))
+		writeBlockText(w, hydrion.ScrubText(snap.RuntimeDecls))
 	}
 
 	fmt.Fprintln(w, "--- SDKDecls ---")
 	if strings.TrimSpace(snap.SDKDecls) == "" {
 		fmt.Fprintln(w, "(none)")
 	} else {
-		writeBlockText(w, scrub.ScrubText(snap.SDKDecls))
+		writeBlockText(w, hydrion.ScrubText(snap.SDKDecls))
 	}
 }
 
@@ -147,20 +147,20 @@ func renderInspectedEvent(w io.Writer, ev hydrion.InspectedEvent, showFullMessag
 		fmt.Fprintf(w, "[session_start] ts=%s\n", firstNonEmpty(ev.TS, "-"))
 	case "user_message":
 		fmt.Fprintf(w, "%s[turn %d] user_message ts=%s\n", seqPrefix(ev.Seq), ev.Turn, firstNonEmpty(ev.TS, "-"))
-		writeIndentedText(w, "  ", scrub.ScrubText(ev.Text))
+		writeIndentedText(w, "  ", hydrion.ScrubText(ev.Text))
 		if showFullMessages && ev.WireText != "" && ev.WireText != ev.Text {
 			fmt.Fprintln(w, "  wire_text:")
-			writeIndentedText(w, "    ", scrub.ScrubText(ev.WireText))
+			writeIndentedText(w, "    ", hydrion.ScrubText(ev.WireText))
 		}
 	case "llm_call":
 		renderLLMCallEvent(w, ev, showFullMessages)
 	case "assistant_message":
 		fmt.Fprintf(w, "%s[turn %d] assistant_message ts=%s", seqPrefix(ev.Seq), ev.Turn, firstNonEmpty(ev.TS, "-"))
 		if ev.Model != "" {
-			fmt.Fprintf(w, " model=%s", scrub.ScrubText(ev.Model))
+			fmt.Fprintf(w, " model=%s", hydrion.ScrubText(ev.Model))
 		}
 		if ev.ReasoningEffort != "" {
-			fmt.Fprintf(w, " reasoning=%s", scrub.ScrubText(ev.ReasoningEffort))
+			fmt.Fprintf(w, " reasoning=%s", hydrion.ScrubText(ev.ReasoningEffort))
 		}
 		fmt.Fprintln(w)
 		if ev.Message != nil {
@@ -207,7 +207,7 @@ func renderCompactionEvent(w io.Writer, ev hydrion.InspectedEvent) {
 	fmt.Fprintln(w)
 	if strings.TrimSpace(c.Summary) != "" {
 		fmt.Fprintln(w, "  --- summary ---")
-		writeIndentedText(w, "  ", scrub.ScrubText(c.Summary))
+		writeIndentedText(w, "  ", hydrion.ScrubText(c.Summary))
 	}
 }
 
@@ -224,10 +224,10 @@ func renderCompartmentEvent(w io.Writer, ev hydrion.InspectedEvent, showFullMess
 	fmt.Fprintf(w, "[turn %d] compartment C%d seq=%d..%d importance=%d",
 		turn, seg.ID, seg.StartSeq, seg.EndSeq, seg.Importance)
 	if seg.Model != "" {
-		fmt.Fprintf(w, " model=%s", scrub.ScrubText(seg.Model))
+		fmt.Fprintf(w, " model=%s", hydrion.ScrubText(seg.Model))
 	}
 	if seg.ReasoningEffort != "" {
-		fmt.Fprintf(w, " reasoning=%s", scrub.ScrubText(seg.ReasoningEffort))
+		fmt.Fprintf(w, " reasoning=%s", hydrion.ScrubText(seg.ReasoningEffort))
 	}
 	if seg.DurationMS > 0 {
 		fmt.Fprintf(w, " duration=%dms", seg.DurationMS)
@@ -247,7 +247,7 @@ func renderCompartmentEvent(w io.Writer, ev hydrion.InspectedEvent, showFullMess
 		tierText = seg.P1
 	}
 	if strings.TrimSpace(tierText) != "" {
-		writeIndentedText(w, "  ", scrub.ScrubText(tierText))
+		writeIndentedText(w, "  ", hydrion.ScrubText(tierText))
 	}
 }
 
@@ -262,9 +262,9 @@ func renderModelChangeEvent(w io.Writer, ev hydrion.InspectedEvent) {
 	reasoning = firstNonEmpty(reasoning, ev.ReasoningEffort)
 
 	fmt.Fprintf(w, "[turn %d] model_change provider=%s model=%s",
-		ev.Turn, firstNonEmpty(scrub.ScrubText(provider), "-"), firstNonEmpty(scrub.ScrubText(modelName), "-"))
+		ev.Turn, firstNonEmpty(hydrion.ScrubText(provider), "-"), firstNonEmpty(hydrion.ScrubText(modelName), "-"))
 	if reasoning != "" {
-		fmt.Fprintf(w, " reasoning_effort=%s", scrub.ScrubText(reasoning))
+		fmt.Fprintf(w, " reasoning_effort=%s", hydrion.ScrubText(reasoning))
 	}
 	fmt.Fprintf(w, " ts=%s\n", firstNonEmpty(ev.TS, "-"))
 }
@@ -273,10 +273,10 @@ func renderLLMCallEvent(w io.Writer, ev hydrion.InspectedEvent, showFullMessages
 	if ev.LLMCall == nil {
 		fmt.Fprintf(w, "[turn %d step %d] llm_call", ev.Turn, ev.Step)
 		if ev.Model != "" {
-			fmt.Fprintf(w, " model=%s", scrub.ScrubText(ev.Model))
+			fmt.Fprintf(w, " model=%s", hydrion.ScrubText(ev.Model))
 		}
 		if ev.ReasoningEffort != "" {
-			fmt.Fprintf(w, " reasoning=%s", scrub.ScrubText(ev.ReasoningEffort))
+			fmt.Fprintf(w, " reasoning=%s", hydrion.ScrubText(ev.ReasoningEffort))
 		}
 		fmt.Fprintf(w, " duration=%dms\n", ev.DurationMS)
 		return
@@ -288,10 +288,10 @@ func renderLLMCallEvent(w io.Writer, ev hydrion.InspectedEvent, showFullMessages
 	}
 	fmt.Fprintf(w, "[turn %d step %d] llm_call #%d", c.Turn, c.Step, c.CallSeq)
 	if c.Model != "" {
-		fmt.Fprintf(w, " model=%s", scrub.ScrubText(c.Model))
+		fmt.Fprintf(w, " model=%s", hydrion.ScrubText(c.Model))
 	}
 	if c.ReasoningEffort != "" {
-		fmt.Fprintf(w, " reasoning=%s", scrub.ScrubText(c.ReasoningEffort))
+		fmt.Fprintf(w, " reasoning=%s", hydrion.ScrubText(c.ReasoningEffort))
 	}
 	fmt.Fprintf(w, " duration=%dms in=%d cache_read=%d cache_write=%d out=%d cache_hit=%.1f%% stop=%s",
 		c.DurationMS,
@@ -302,7 +302,7 @@ func renderLLMCallEvent(w io.Writer, ev hydrion.InspectedEvent, showFullMessages
 	}
 	fmt.Fprintln(w)
 	if c.Error != "" {
-		fmt.Fprintf(w, "  error: %s\n", scrub.ScrubText(c.Error))
+		fmt.Fprintf(w, "  error: %s\n", hydrion.ScrubText(c.Error))
 	}
 	if showFullMessages {
 		renderLLMCallMessages(w, c.Request.Messages)
@@ -333,7 +333,7 @@ func renderMessageBlocks(w io.Writer, indent string, blocks []model.Block) {
 				}
 			} else {
 				fmt.Fprintf(w, "%s[thinking]\n", indent)
-				writeIndentedText(w, indent+"  ", scrub.ScrubText(blk.Text))
+				writeIndentedText(w, indent+"  ", hydrion.ScrubText(blk.Text))
 			}
 		case model.BlockText:
 			if blk.CacheBreakpoint {
@@ -341,18 +341,18 @@ func renderMessageBlocks(w io.Writer, indent string, blocks []model.Block) {
 			} else {
 				fmt.Fprintf(w, "%s[text]\n", indent)
 			}
-			writeIndentedText(w, indent+"  ", scrub.ScrubText(blk.Text))
+			writeIndentedText(w, indent+"  ", hydrion.ScrubText(blk.Text))
 		case model.BlockToolCall:
 			input := strings.TrimSpace(string(blk.Input))
 			if input == "" {
 				input = "{}"
 			}
 			fmt.Fprintf(w, "%s[tool_call id=%s name=%s] %s\n",
-				indent, firstNonEmpty(blk.ID, "-"), blk.Name, scrub.ScrubText(input))
+				indent, firstNonEmpty(blk.ID, "-"), blk.Name, hydrion.ScrubText(input))
 		case model.BlockToolResult:
 			fmt.Fprintf(w, "%s[tool_result tool_use_id=%s is_error=%t]\n",
 				indent, firstNonEmpty(blk.ToolUseID, "-"), blk.IsError)
-			writeIndentedText(w, indent+"  ", scrub.ScrubText(blk.Text))
+			writeIndentedText(w, indent+"  ", hydrion.ScrubText(blk.Text))
 		default:
 			fmt.Fprintf(w, "%s[%s]\n", indent, blk.Kind)
 		}
@@ -361,19 +361,19 @@ func renderMessageBlocks(w io.Writer, indent string, blocks []model.Block) {
 
 func renderCodeStepEvent(w io.Writer, ev hydrion.InspectedEvent) {
 	fmt.Fprintf(w, "[turn %d step %03d] code_step intent=%q exit=%d duration=%dms timed_out=%t truncated=%t script=%s out_file=%s",
-		ev.Turn, ev.Step, scrub.ScrubText(ev.Intent), ev.ExitCode, ev.DurationMS,
+		ev.Turn, ev.Step, hydrion.ScrubText(ev.Intent), ev.ExitCode, ev.DurationMS,
 		ev.TimedOut, ev.Truncated, firstNonEmpty(ev.Script, "-"), firstNonEmpty(ev.OutFile, "-"))
 	if len(ev.ChangedFiles) > 0 {
-		fmt.Fprintf(w, " changed_files=%s", scrub.ScrubText(strings.Join(ev.ChangedFiles, ",")))
+		fmt.Fprintf(w, " changed_files=%s", hydrion.ScrubText(strings.Join(ev.ChangedFiles, ",")))
 	}
 	fmt.Fprintln(w)
 	if ev.ScriptContent != "" {
 		fmt.Fprintln(w, "  --- script ---")
-		writeIndentedText(w, "  ", scrub.ScrubText(ev.ScriptContent))
+		writeIndentedText(w, "  ", hydrion.ScrubText(ev.ScriptContent))
 	}
 	if ev.OutputContent != "" {
 		fmt.Fprintln(w, "  --- output ---")
-		writeIndentedText(w, "  ", scrub.ScrubText(ev.OutputContent))
+		writeIndentedText(w, "  ", hydrion.ScrubText(ev.OutputContent))
 	}
 }
 
@@ -384,9 +384,9 @@ func renderFileEditEvent(w io.Writer, ev hydrion.InspectedEvent) {
 	}
 	fe := ev.FileEdit
 	fmt.Fprintf(w, "[turn %d step %03d] file_edit path=%s edits=%d bytes=%d",
-		fe.Turn, fe.Step, firstNonEmpty(scrub.ScrubText(fe.Path), "-"), fe.EditsApplied, fe.BytesWritten)
+		fe.Turn, fe.Step, firstNonEmpty(hydrion.ScrubText(fe.Path), "-"), fe.EditsApplied, fe.BytesWritten)
 	if fe.ToolUseID != "" {
-		fmt.Fprintf(w, " tool_use_id=%s", scrub.ScrubText(fe.ToolUseID))
+		fmt.Fprintf(w, " tool_use_id=%s", hydrion.ScrubText(fe.ToolUseID))
 	}
 	fmt.Fprintln(w)
 }
@@ -400,13 +400,13 @@ func renderHostCallEvent(w io.Writer, ev hydrion.InspectedEvent) {
 	fmt.Fprintf(w, "  ↳ [host] %s (%s/%s) ok=%t %dms",
 		hc.Capability, hc.Risk, firstNonEmpty(hc.Approval, "-"), hc.OK, hc.DurationMS)
 	if args := strings.TrimSpace(string(hc.Args)); args != "" {
-		fmt.Fprintf(w, " args=%s", scrub.ScrubText(args))
+		fmt.Fprintf(w, " args=%s", hydrion.ScrubText(args))
 	}
 	if hc.ResultPreview != "" {
-		fmt.Fprintf(w, " result=%s", scrub.ScrubText(hc.ResultPreview))
+		fmt.Fprintf(w, " result=%s", hydrion.ScrubText(hc.ResultPreview))
 	}
 	if hc.Error != "" {
-		fmt.Fprintf(w, " err=%s", scrub.ScrubText(hc.Error))
+		fmt.Fprintf(w, " err=%s", hydrion.ScrubText(hc.Error))
 	}
 	fmt.Fprintln(w)
 }
@@ -419,7 +419,7 @@ func renderTurnSummaryEvent(w io.Writer, ev hydrion.InspectedEvent) {
 			u.InputTokens, u.CacheReadTokens, u.CacheWriteTokens, u.OutputTokens, u.CacheHitRatio()*100)
 	}
 	if ev.Error != "" {
-		fmt.Fprintf(w, " err=%s", scrub.ScrubText(ev.Error))
+		fmt.Fprintf(w, " err=%s", hydrion.ScrubText(ev.Error))
 	}
 	fmt.Fprintln(w)
 }

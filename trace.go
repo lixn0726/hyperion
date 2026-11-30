@@ -27,6 +27,9 @@ type SessionMeta struct {
 	WorkDir         string      `json:"work_dir"`
 	GitHead         string      `json:"git_head,omitempty"`
 	Sandbox         SandboxSpec `json:"sandbox"`
+	ParentSessionID string      `json:"parent_session_id,omitempty"`
+	ForkedFromSeq   int         `json:"forked_from_seq,omitempty"`
+	ForkedFromTurn  int         `json:"forked_from_turn,omitempty"`
 }
 
 // CompactionRecord captures a context compaction checkpoint persisted to trace.jsonl.

@@ -97,10 +97,50 @@ func (s *Session) executeInterceptedToolCall(
 	turn int,
 	call model.Block,
 	onEvent func(Event),
-) (model.Block, error) {
+) (finalBlk model.Block, execErr error) {
 	origID := call.ID
+	toolName := call.Name
 	workingCall := cloneBlock(call)
 	candidateStep := s.StepCount() + 1
+	startedAt := s.now()
+	turnID := formatTurnID(turn)
+
+	s.emitEvent(onEvent, Event{
+		Kind:       EventToolStart,
+		Turn:       turn,
+		TurnID:     turnID,
+		Step:       candidateStep,
+		ToolCallID: origID,
+		ToolName:   toolName,
+		ToolInput:  scrubToolInputJSON(call.Input),
+	})
+
+	observedStep := candidateStep
+	defer func() {
+		durationMS := max(int64(0), s.now().Sub(startedAt).Milliseconds())
+		var (
+			toolOutput string
+			toolError  bool
+		)
+		if execErr != nil {
+			toolOutput = scrub.ScrubText(formatAbortedToolMsg(toolName, execErr))
+			toolError = true
+		} else {
+			toolOutput = finalBlk.Text
+			toolError = finalBlk.IsError
+		}
+		s.emitEvent(onEvent, Event{
+			Kind:       EventToolEnd,
+			Turn:       turn,
+			TurnID:     turnID,
+			Step:       observedStep,
+			ToolCallID: origID,
+			ToolName:   toolName,
+			ToolOutput: toolOutput,
+			ToolError:  toolError,
+			DurationMS: durationMS,
+		})
+	}()
 
 	shortCircuit, hookErr := s.extensions.BeforeToolCall(ctx, turn, candidateStep, &workingCall)
 	workingCall.ID = origID
@@ -123,9 +163,10 @@ func (s *Session) executeInterceptedToolCall(
 
 	blk, err := s.executeToolCall(ctx, turn, workingCall, onEvent)
 	if err != nil {
+		observedStep = max(candidateStep, s.StepCount())
 		return model.Block{}, err
 	}
-	observedStep := max(candidateStep, s.StepCount())
+	observedStep = max(candidateStep, s.StepCount())
 	blk = normalizeToolResultBlock(origID, blk)
 	s.extensions.AfterToolCall(ctx, turn, observedStep, workingCall, &blk)
 	return normalizeToolResultBlock(origID, blk), nil
@@ -187,10 +228,13 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 		return model.Block{}, err
 	}
 
+	turnID := formatTurnID(turn)
 	s.emitEvent(onEvent, Event{
 		Kind:       EventStepStart,
 		Turn:       turn,
+		TurnID:     turnID,
 		Step:       step,
+		ToolCallID: call.ID,
 		Intent:     args.Intent,
 		Code:       args.Code,
 		ScriptPath: scriptPath,
@@ -208,7 +252,7 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 	}
 	if s.bridge != nil {
 		token, revoke := s.bridge.IssueStepToken(turn, step)
-		unbind := s.bindBridgeStepCallbacks(turn, step, onEvent)
+		unbind := s.bindBridgeStepCallbacks(turn, step, call.ID, onEvent)
 		defer unbind()
 		defer revoke()
 		execReq.BridgeAddr = s.bridge.Addr()
@@ -222,11 +266,13 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 
 	res, err := s.sandbox.Exec(ctx, execReq, func(ch StreamChunk) {
 		s.emitEvent(onEvent, Event{
-			Kind:   EventStepChunk,
-			Turn:   turn,
-			Step:   step,
-			Stream: ch.Stream,
-			Text:   ch.Text,
+			Kind:       EventStepChunk,
+			Turn:       turn,
+			TurnID:     turnID,
+			Step:       step,
+			ToolCallID: call.ID,
+			Stream:     ch.Stream,
+			Text:       ch.Text,
 		})
 	})
 	if err != nil {
@@ -255,7 +301,9 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 	s.emitEvent(onEvent, Event{
 		Kind:       EventStepEnd,
 		Turn:       turn,
+		TurnID:     turnID,
 		Step:       step,
+		ToolCallID: call.ID,
 		Intent:     args.Intent,
 		ScriptPath: scriptPath,
 		Result:     &resCopy,
@@ -291,7 +339,7 @@ func (s *Session) executeEditFileCall(ctx context.Context, turn int, call model.
 		execErr error
 	)
 	if s.bridge != nil {
-		unbind := s.bindBridgeStepCallbacks(turn, step, onEvent)
+		unbind := s.bindBridgeStepCallbacks(turn, step, call.ID, onEvent)
 		defer unbind()
 		rawResult, authErr := s.bridge.RunAuthorizedTool(ctx, turn, step, "workspace.edit_file", RiskMutating, call.Input, func(context.Context) (any, error) {
 			return ApplyAtomicFileEdits(s.cfg.WorkDir, args.Path, args.Edits)
@@ -387,23 +435,41 @@ func availableToolNames(defs []model.ToolDef) []string {
 	return names
 }
 
-func (s *Session) bindBridgeStepCallbacks(turn, step int, onEvent func(Event)) func() {
+func (s *Session) bindBridgeStepCallbacks(turn, step int, toolCallID string, onEvent func(Event)) func() {
 	if s.bridge == nil {
 		return func() {}
 	}
+	turnID := formatTurnID(turn)
 	s.bridge.SetOnCall(func(rec HostCallRecord) {
 		_ = s.trace.RecordHostCall(rec)
 		recCopy := rec
 		s.emitEvent(onEvent, Event{
-			Kind:     EventHostCall,
-			Turn:     turn,
-			Step:     step,
-			HostCall: &recCopy,
+			Kind:       EventHostCall,
+			Turn:       turn,
+			TurnID:     turnID,
+			Step:       step,
+			ToolCallID: toolCallID,
+			HostCall:   &recCopy,
 		})
 	})
 	return func() {
 		s.bridge.SetOnCall(nil)
 	}
+}
+
+func scrubToolInputJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+	scrubbed := []byte(scrub.ScrubText(string(raw)))
+	if json.Valid(scrubbed) {
+		return scrubbed
+	}
+	encoded, err := json.Marshal(string(scrubbed))
+	if err != nil {
+		return nil
+	}
+	return encoded
 }
 
 func formatAppliedEditResult(applied AppliedFileEdit) string {

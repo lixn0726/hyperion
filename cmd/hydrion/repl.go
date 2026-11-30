@@ -1,5 +1,5 @@
 // repl.go implements the interactive hydrion REPL, table-dispatched slash commands,
-// shared stdin reader, and streaming turn progress renderer.
+// shared stdin reader, and streaming turn progress renderer over hydrion/sdk.
 package main
 
 import (
@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"hydrion"
-	"hydrion/internal/scrub"
 	"hydrion/model"
+	"hydrion/sdk"
 )
 
 type turnRenderState struct {
@@ -53,106 +53,60 @@ var replSlashCommands = map[string]replCommandAction{
 	"/exit":     runQuitSlashCmd,
 }
 
-func runAgentSession(opts options) error {
-	client, err := buildClient(opts)
-	if err != nil {
-		return err
-	}
-	mcpConfigs, err := loadMCPServerConfigs(opts.mcpConfig, opts.mcpSpecs)
-	if err != nil {
-		return err
-	}
-	mcpClients, err := connectMCPClients(mcpConfigs)
-	if err != nil {
-		return err
-	}
-	defer closeMCPClients(mcpClients)
-
-	var lines <-chan stdinLine
-	if opts.prompt == "" {
+func runInteractiveOrPrintMode(opts options, mode string) error {
+	var (
+		prompt string
+		lines  <-chan stdinLine
+		err    error
+	)
+	if mode == modePrint {
+		prompt, err = resolveSingleShotPrompt(opts.prompt, os.Stdin, modePrint)
+		if err != nil {
+			return err
+		}
+	} else {
 		// Create a single stdin reader shared by both the REPL loop and approval prompts.
 		lines = startStdinReader(os.Stdin)
 	}
 
-	caps := collectCapabilities(opts, mcpClients)
-	var bridge *hydrion.HostBridge
-	if len(caps) > 0 {
-		approver := newTerminalApprover(opts.autoApprove, lines, os.Stdin, os.Stderr)
-		bridge, err = hydrion.NewHostBridge(caps, approver)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = bridge.Close(context.Background()) }()
-	}
-
-	sandbox, err := hydrion.NewLocalBunSandboxWithOptions(hydrion.LocalBunOptions{
-		ReadOnly: opts.readOnly,
-	})
+	approver := newTerminalApprover(opts.autoApprove, lines, os.Stdin, os.Stderr)
+	rt, err := sdk.NewRuntime(context.Background(), opts.sdkOptions(approver, false)...)
 	if err != nil {
 		return err
 	}
-	return launchSessionRuntime(opts, client, sandbox, bridge, len(caps), lines)
-}
+	defer func() { _ = rt.Close(context.Background()) }()
 
-func launchSessionRuntime(
-	opts options,
-	client model.Client,
-	sandbox hydrion.Sandbox,
-	bridge *hydrion.HostBridge,
-	capCount int,
-	lines <-chan stdinLine,
-) error {
-	sess, err := openConfiguredSession(opts, client, sandbox, bridge)
-	if err != nil {
-		_ = sandbox.Close(context.Background())
-		return err
-	}
-	defer func() { _ = sess.Close(context.Background()) }()
+	printDiagnostics(os.Stderr, rt.Diagnostics())
 
-	printSessionHeader(opts, sandbox.Spec(), sess, capCount)
-	if opts.resumeSessionID != "" {
+	sess := rt.Session()
+	st := sess.State()
+	printSessionHeader(st)
+	if opts.continueLast || strings.TrimSpace(opts.resume) != "" {
 		fmt.Fprintf(os.Stderr, "[resumed] session=%s turns=%d steps=%d messages=%d\n",
-			sess.SessionID(), sess.TurnCount(), sess.StepCount(), sess.MessageCount())
+			st.SessionID, st.Turns, st.Steps, st.Messages)
 	}
-	if opts.prompt != "" {
+
+	if mode == modePrint {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		return executeTurn(ctx, sess, opts.prompt)
+		go func() {
+			<-ctx.Done()
+			_ = sess.Abort()
+		}()
+		return executeTurn(ctx, sess.Core(), prompt)
 	}
-	return runREPL(sess, opts.baseTraceDir, lines)
+	return runREPL(sess.Core(), rt.Services().SessionManager.BaseTraceDir(), lines)
 }
 
-func openConfiguredSession(opts options, client model.Client, sandbox hydrion.Sandbox, bridge *hydrion.HostBridge) (*hydrion.Session, error) {
-	traceDir := opts.traceDir
-	if opts.resumeSessionID == "" && !opts.traceDirSet && strings.TrimSpace(opts.baseTraceDir) != "" {
-		traceDir = hydrion.WorkspaceTraceDir(opts.baseTraceDir, opts.cwd)
-	}
-	cfg := hydrion.Config{
-		Model:                opts.effectiveModel(),
-		WorkDir:              opts.cwd,
-		TraceDir:             traceDir,
-		MaxSteps:             opts.maxSteps,
-		ReasoningEffort:      opts.reasoningEffort,
-		DumpLLMRequests:      opts.dumpLLMRequests,
-		ReadOnly:             opts.readOnly,
-		SynthesizeOnMaxSteps: true,
-		Bridge:               bridge,
-	}
-	if opts.resumeSessionID != "" {
-		return hydrion.ResumeSession(client, sandbox, cfg, opts.resumeSessionID)
-	}
-	return hydrion.NewSession(client, sandbox, cfg)
-}
-
-func printSessionHeader(opts options, spec hydrion.SandboxSpec, sess *hydrion.Session, capCount int) {
+func printSessionHeader(st sdk.SessionState) {
 	hostCaps := "none"
-	if capCount > 0 {
-		hostCaps = fmt.Sprintf("%d", capCount)
+	if st.HostCapCount > 0 {
+		hostCaps = fmt.Sprintf("%d", st.HostCapCount)
 	}
 	fmt.Fprintf(os.Stderr, "[session] provider=%s model=%s sandbox=%s (%s) host_caps=%s\n",
-		opts.provider, opts.model, spec.Name, spec.RuntimeInfo, hostCaps)
-	if dir := sess.TraceDir(); dir != "" {
-		fmt.Fprintf(os.Stderr, "[trace] %s\n", dir)
+		st.Provider, st.Model, st.Sandbox.Name, st.Sandbox.RuntimeInfo, hostCaps)
+	if st.TraceDir != "" {
+		fmt.Fprintf(os.Stderr, "[trace] %s\n", st.TraceDir)
 	} else {
 		fmt.Fprintln(os.Stderr, "[trace] disabled")
 	}
@@ -222,12 +176,12 @@ func renderTextDelta(out io.Writer, state *turnRenderState, text string) {
 
 func renderStepStart(errOut io.Writer, ev hydrion.Event) {
 	script := firstNonEmpty(ev.ScriptPath, "inline")
-	fmt.Fprintf(errOut, "\n[step %03d] %s (%s)\n", ev.Step, scrub.ScrubText(ev.Intent), script)
+	fmt.Fprintf(errOut, "\n[step %03d] %s (%s)\n", ev.Step, hydrion.ScrubText(ev.Intent), script)
 	if strings.TrimSpace(ev.Code) == "" {
 		return
 	}
 	fmt.Fprintln(errOut, "--- code ---")
-	fmt.Fprintln(errOut, strings.TrimRight(scrub.ScrubText(ev.Code), "\n"))
+	fmt.Fprintln(errOut, strings.TrimRight(hydrion.ScrubText(ev.Code), "\n"))
 	fmt.Fprintln(errOut, "--- output ---")
 }
 
@@ -238,7 +192,7 @@ func renderLiveHostCall(errOut io.Writer, hc *hydrion.HostCallRecord) {
 	approvalLabel := firstNonEmpty(hc.Approval, string(hc.Risk))
 	if hc.Error != "" {
 		fmt.Fprintf(errOut, "\n  ↳ [host] %s (%s) ok=%t %dms err=%s\n",
-			hc.Capability, approvalLabel, hc.OK, hc.DurationMS, scrub.ScrubText(hc.Error))
+			hc.Capability, approvalLabel, hc.OK, hc.DurationMS, hydrion.ScrubText(hc.Error))
 		return
 	}
 	fmt.Fprintf(errOut, "\n  ↳ [host] %s (%s) ok=%t %dms\n",
@@ -303,7 +257,7 @@ func dispatchREPLLine(line string, sess *hydrion.Session, traceDir string, sigCh
 		return quit
 	}
 	if err := runInteractiveTurn(sess, line, sigCh); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s\n", scrub.ScrubText(err.Error()))
+		fmt.Fprintf(os.Stderr, "error: %s\n", hydrion.ScrubText(err.Error()))
 	}
 	return false
 }
@@ -381,7 +335,7 @@ func runSessionsSlashCmd(req replCommandContext) (bool, bool) {
 		filterDir = ""
 	}
 	if err := printSavedSessionsWithScope(os.Stderr, req.traceDir, filterDir, includeAll); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s\n", scrub.ScrubText(err.Error()))
+		fmt.Fprintf(os.Stderr, "error: %s\n", hydrion.ScrubText(err.Error()))
 	}
 	return true, false
 }
@@ -405,7 +359,7 @@ func runInspectSlashCmd(req replCommandContext) (bool, bool) {
 	}
 	showFull := len(req.fields) == 2 && req.fields[1] == "full"
 	if err := printSessionInspection(os.Stderr, filepath.Dir(sessTraceDir), req.sess.SessionID(), showFull); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s\n", scrub.ScrubText(err.Error()))
+		fmt.Fprintf(os.Stderr, "error: %s\n", hydrion.ScrubText(err.Error()))
 	}
 	return true, false
 }
@@ -424,7 +378,7 @@ func runSteerSlashCmd(req replCommandContext) (bool, bool) {
 	}
 	msg := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.rawLine), "/steer"))
 	if err := req.sess.Steer(msg); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s\n", scrub.ScrubText(err.Error()))
+		fmt.Fprintf(os.Stderr, "error: %s\n", hydrion.ScrubText(err.Error()))
 		return true, false
 	}
 	fmt.Fprintf(os.Stderr, "[steer] queued (%d pending)\n", req.sess.PendingSteering())
@@ -459,6 +413,7 @@ func runInteractiveTurn(sess *hydrion.Session, prompt string, sigCh <-chan os.Si
 	case err := <-done:
 		return finalizeInteractiveTurn(err)
 	case <-sigCh:
+		_ = sess.Abort()
 		cancel()
 		return finalizeInteractiveTurn(<-done)
 	}

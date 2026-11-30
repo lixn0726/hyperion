@@ -2,6 +2,7 @@ package hydrion
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -79,6 +80,20 @@ func (q *turnQueue) pendingFollowUp() int {
 	return len(q.followUp)
 }
 
+func (q *turnQueue) clear() (steering, followUp []string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.steering) > 0 {
+		steering = slices.Clone(q.steering)
+		q.steering = nil
+	}
+	if len(q.followUp) > 0 {
+		followUp = slices.Clone(q.followUp)
+		q.followUp = nil
+	}
+	return steering, followUp
+}
+
 // Steer queues a mid-turn course-correction message delivered inside the active
 // inner loop before the next model step (or before an idle turn concludes).
 func (s *Session) Steer(text string) error {
@@ -89,6 +104,15 @@ func (s *Session) Steer(text string) error {
 // settles with no remaining tool calls or steering messages.
 func (s *Session) FollowUp(text string) error {
 	return s.queue.enqueueFollowUp(text)
+}
+
+// ClearQueue atomically drains all queued steering and follow-up messages,
+// returning the cleared steering and follow-up slices in FIFO order.
+func (s *Session) ClearQueue() (steering, followUp []string) {
+	if s == nil {
+		return nil, nil
+	}
+	return s.queue.clear()
 }
 
 // PendingSteering returns the number of queued steering messages not yet consumed.

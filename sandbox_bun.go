@@ -53,7 +53,40 @@ type LocalBunSandbox struct {
 	closeErr   error
 }
 
-var _ Sandbox = (*LocalBunSandbox)(nil)
+var (
+	_ Sandbox          = (*LocalBunSandbox)(nil)
+	_ readOnlyEnforcer = (*LocalBunSandbox)(nil)
+	_ Sandbox          = (*readOnlyLocalBunSandbox)(nil)
+)
+
+type readOnlyLocalBunSandbox struct {
+	base *LocalBunSandbox
+	spec SandboxSpec
+}
+
+func (s *LocalBunSandbox) enforceReadOnly() Sandbox {
+	if s == nil || s.readOnly {
+		return s
+	}
+	spec := s.spec
+	spec.Filesystem = FilesystemWorkspaceRO
+	return &readOnlyLocalBunSandbox{
+		base: s,
+		spec: spec,
+	}
+}
+
+func (r *readOnlyLocalBunSandbox) Spec() SandboxSpec {
+	return r.spec
+}
+
+func (r *readOnlyLocalBunSandbox) Exec(ctx context.Context, req ExecRequest, onChunk func(StreamChunk)) (ExecResult, error) {
+	return r.base.execWithMode(ctx, req, onChunk, true)
+}
+
+func (r *readOnlyLocalBunSandbox) Close(ctx context.Context) error {
+	return r.base.closeWithSpec(ctx, r.spec)
+}
 
 // NewLocalBunSandbox locates and verifies the Bun binary and returns a read-write Sandbox.
 func NewLocalBunSandbox(bunBin string) (*LocalBunSandbox, error) {
@@ -100,6 +133,10 @@ func (s *LocalBunSandbox) OnClose(hook SandboxCloseHook) {
 
 // Exec runs req in a Bun child process with sanitized env, streamed output, and process-group timeouts.
 func (s *LocalBunSandbox) Exec(ctx context.Context, req ExecRequest, onChunk func(StreamChunk)) (ExecResult, error) {
+	return s.execWithMode(ctx, req, onChunk, s.readOnly)
+}
+
+func (s *LocalBunSandbox) execWithMode(ctx context.Context, req ExecRequest, onChunk func(StreamChunk), readOnly bool) (ExecResult, error) {
 	if s.isClosed() {
 		return ExecResult{}, ErrSandboxClosed
 	}
@@ -127,7 +164,7 @@ func (s *LocalBunSandbox) Exec(ctx context.Context, req ExecRequest, onChunk fun
 		}
 		bunArgs = []string{"run", "--preload", preludePath, scriptPath}
 	}
-	cmd, err := s.buildExecCommand(req, bunArgs)
+	cmd, err := s.buildExecCommand(req, bunArgs, readOnly)
 	if err != nil {
 		return ExecResult{}, err
 	}
@@ -182,8 +219,12 @@ func (s *LocalBunSandbox) Exec(ctx context.Context, req ExecRequest, onChunk fun
 // Close runs registered close hooks in registration order and removes any
 // materialized prelude directory. Close is idempotent.
 func (s *LocalBunSandbox) Close(ctx context.Context) error {
+	return s.closeWithSpec(ctx, s.spec)
+}
+
+func (s *LocalBunSandbox) closeWithSpec(ctx context.Context, spec SandboxSpec) error {
 	s.closeOnce.Do(func() {
-		hookErr := s.closeHooks.run(ctx, SandboxCloseEvent{Spec: s.spec})
+		hookErr := s.closeHooks.run(ctx, SandboxCloseEvent{Spec: spec})
 
 		s.mu.Lock()
 		s.closed = true
@@ -433,8 +474,8 @@ func extractExitCode(waitErr error) (int, error) {
 	return 0, waitErr
 }
 
-func (s *LocalBunSandbox) buildExecCommand(req ExecRequest, bunArgs []string) (*exec.Cmd, error) {
-	if !s.readOnly || strings.TrimSpace(req.WorkDir) == "" || !hasDarwinSeatbelt() {
+func (s *LocalBunSandbox) buildExecCommand(req ExecRequest, bunArgs []string, readOnly bool) (*exec.Cmd, error) {
+	if !readOnly || strings.TrimSpace(req.WorkDir) == "" || !hasDarwinSeatbelt() {
 		return exec.Command(s.bunBin, bunArgs...), nil
 	}
 	profile, err := buildReadOnlySeatbeltProfile(req.WorkDir, req.ScriptPath)

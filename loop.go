@@ -6,11 +6,14 @@ package hydrion
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
 
+	"hydrion/internal/scrub"
 	"hydrion/model"
 )
 
@@ -22,6 +25,15 @@ const (
 
 // ErrMaxStepsReached indicates a turn hit Config.MaxSteps before the model produced a final reply.
 var ErrMaxStepsReached = errors.New("hydrion: max steps reached")
+
+// TurnOutcome classifies the terminal settlement status of a RunTurn invocation.
+type TurnOutcome string
+
+const (
+	TurnCompleted TurnOutcome = "completed"
+	TurnFailed    TurnOutcome = "failed"
+	TurnCanceled  TurnOutcome = "canceled"
+)
 
 // EventKind classifies live progress events emitted during Session.RunTurn.
 type EventKind string
@@ -37,13 +49,19 @@ const (
 	EventFollowUp      EventKind = "follow_up"
 	EventCompaction    EventKind = "compaction"
 	EventUsage         EventKind = "usage"
+	EventTurnStart     EventKind = "turn_start"
+	EventTurnEnd       EventKind = "turn_end"
+	EventToolStart     EventKind = "tool_start"
+	EventToolEnd       EventKind = "tool_end"
 )
 
 // Event delivers real-time streaming updates from Session.RunTurn to callers and registered EventSinks.
 type Event struct {
 	Kind       EventKind
 	Turn       int
+	TurnID     string
 	Step       int
+	Prompt     string
 	Text       string
 	Intent     string
 	Code       string
@@ -54,14 +72,26 @@ type Event struct {
 	Compaction *CompactionResult
 	TurnUsage  model.Usage
 	TotalUsage model.Usage
+	ToolCallID string
+	ToolName   string
+	ToolInput  json.RawMessage
+	ToolOutput string
+	ToolError  bool
+	DurationMS int64
+	Outcome    TurnOutcome
+	StopReason string
+	Reply      string
+	Error      string
 }
 
 // TurnResult summarizes one completed (or step-capped) RunTurn invocation.
 type TurnResult struct {
 	Turn       int
+	TurnID     string
 	Steps      int
 	Reply      string
 	StopReason string
+	Outcome    TurnOutcome
 	Usage      model.Usage
 }
 
@@ -95,6 +125,9 @@ func (s *Session) AddEventSink(sink func(Event)) func() {
 }
 
 func (s *Session) emitEvent(onEvent func(Event), ev Event) {
+	if ev.TurnID == "" && ev.Turn > 0 {
+		ev.TurnID = formatTurnID(ev.Turn)
+	}
 	if onEvent != nil {
 		onEvent(ev)
 	}
@@ -109,6 +142,23 @@ func (s *Session) emitEvent(onEvent func(Event), ev Event) {
 	}
 }
 
+func formatTurnID(turn int) string {
+	if turn <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("t%d", turn)
+}
+
+func classifyTurnOutcome(ctx context.Context, err error) TurnOutcome {
+	if err == nil {
+		return TurnCompleted
+	}
+	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+		return TurnCanceled
+	}
+	return TurnFailed
+}
+
 // RunTurn appends userPrompt and runs the dual-loop runtime until no tool calls,
 // steering messages, or queued follow-up prompts remain.
 func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(Event)) (res TurnResult, turnErr error) {
@@ -117,13 +167,16 @@ func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(E
 		return TurnResult{}, err
 	}
 	defer release()
+	opCtx, endCancel := s.beginCancelable(ctx)
+	defer endCancel()
+
 	if strings.TrimSpace(userPrompt) == "" {
 		return TurnResult{}, errors.New("hydrion: user prompt is empty")
 	}
 
 	candidateTurn := s.TurnCount() + 1
 	effectivePrompt := userPrompt
-	if err := s.extensions.BeforeTurn(ctx, candidateTurn, &effectivePrompt); err != nil {
+	if err := s.extensions.BeforeTurn(opCtx, candidateTurn, &effectivePrompt); err != nil {
 		return TurnResult{}, err
 	}
 	if strings.TrimSpace(effectivePrompt) == "" {
@@ -131,16 +184,46 @@ func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(E
 	}
 
 	turn := s.incrementTurn()
+	turnID := formatTurnID(turn)
+	s.setActiveTurnID(turnID)
+
 	defer func() {
+		if res.Turn == 0 {
+			res.Turn = turn
+		}
+		res.TurnID = turnID
+		res.Outcome = classifyTurnOutcome(opCtx, turnErr)
 		s.extensions.AfterTurn(ctx, res, turnErr)
+		var errText string
+		if turnErr != nil {
+			errText = scrub.ScrubText(turnErr.Error())
+		}
+		s.emitEvent(onEvent, Event{
+			Kind:       EventTurnEnd,
+			Turn:       turn,
+			TurnID:     turnID,
+			Step:       res.Steps,
+			Outcome:    res.Outcome,
+			StopReason: res.StopReason,
+			Reply:      res.Reply,
+			Error:      errText,
+			TurnUsage:  res.Usage,
+			TotalUsage: s.TotalUsage(),
+		})
 	}()
+
+	s.emitEvent(onEvent, Event{
+		Kind:   EventTurnStart,
+		Turn:   turn,
+		TurnID: turnID,
+		Prompt: effectivePrompt,
+	})
 
 	wireContent := effectivePrompt
 	// Inject workspace metadata only once before any conversation or compaction baseline exists
 	// so retain-none compaction never re-injects <session_env> onto later turns.
 	if s.shouldInjectSessionEnv() {
-		envSections := s.extensions.SessionEnvSections(s.cfg.WorkDir)
-		wireContent = BuildSessionEnvBlockWithSections(s.cfg.WorkDir, s.sandbox.Spec(), envSections...) + "\n\n" + effectivePrompt
+		wireContent = s.EffectiveSessionEnv() + "\n\n" + effectivePrompt
 	}
 
 	rollbackCheckpoint := s.messageSliceLen()
@@ -150,10 +233,17 @@ func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(E
 	turnSteps := 0
 
 	for {
-		reply, stopReason, innerErr := s.runInnerLoop(ctx, turn, &turnSteps, &turnUsage, rollbackCheckpoint, onEvent)
+		reply, stopReason, innerErr := s.runInnerLoop(opCtx, turn, &turnSteps, &turnUsage, rollbackCheckpoint, onEvent)
 		if innerErr != nil {
 			_ = s.trace.RecordTurnSummary(turn, turnSteps, turnUsage, stopReason, innerErr.Error())
-			return TurnResult{Turn: turn, Steps: turnSteps, Usage: turnUsage}, innerErr
+			return TurnResult{
+				Turn:       turn,
+				TurnID:     turnID,
+				Steps:      turnSteps,
+				StopReason: stopReason,
+				Outcome:    classifyTurnOutcome(opCtx, innerErr),
+				Usage:      turnUsage,
+			}, innerErr
 		}
 
 		nextPrompt, ok := s.queue.dequeueFollowUp()
@@ -161,17 +251,20 @@ func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(E
 			_ = s.trace.RecordTurnSummary(turn, turnSteps, turnUsage, stopReason, "")
 			return TurnResult{
 				Turn:       turn,
+				TurnID:     turnID,
 				Steps:      turnSteps,
 				Reply:      reply,
 				StopReason: stopReason,
+				Outcome:    TurnCompleted,
 				Usage:      turnUsage,
 			}, nil
 		}
 
 		s.emitEvent(onEvent, Event{
-			Kind: EventFollowUp,
-			Turn: turn,
-			Text: nextPrompt,
+			Kind:   EventFollowUp,
+			Turn:   turn,
+			TurnID: turnID,
+			Text:   nextPrompt,
 		})
 		rollbackCheckpoint = s.messageSliceLen()
 		s.appendUserText(turn, nextPrompt, nextPrompt)

@@ -9,18 +9,21 @@ import (
 	"sync"
 
 	"hydrion"
-	"hydrion/internal/scrub"
+	"hydrion/sdk"
 )
 
+const nonTTYApprovalDenyReason = "mutating capability requires interactive terminal approval or -auto-approve"
+
 // newTerminalApprover returns an Approver for mutating host capabilities.
-// In REPL mode (lines != nil), prompts read from the shared stdin channel so
-// they never race with the REPL loop. In single-shot mode (lines == nil),
-// non-TTY inputs fail closed unless autoApprove is enabled.
+// Auto-approve and non-TTY single-shot branches delegate directly to sdk.ApproveAll
+// and sdk.DenyAll. In REPL mode (lines != nil), prompts read from the shared stdin
+// channel so they never race with the REPL loop.
 func newTerminalApprover(autoApprove bool, lines <-chan stdinLine, in *os.File, errOut io.Writer) hydrion.Approver {
 	if autoApprove {
-		return func(context.Context, hydrion.ApprovalRequest) (bool, string) {
-			return true, ""
-		}
+		return sdk.ApproveAll()
+	}
+	if lines == nil && !isInteractiveTerminal(in) {
+		return sdk.DenyAll(nonTTYApprovalDenyReason)
 	}
 	if errOut == nil {
 		errOut = io.Discard
@@ -51,10 +54,6 @@ func newTerminalApprover(autoApprove bool, lines <-chan stdinLine, in *os.File, 
 			}
 		}
 
-		if !isInteractiveTerminal(in) {
-			return false, "mutating capability requires interactive terminal approval or -auto-approve"
-		}
-
 		writeApprovalPrompt(errOut, req)
 		readCh := make(chan stdinLine, 1)
 		go func() {
@@ -80,7 +79,7 @@ func writeApprovalPrompt(w io.Writer, req hydrion.ApprovalRequest) {
 		args = "{}"
 	}
 	fmt.Fprintf(w, "\n[approve] %s (%s)\n  args: %s\nAllow? [y/N]: ",
-		req.Capability, req.Risk, scrub.ScrubText(args))
+		req.Capability, req.Risk, hydrion.ScrubText(args))
 }
 
 func isApprovalYes(answer string) bool {

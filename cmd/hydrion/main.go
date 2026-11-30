@@ -1,5 +1,5 @@
-// Command hydrion runs an interactive or single-shot CLI for the code-first
-// agent harness backed by a local Bun TypeScript sandbox.
+// Command hydrion runs an interactive REPL, single-shot print mode, JSONL event
+// stream (-mode json), or bidirectional JSONL RPC server (-mode rpc) over hydrion/sdk.
 package main
 
 import (
@@ -8,28 +8,27 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
-	"time"
+	"syscall"
 
 	"hydrion"
-	"hydrion/internal/scrub"
-	"hydrion/model"
+	"hydrion/rpc"
+	"hydrion/sdk"
 )
 
 const (
-	providerAnthropic         = "anthropic"
-	providerAnthropicMessages = "anthropic-messages"
-	providerOpenAI            = "openai"
-	providerOpenAICompletions = "openai-completions"
-	providerOpenAIResponses   = "openai-responses"
-	providerCodex             = "codex"
-	defaultAnthropicModel     = "claude-sonnet-4-5"
-	defaultOpenAIModel        = "gpt-4o"
-	defaultMaxSteps           = 20
-	maxScannerTokenBytes      = 1024 * 1024
-	defaultMCPConnectTimeout  = 15 * time.Second
+	defaultMaxSteps      = 20
+	maxScannerTokenBytes = 1024 * 1024
+
+	modeAuto  = ""
+	modeREPL  = "repl"
+	modePrint = "print"
+	modeJSON  = "json"
+	modeRPC   = "rpc"
 )
 
 type repeatableArgs []string
@@ -42,24 +41,19 @@ func (s *repeatableArgs) Set(val string) error {
 }
 
 type options struct {
-	provider, model, requestModel, reasoningEffort string
-	baseURL, apiKey, cwd, traceDir, baseTraceDir   string
-	prompt, inspect, replay, mcpConfig, resume     string
-	resumeSessionID                                string
-	headers                                        map[string]string
-	mcpSpecs                                       repeatableArgs
-	extraArgs                                      []string
-	maxSteps                                       int
-	providerSet, modelSet, baseURLSet, apiKeySet   bool
-	cwdSet, traceDirSet, readOnlySet               bool
-	listModels, listSessions, allSessions          bool
-	dumpLLMRequests, inspectFull, readOnly         bool
-	autoApprove, workspaceCaps, noWorkspaceCaps    bool
-	continueLast                                   bool
-}
-
-func (o options) effectiveModel() string {
-	return cmp.Or(strings.TrimSpace(o.requestModel), o.model)
+	mode, provider, model, reasoningEffort            string
+	baseURL, apiKey, cwd, traceDir, baseTraceDir      string
+	prompt, inspect, replay, mcpConfig, resume        string
+	mcpSpecs                                          repeatableArgs
+	extraArgs                                         []string
+	maxSteps                                          int
+	providerSet, modelSet, reasoningEffortSet         bool
+	baseURLSet, apiKeySet, cwdSet, traceDirSet        bool
+	readOnlySet, dumpLLMRequestsSet, workspaceCapsSet bool
+	listModels, listSessions, allSessions             bool
+	dumpLLMRequests, inspectFull, readOnly            bool
+	autoApprove, workspaceCaps, noWorkspaceCaps       bool
+	continueLast                                      bool
 }
 
 func (o options) sessionScopeWorkDir() string {
@@ -69,9 +63,85 @@ func (o options) sessionScopeWorkDir() string {
 	return strings.TrimSpace(o.cwd)
 }
 
+func (o options) effectiveMode() string {
+	if o.mode != modeAuto {
+		return o.mode
+	}
+	if strings.TrimSpace(o.prompt) != "" {
+		return modePrint
+	}
+	return modeREPL
+}
+
+func (o options) effectiveWorkspaceCaps() bool {
+	return o.workspaceCaps && !o.noWorkspaceCaps
+}
+
+func (o options) sdkOptions(approver hydrion.Approver, requireApprovalForEdits bool) []sdk.Option {
+	var opts []sdk.Option
+
+	if o.cwdSet {
+		opts = append(opts, sdk.WithWorkDir(o.cwd))
+	}
+	if o.traceDirSet {
+		opts = append(opts, sdk.WithTraceDir(o.traceDir))
+	} else if strings.TrimSpace(o.baseTraceDir) != "" {
+		opts = append(opts, sdk.WithSessionManager(sdk.NewSessionManager(o.baseTraceDir)))
+	}
+
+	if o.continueLast {
+		opts = append(opts, sdk.WithContinueRecent(o.allSessions))
+	} else if strings.TrimSpace(o.resume) != "" {
+		opts = append(opts, sdk.WithResume(o.resume, o.allSessions))
+	}
+
+	if o.providerSet || strings.TrimSpace(o.provider) != "" {
+		opts = append(opts, sdk.WithProvider(o.provider))
+	}
+	if o.modelSet {
+		opts = append(opts, sdk.WithModel(o.model))
+	}
+	if o.reasoningEffortSet || strings.TrimSpace(o.reasoningEffort) != "" {
+		opts = append(opts, sdk.WithReasoningEffort(o.reasoningEffort))
+	}
+	if o.baseURLSet || strings.TrimSpace(o.baseURL) != "" {
+		opts = append(opts, sdk.WithBaseURL(o.baseURL))
+	}
+	if o.apiKeySet || strings.TrimSpace(o.apiKey) != "" {
+		opts = append(opts, sdk.WithAPIKey(o.apiKey))
+	}
+	if o.maxSteps > 0 {
+		opts = append(opts, sdk.WithMaxSteps(o.maxSteps))
+	}
+	if o.dumpLLMRequestsSet || o.dumpLLMRequests {
+		opts = append(opts, sdk.WithDumpLLMRequests(o.dumpLLMRequests))
+	}
+	if o.readOnlySet || o.readOnly {
+		opts = append(opts, sdk.WithReadOnly(o.readOnly))
+	}
+	if o.noWorkspaceCaps {
+		opts = append(opts, sdk.WithWorkspaceCaps(false))
+	} else if o.workspaceCapsSet || o.workspaceCaps {
+		opts = append(opts, sdk.WithWorkspaceCaps(o.workspaceCaps))
+	}
+	if strings.TrimSpace(o.mcpConfig) != "" {
+		opts = append(opts, sdk.WithMCPConfigFile(o.mcpConfig))
+	}
+	if len(o.mcpSpecs) > 0 {
+		opts = append(opts, sdk.WithMCPFlagSpecs(o.mcpSpecs...))
+	}
+	if requireApprovalForEdits {
+		opts = append(opts, sdk.WithApprovalForEdits(true))
+	}
+	if approver != nil {
+		opts = append(opts, sdk.WithApprover(approver))
+	}
+	return opts
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s\n", scrub.ScrubText(err.Error()))
+		fmt.Fprintf(os.Stderr, "error: %s\n", hydrion.ScrubText(err.Error()))
 		os.Exit(1)
 	}
 }
@@ -87,7 +157,20 @@ func run(args []string) error {
 	if done, cmdErr := runStandaloneQueryCommand(opts); done {
 		return cmdErr
 	}
-	return runAgentSession(opts)
+	return runByMode(opts)
+}
+
+func runByMode(opts options) error {
+	switch mode := opts.effectiveMode(); mode {
+	case modeJSON:
+		return runJSONMode(opts)
+	case modeRPC:
+		return runRPCMode(opts)
+	case modePrint, modeREPL:
+		return runInteractiveOrPrintMode(opts, mode)
+	default:
+		return fmt.Errorf("unsupported -mode %q (must be repl, print, json, or rpc)", mode)
+	}
 }
 
 func runStandaloneQueryCommand(opts options) (bool, error) {
@@ -95,7 +178,8 @@ func runStandaloneQueryCommand(opts options) (bool, error) {
 		return true, runReplayCommand(os.Stdout, opts)
 	}
 	if strings.TrimSpace(opts.inspect) != "" {
-		loc, err := hydrion.FindTraceLocation(opts.baseTraceDir, opts.sessionScopeWorkDir(), opts.inspect)
+		sm := sdk.NewSessionManager(opts.baseTraceDir)
+		loc, err := sm.Find(opts.sessionScopeWorkDir(), opts.inspect, opts.sessionScopeWorkDir() == "")
 		if err != nil {
 			return true, err
 		}
@@ -111,77 +195,138 @@ func runStandaloneQueryCommand(opts options) (bool, error) {
 	return false, nil
 }
 
-func loadMCPServerConfigs(mcpConfig string, mcpSpecs []string) ([]hydrion.MCPServerConfig, error) {
-	var configs []hydrion.MCPServerConfig
-	if path := strings.TrimSpace(mcpConfig); path != "" {
-		fileConfigs, err := hydrion.LoadMCPConfigFile(path)
-		if err != nil {
-			return nil, err
-		}
-		configs = append(configs, fileConfigs...)
+func runJSONMode(opts options) error {
+	guard, err := rpc.AcquireStdoutGuard()
+	if err != nil {
+		return err
 	}
-	for _, spec := range mcpSpecs {
-		cfg, err := hydrion.ParseMCPFlagSpec(spec)
-		if err != nil {
-			return nil, err
-		}
-		configs = append(configs, cfg)
+	defer func() { _ = guard.Close() }()
+
+	prompt, err := resolveSingleShotPrompt(opts.prompt, os.Stdin, modeJSON)
+	if err != nil {
+		return err
 	}
-	return configs, nil
+
+	approver := sdk.DenyAll("mutating capability requires -auto-approve in -mode json")
+	if opts.autoApprove {
+		approver = sdk.ApproveAll()
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	rt, err := sdk.NewRuntime(ctx, opts.sdkOptions(approver, false)...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rt.Close(context.Background()) }()
+
+	printDiagnostics(os.Stderr, rt.Diagnostics())
+
+	sess := rt.Session()
+	res, writeErr := rpc.WriteJSONMode(ctx, sess.Core(), rpc.JSONModeOptions{
+		Out:     guard.ProtocolWriter(),
+		Header:  buildSessionHeader(sess.State()),
+		Prompts: []string{prompt},
+	})
+	if writeErr != nil {
+		return writeErr
+	}
+	if res.ExitCode != 0 {
+		return errors.New("turn did not complete")
+	}
+	return nil
 }
 
-func connectMCPClients(configs []hydrion.MCPServerConfig) ([]*hydrion.MCPClient, error) {
-	clients := make([]*hydrion.MCPClient, 0, len(configs))
-	for _, cfg := range configs {
-		ctx, cancel := context.WithTimeout(context.Background(), defaultMCPConnectTimeout)
-		c, err := hydrion.ConnectMCPStdio(ctx, cfg)
-		cancel()
+func runRPCMode(opts options) error {
+	guard, err := rpc.AcquireStdoutGuard()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = guard.Close() }()
+
+	approvalBridge := rpc.NewApprovalBridge(rpc.ApprovalBridgeOptions{})
+	dialogBridge := rpc.NewDialogBridge(0)
+
+	approver := approvalBridge.Approver()
+	requireEditApproval := !opts.autoApprove
+	if opts.autoApprove {
+		approver = sdk.ApproveAll()
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	rt, err := sdk.NewRuntime(ctx, opts.sdkOptions(approver, requireEditApproval)...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rt.Close(context.Background()) }()
+
+	printDiagnostics(os.Stderr, rt.Diagnostics())
+
+	srv := rpc.NewServer(rpc.NewSDKBackend(rt), rpc.ServerOptions{
+		In:             os.Stdin,
+		Out:            guard.ProtocolWriter(),
+		ApprovalBridge: approvalBridge,
+		DialogBridge:   dialogBridge,
+	})
+	return srv.Serve(ctx)
+}
+
+func buildSessionHeader(st sdk.SessionState) rpc.SessionHeader {
+	return rpc.SessionHeader{
+		Type:            rpc.EventTypeSessionHeader,
+		ProtocolVersion: rpc.ProtocolVersion,
+		TraceVersion:    hydrion.TraceFormatVersion,
+		SessionID:       st.SessionID,
+		Provider:        st.Provider,
+		Model:           st.Model,
+		ReasoningEffort: st.ReasoningEffort,
+		WorkDir:         st.WorkDir,
+		TraceDir:        st.TraceDir,
+		TraceFile:       st.TraceFile,
+		Sandbox:         st.Sandbox,
+	}
+}
+
+func resolveSingleShotPrompt(flagPrompt string, in *os.File, mode string) (string, error) {
+	if strings.TrimSpace(flagPrompt) != "" {
+		return flagPrompt, nil
+	}
+	if in != nil && !isInteractiveTerminal(in) {
+		raw, err := io.ReadAll(in)
 		if err != nil {
-			closeMCPClients(clients)
-			return nil, err
+			return "", fmt.Errorf("read prompt from stdin: %w", err)
 		}
-		clients = append(clients, c)
+		if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
+			return trimmed, nil
+		}
 	}
-	return clients, nil
+	return "", fmt.Errorf("-mode %s requires -p <prompt> or non-empty piped stdin", mode)
 }
 
-func closeMCPClients(clients []*hydrion.MCPClient) {
-	for _, c := range clients {
-		if c != nil {
-			_ = c.Close()
-		}
+func printDiagnostics(errOut io.Writer, diags []sdk.Diagnostic) {
+	if errOut == nil {
+		return
 	}
-}
-
-func collectCapabilities(opts options, mcpClients []*hydrion.MCPClient) []hydrion.Capability {
-	var caps []hydrion.Capability
-	if opts.workspaceCaps && !opts.noWorkspaceCaps {
-		for _, capDef := range hydrion.WorkspaceCapabilities(opts.cwd) {
-			if opts.readOnly && capDef.Risk != hydrion.RiskReadOnly {
-				continue
-			}
-			caps = append(caps, capDef)
-		}
+	for _, d := range diags {
+		fmt.Fprintf(errOut, "[%s] %s: %s\n", d.Severity, d.Source, hydrion.ScrubText(d.Message))
 	}
-	for _, c := range mcpClients {
-		if c != nil {
-			caps = append(caps, c.Capabilities()...)
-		}
-	}
-	return caps
 }
 
 func parseOptions(args []string) (options, error) {
 	fs := flag.NewFlagSet("hydrion", flag.ContinueOnError)
 	var opts options
 
+	fs.StringVar(&opts.mode, "mode", "", "Execution mode: auto (default), repl, print, json, or rpc")
 	fs.StringVar(&opts.provider, "provider", "", "Model provider: anthropic, openai, openai-responses, or codex (auto-detected if omitted)")
-	fs.StringVar(&opts.model, "model", os.Getenv("HYDRION_MODEL"), "Model name (defaults to HYDRION_MODEL, local models, or provider default)")
+	fs.StringVar(&opts.model, "model", "", "Model name (defaults to HYDRION_MODEL, local models, or provider default)")
 	fs.StringVar(&opts.reasoningEffort, "reasoning-effort", "", "Optional reasoning effort level (e.g. low, medium, high, xhigh)")
 	fs.StringVar(&opts.baseURL, "base-url", "", "Override provider base URL (defaults to ANTHROPIC_BASE_URL or OPENAI_BASE_URL)")
 	fs.StringVar(&opts.apiKey, "api-key", "", "Override provider API key env var")
-	fs.StringVar(&opts.cwd, "cwd", defaultWorkingDir(), "Working directory for sandbox execution")
-	fs.StringVar(&opts.traceDir, "trace-dir", defaultTraceDir(), "Directory for session trace output")
+	fs.StringVar(&opts.cwd, "cwd", sdk.DefaultWorkDir(), "Working directory for sandbox execution")
+	fs.StringVar(&opts.traceDir, "trace-dir", sdk.DefaultTraceDir(""), "Directory for session trace output")
 	fs.IntVar(&opts.maxSteps, "max-steps", defaultMaxSteps, "Maximum run_code steps per turn")
 	fs.StringVar(&opts.prompt, "p", "", "Run a single prompt and exit")
 	fs.BoolVar(&opts.listModels, "list-models", false, "List discovered local models and exit")
@@ -207,26 +352,40 @@ func parseOptions(args []string) (options, error) {
 	recordExplicitSwitches(fs, &opts)
 	opts.baseTraceDir = opts.traceDir
 
+	if err := validateMode(&opts); err != nil {
+		return options{}, err
+	}
 	if opts.continueLast && strings.TrimSpace(opts.resume) != "" {
 		return options{}, errors.New("cannot specify both -resume and -continue")
 	}
 	if err := normalizeCwd(&opts); err != nil {
 		return options{}, err
 	}
-	if opts.listModels || opts.listSessions || strings.TrimSpace(opts.inspect) != "" || strings.TrimSpace(opts.replay) != "" {
-		return opts, nil
-	}
-	if err := resolveOptions(&opts); err != nil {
-		return options{}, err
-	}
 	return opts, nil
+}
+
+func validateMode(opts *options) error {
+	opts.mode = strings.ToLower(strings.TrimSpace(opts.mode))
+	switch opts.mode {
+	case modeAuto, modeREPL, modePrint, modeJSON, modeRPC:
+		return nil
+	default:
+		return fmt.Errorf("unsupported -mode %q (must be repl, print, json, or rpc)", opts.mode)
+	}
 }
 
 func recordExplicitSwitches(fs *flag.FlagSet, opts *options) {
 	setters := map[string]*bool{
-		"provider": &opts.providerSet, "model": &opts.modelSet, "base-url": &opts.baseURLSet,
-		"api-key": &opts.apiKeySet, "cwd": &opts.cwdSet, "trace-dir": &opts.traceDirSet,
-		"read-only": &opts.readOnlySet,
+		"provider":          &opts.providerSet,
+		"model":             &opts.modelSet,
+		"reasoning-effort":  &opts.reasoningEffortSet,
+		"base-url":          &opts.baseURLSet,
+		"api-key":           &opts.apiKeySet,
+		"cwd":               &opts.cwdSet,
+		"trace-dir":         &opts.traceDirSet,
+		"read-only":         &opts.readOnlySet,
+		"dump-llm-requests": &opts.dumpLLMRequestsSet,
+		"workspace-caps":    &opts.workspaceCapsSet,
 	}
 	fs.Visit(func(f *flag.Flag) {
 		if dst, ok := setters[f.Name]; ok {
@@ -236,7 +395,7 @@ func recordExplicitSwitches(fs *flag.FlagSet, opts *options) {
 }
 
 func normalizeCwd(opts *options) error {
-	raw := cmp.Or(strings.TrimSpace(opts.cwd), defaultWorkingDir())
+	raw := cmp.Or(strings.TrimSpace(opts.cwd), sdk.DefaultWorkDir())
 	absCwd, err := filepath.Abs(raw)
 	if err != nil {
 		return fmt.Errorf("resolve cwd %q: %w", raw, err)
@@ -245,314 +404,11 @@ func normalizeCwd(opts *options) error {
 	return nil
 }
 
-func resolveOptions(opts *options) error {
-	homeDir, _ := os.UserHomeDir()
-	return resolveOptionsWithHome(opts, homeDir)
-}
-
-func resolveOptionsWithHome(opts *options, homeDir string) error {
-	applyImplicitOptionOverrides(opts)
-	modelHint, err := resolveResumeMeta(opts)
-	if err != nil {
-		return err
-	}
-	if err := resolveProviderAndModel(opts, homeDir, modelHint); err != nil {
-		return err
-	}
-	if err := validateAuth(opts); err != nil {
-		return err
-	}
-	if err := normalizeCwd(opts); err != nil {
-		return err
-	}
-	if opts.maxSteps <= 0 {
-		opts.maxSteps = defaultMaxSteps
-	}
-	return nil
-}
-
-func resolveResumeMeta(opts *options) (string, error) {
-	resumeQuery := strings.TrimSpace(opts.resume)
-	if opts.continueLast && resumeQuery != "" {
-		return "", errors.New("cannot specify both -resume and -continue")
-	}
-	if !opts.continueLast && resumeQuery == "" {
-		return "", nil
-	}
-	baseDir := firstNonEmpty(opts.baseTraceDir, opts.traceDir)
-	if strings.TrimSpace(baseDir) == "" {
-		return "", errors.New("-resume and -continue require a non-empty -trace-dir")
-	}
-
-	loc, err := hydrion.FindTraceLocation(baseDir, opts.sessionScopeWorkDir(), resumeQuery)
-	if err != nil {
-		return "", err
-	}
-	loaded, err := hydrion.LoadTrace(loc.TraceRoot, loc.SessionID)
-	if err != nil {
-		return "", err
-	}
-	opts.traceDir = loc.TraceRoot
-	opts.resumeSessionID = loc.SessionID
-	if !opts.cwdSet && strings.TrimSpace(loaded.Meta.WorkDir) != "" {
-		opts.cwd = loaded.Meta.WorkDir
-	}
-	if !opts.modelSet && !opts.providerSet {
-		return strings.TrimSpace(loaded.Meta.Model), nil
-	}
-	return "", nil
-}
-
-func applyImplicitOptionOverrides(opts *options) {
-	opts.providerSet = opts.providerSet || strings.TrimSpace(opts.provider) != ""
-	if strings.TrimSpace(opts.model) == "" {
-		opts.model = strings.TrimSpace(os.Getenv("HYDRION_MODEL"))
-	}
-	opts.modelSet = opts.modelSet || strings.TrimSpace(opts.model) != ""
-	opts.baseURLSet = opts.baseURLSet || strings.TrimSpace(opts.baseURL) != ""
-	opts.apiKeySet = opts.apiKeySet || strings.TrimSpace(opts.apiKey) != ""
-}
-
-func resolveProviderAndModel(opts *options, homeDir, modelHint string) error {
-	rawProvider := strings.ToLower(strings.TrimSpace(opts.provider))
-	if rawProvider == providerCodex {
-		return resolveFromCodex(opts, homeDir)
-	}
-
-	hasModelQuery := opts.modelSet || strings.TrimSpace(os.Getenv("HYDRION_MODEL")) != ""
-	if hasModelQuery && !opts.apiKeySet && explicitEnvAPIKey(opts.providerSet, rawProvider) == "" {
-		if matched, err := resolveModelFromPi(opts, homeDir, rawProvider); err != nil || matched {
-			return err
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
 		}
-	}
-	if !opts.modelSet && !opts.providerSet && !opts.apiKeySet && modelHint != "" {
-		if matched, err := resolveModelHintFromLocal(opts, homeDir, modelHint); err != nil || matched {
-			return err
-		}
-	}
-	if !opts.providerSet && os.Getenv("ANTHROPIC_API_KEY") == "" && os.Getenv("OPENAI_API_KEY") == "" && !opts.apiKeySet {
-		if matched, err := resolveDefaultLocalModel(opts, homeDir); err != nil || matched {
-			return err
-		}
-	}
-
-	provider, err := resolveProvider(opts.provider)
-	if err != nil {
-		return err
-	}
-	opts.provider = provider
-	if strings.TrimSpace(opts.apiKey) == "" {
-		opts.apiKey = envAPIKey(provider)
-	}
-	if !opts.baseURLSet && strings.TrimSpace(opts.baseURL) == "" {
-		opts.baseURL = envBaseURL(provider)
-	}
-	opts.model = resolveModel(provider, opts.model)
-	return nil
-}
-
-func resolveModelHintFromLocal(opts *options, homeDir, modelHint string) (bool, error) {
-	specs, err := discoverAllLocalModels(homeDir)
-	if err != nil || len(specs) == 0 {
-		return false, err
-	}
-	spec, err := findLocalModel(specs, modelHint)
-	if err != nil {
-		// Fall back to standard model resolution when the traced model is unavailable or ambiguous.
-		return false, nil
-	}
-	if err := applyLocalModelSpec(opts, spec, ""); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func resolveFromCodex(opts *options, homeDir string) error {
-	spec, err := discoverCodexConfig(homeDir)
-	if err != nil {
-		return err
-	}
-	if spec == nil {
-		if !opts.apiKeySet {
-			return errors.New("codex config not found (~/.codex/auth.json or ~/.codex/config.toml)")
-		}
-		opts.provider = providerOpenAIResponses
-		if !opts.baseURLSet && strings.TrimSpace(opts.baseURL) == "" {
-			opts.baseURL = envBaseURL(providerOpenAIResponses)
-		}
-		opts.model = resolveModel(providerOpenAIResponses, opts.model)
-		return nil
-	}
-
-	opts.provider = spec.API
-	if !opts.baseURLSet {
-		opts.baseURL = spec.BaseURL
-	}
-	if !opts.apiKeySet {
-		opts.apiKey = spec.APIKey
-	}
-	opts.headers = cloneHeaders(spec.Headers)
-	if !opts.modelSet && strings.TrimSpace(opts.model) == "" {
-		opts.model = spec.ModelID
-		opts.requestModel = spec.effectiveRawModelID()
-	}
-	return nil
-}
-
-func resolveModelFromPi(opts *options, homeDir, explicitProvider string) (bool, error) {
-	specs, _, err := discoverPiModels(homeDir)
-	if err != nil || len(specs) == 0 {
-		return false, err
-	}
-	spec, err := findLocalModel(specs, opts.model)
-	if err != nil {
-		if errors.Is(err, errLocalModelNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	if err := applyLocalModelSpec(opts, spec, explicitProvider); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func resolveDefaultLocalModel(opts *options, homeDir string) (bool, error) {
-	specs, preferred, err := discoverPiModels(homeDir)
-	if err != nil {
-		return false, err
-	}
-	if spec, ok := pickDefaultLocalGPT(specs, preferred); ok {
-		if err := applyLocalModelSpec(opts, spec, ""); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	codexSpec, err := discoverCodexConfig(homeDir)
-	if err != nil || codexSpec == nil {
-		return false, err
-	}
-	if err := applyLocalModelSpec(opts, *codexSpec, ""); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func applyLocalModelSpec(opts *options, spec localModelSpec, explicitProvider string) error {
-	targetProvider := spec.API
-	if opts.providerSet && explicitProvider != "" {
-		targetProvider = explicitProvider
-	}
-	resolved, err := resolveProvider(targetProvider)
-	if err != nil {
-		return err
-	}
-	opts.provider = resolved
-	if !opts.baseURLSet {
-		opts.baseURL = spec.BaseURL
-	}
-	if !opts.apiKeySet {
-		opts.apiKey = spec.APIKey
-	}
-	opts.headers = cloneHeaders(spec.Headers)
-	opts.model = spec.ModelID
-	opts.requestModel = spec.effectiveRawModelID()
-	return nil
-}
-
-func explicitEnvAPIKey(providerSet bool, rawProvider string) string {
-	if !providerSet || rawProvider == "" {
-		return ""
-	}
-	return envAPIKey(rawProvider)
-}
-
-func resolveProvider(raw string) (string, error) {
-	p := strings.ToLower(strings.TrimSpace(raw))
-	if p == "" {
-		if os.Getenv("ANTHROPIC_API_KEY") != "" {
-			return providerAnthropic, nil
-		}
-		if os.Getenv("OPENAI_API_KEY") != "" {
-			return providerOpenAI, nil
-		}
-		return "", errors.New("cannot auto-detect provider: set ANTHROPIC_API_KEY or OPENAI_API_KEY, configure local models, or pass -provider")
-	}
-	if isAnthropicProvider(p) || isOpenAIProvider(p) {
-		return p, nil
-	}
-	return "", fmt.Errorf("unsupported provider %q (must be anthropic, openai, openai-responses, or codex)", raw)
-}
-
-func isAnthropicProvider(p string) bool {
-	return p == providerAnthropic || p == providerAnthropicMessages
-}
-
-func isOpenAIProvider(p string) bool {
-	return p == providerOpenAI || p == providerOpenAICompletions || p == providerOpenAIResponses
-}
-
-func envAPIKey(provider string) string {
-	if isAnthropicProvider(provider) {
-		return os.Getenv("ANTHROPIC_API_KEY")
-	}
-	return os.Getenv("OPENAI_API_KEY")
-}
-
-func envBaseURL(provider string) string {
-	if isAnthropicProvider(provider) {
-		return os.Getenv("ANTHROPIC_BASE_URL")
-	}
-	return os.Getenv("OPENAI_BASE_URL")
-}
-
-func validateAuth(opts *options) error {
-	if isAnthropicProvider(opts.provider) && strings.TrimSpace(opts.apiKey) == "" {
-		return errors.New("anthropic requires an API key (-api-key or ANTHROPIC_API_KEY)")
-	}
-	// Allow empty API key for OpenAI-compatible local servers (e.g. Ollama) when -base-url is set.
-	if !isAnthropicProvider(opts.provider) && strings.TrimSpace(opts.apiKey) == "" && !opts.baseURLSet && strings.TrimSpace(opts.baseURL) == "" {
-		return errors.New("openai requires an API key (-api-key or OPENAI_API_KEY) unless -base-url is provided")
-	}
-	return nil
-}
-
-func resolveModel(provider, raw string) string {
-	if trimmed := strings.TrimSpace(raw); trimmed != "" {
-		return trimmed
-	}
-	if isAnthropicProvider(provider) {
-		return defaultAnthropicModel
-	}
-	return defaultOpenAIModel
-}
-
-func defaultWorkingDir() string {
-	if wd, err := os.Getwd(); err == nil {
-		return wd
-	}
-	return "."
-}
-
-func defaultTraceDir() string {
-	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		return filepath.Join(home, ".hydrion", "traces")
 	}
 	return ""
-}
-
-func buildClient(opts options) (model.Client, error) {
-	headers := cloneHeaders(opts.headers)
-	var base model.Client
-	switch opts.provider {
-	case providerAnthropic, providerAnthropicMessages:
-		base = &model.AnthropicClient{APIKey: opts.apiKey, BaseURL: opts.baseURL, Headers: headers}
-	case providerOpenAI, providerOpenAICompletions:
-		base = &model.OpenAIClient{APIKey: opts.apiKey, BaseURL: opts.baseURL, Headers: headers}
-	case providerOpenAIResponses:
-		base = &model.OpenAIResponsesClient{APIKey: opts.apiKey, BaseURL: opts.baseURL, Headers: headers}
-	default:
-		return nil, fmt.Errorf("unsupported provider %q", opts.provider)
-	}
-	return model.WrapClient(base, model.WithRetry(model.RetryPolicy{})), nil
 }

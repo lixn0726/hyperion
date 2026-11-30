@@ -256,8 +256,35 @@ func (cm *ContextManager) AfterModelCall(_ context.Context, resp model.Response,
 	return nil
 }
 
+// CompactWithInstructions forces an immediate HARD baseline compaction into m[0],
+// threading optional custom instructions into the summarizer prompt when non-empty.
+func (s *Session) CompactWithInstructions(ctx context.Context, instructions string) (CompactionResult, error) {
+	release, err := s.beginOperation()
+	if err != nil {
+		return CompactionResult{}, err
+	}
+	defer release()
+	if s.contextMgr == nil {
+		return CompactionResult{}, nil
+	}
+	opCtx, endCancel := s.beginCancelable(ctx)
+	defer endCancel()
+
+	res, err := s.contextMgr.compactNowWithInstructions(opCtx, s.TurnCount(), s.snapshotMessages(), instructions)
+	s.recordBaselineState(s.contextMgr.HasBaseline())
+	if err == nil && res.Performed {
+		s.lastInputTokens = 0
+		s.trimBaselineMessages(res.FirstKeptSeq)
+	}
+	return res, err
+}
+
 // CompactNow forces an immediate HARD fold into m[0] and persists a CompactionRecord.
 func (cm *ContextManager) CompactNow(ctx context.Context, turn int, messages []SequencedMessage) (CompactionResult, error) {
+	return cm.compactNowWithInstructions(ctx, turn, messages, "")
+}
+
+func (cm *ContextManager) compactNowWithInstructions(ctx context.Context, turn int, messages []SequencedMessage, instructions string) (CompactionResult, error) {
 	policy := cm.preparePass(messages, cm.lastRenderedModel)
 	startIdx, firstKept := uncoveredSpan(messages, cm.coveredThroughSeq)
 	splitIdx := findSafeTailBoundaryWith(messages, policy.ProtectedTailTokens, cm.coveredThroughSeq, cm.frozenArchiveText, policy.TokenEstimator)
@@ -272,7 +299,7 @@ func (cm *ContextManager) CompactNow(ctx context.Context, turn int, messages []S
 	if len(evicted) == 0 && len(cm.m1Compartments) == 0 {
 		return CompactionResult{Performed: false, Kind: PassSteadyHit, FirstKeptSeq: firstKept}, nil
 	}
-	res, err := cm.applyBaselineFold(ctx, turn, policy, messages, evicted, 0, true)
+	res, err := cm.applyBaselineFold(ctx, turn, policy, messages, evicted, 0, true, instructions)
 	if err == nil {
 		freezeStaleToolOutputs(messages, cm.coveredThroughSeq, cm.artifactsByToolID, cm.frozenArchiveText, policy.ArchiveOutputBytes, policy.KeepRecentRawSteps)
 	}
@@ -290,7 +317,7 @@ func (cm *ContextManager) runAutoCompaction(ctx context.Context, passKind PassKi
 		if len(evicted) == 0 {
 			return false, nil
 		}
-		seg, usage, err := cm.summarizeCompartment(ctx, max(1, cm.nextCompartmentID), call.Turn, evicted)
+		seg, usage, err := cm.summarizeCompartment(ctx, max(1, cm.nextCompartmentID), call.Turn, evicted, "")
 		if err != nil {
 			// Fail open on non-cancellation summarizer failures so transient errors never abort the user's turn.
 			return false, ctx.Err()
@@ -312,7 +339,7 @@ func (cm *ContextManager) runAutoCompaction(ctx context.Context, passKind PassKi
 	if len(evicted) == 0 && len(cm.m1Compartments) == 0 {
 		return false, nil
 	}
-	foldRes, err := cm.applyBaselineFold(ctx, call.Turn, policy, call.Messages, evicted, estimatedTotal, false)
+	foldRes, err := cm.applyBaselineFold(ctx, call.Turn, policy, call.Messages, evicted, estimatedTotal, false, "")
 	if err != nil {
 		return false, ctx.Err()
 	}
@@ -321,7 +348,7 @@ func (cm *ContextManager) runAutoCompaction(ctx context.Context, passKind PassKi
 	return true, nil
 }
 
-func (cm *ContextManager) applyBaselineFold(ctx context.Context, turn int, policy resolvedContextPolicy, messages, evicted []SequencedMessage, tokensBefore int64, strictRecord bool) (CompactionResult, error) {
+func (cm *ContextManager) applyBaselineFold(ctx context.Context, turn int, policy resolvedContextPolicy, messages, evicted []SequencedMessage, tokensBefore int64, strictRecord bool, instructions string) (CompactionResult, error) {
 	if tokensBefore <= 0 {
 		m0Body, _, _ := RenderDecayedBaselineWithEstimator(cm.m0Compartments, policy.HistoryBudgetTokens, policy.TokenEstimator)
 		m1Body := RenderDeltaCompartments(cm.m1Compartments)
@@ -335,7 +362,7 @@ func (cm *ContextManager) applyBaselineFold(ctx context.Context, turn int, polic
 	)
 	if len(evicted) > 0 {
 		var err error
-		newSeg, usage, err = cm.summarizeCompartment(ctx, max(1, cm.nextCompartmentID), turn, evicted)
+		newSeg, usage, err = cm.summarizeCompartment(ctx, max(1, cm.nextCompartmentID), turn, evicted, instructions)
 		if err != nil {
 			return CompactionResult{}, err
 		}
@@ -443,13 +470,16 @@ type summaryCallResult struct {
 	reasoningEffort string
 }
 
-func (cm *ContextManager) summarizeCompartment(ctx context.Context, id, turn int, slice []SequencedMessage) (Compartment, model.Usage, error) {
+func (cm *ContextManager) summarizeCompartment(ctx context.Context, id, turn int, slice []SequencedMessage, instructions string) (Compartment, model.Usage, error) {
 	if len(slice) == 0 {
 		return Compartment{}, model.Usage{}, errors.New("hydrion: cannot summarize empty conversation slice")
 	}
 	prompt := "<evicted_conversation>\n" + formatSliceTranscript(slice, cm.frozenArchiveText) + "\n</evicted_conversation>"
 	if ref := formatPriorSegmentsRef(cm.m0Compartments, cm.m1Compartments); ref != "" {
 		prompt = "<prior_segments_readonly_reference>\n" + ref + "\n</prior_segments_readonly_reference>\n\n" + prompt
+	}
+	if custom := strings.TrimSpace(instructions); custom != "" {
+		prompt += "\n\n<compaction_instructions>\n" + custom + "\n</compaction_instructions>"
 	}
 	res, err := cm.requestSummary(ctx, compartmentSystemPrompt, prompt)
 	if err != nil {

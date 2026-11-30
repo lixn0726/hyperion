@@ -27,15 +27,16 @@ const (
 
 // SessionSummary captures metadata and cumulative usage for a persisted trace session.
 type SessionSummary struct {
-	SessionID   string      `json:"session_id"`
-	Provider    string      `json:"provider"`
-	Model       string      `json:"model"`
-	WorkDir     string      `json:"work_dir"`
-	Turns       int         `json:"turns"`
-	Steps       int         `json:"steps"`
-	FirstPrompt string      `json:"first_prompt"`
-	TotalUsage  model.Usage `json:"total_usage"`
-	UpdatedAt   time.Time   `json:"updated_at"`
+	SessionID       string      `json:"session_id"`
+	ParentSessionID string      `json:"parent_session_id,omitempty"`
+	Provider        string      `json:"provider"`
+	Model           string      `json:"model"`
+	WorkDir         string      `json:"work_dir"`
+	Turns           int         `json:"turns"`
+	Steps           int         `json:"steps"`
+	FirstPrompt     string      `json:"first_prompt"`
+	TotalUsage      model.Usage `json:"total_usage"`
+	UpdatedAt       time.Time   `json:"updated_at"`
 }
 
 // ListTraces scans session subdirectories under rootDir and returns summaries
@@ -273,7 +274,8 @@ func (w *TraceWriter) writeSessionSummaryLocked() error {
 	}
 	rec := persistedSessionSummary{
 		SessionSummary: SessionSummary{
-			SessionID: w.meta.SessionID, Provider: w.meta.Provider, Model: w.meta.Model,
+			SessionID: w.meta.SessionID, ParentSessionID: w.meta.ParentSessionID,
+			Provider: w.meta.Provider, Model: w.meta.Model,
 			WorkDir: w.meta.WorkDir, Turns: w.turns, Steps: w.steps,
 			FirstPrompt: w.firstPrompt, TotalUsage: w.totalUsage, UpdatedAt: updatedAt,
 		},
@@ -328,7 +330,8 @@ func loadSessionSummary(rootDir, sessionID string) (SessionSummary, bool) {
 		return SessionSummary{}, false
 	}
 	return SessionSummary{
-		SessionID: loaded.Meta.SessionID, Provider: loaded.Meta.Provider, Model: loaded.Meta.Model,
+		SessionID: loaded.Meta.SessionID, ParentSessionID: loaded.Meta.ParentSessionID,
+		Provider: loaded.Meta.Provider, Model: loaded.Meta.Model,
 		WorkDir: loaded.Meta.WorkDir, Turns: loaded.Turns, Steps: loaded.Steps,
 		FirstPrompt: firstPrompt, TotalUsage: loaded.TotalUsage, UpdatedAt: loaded.UpdatedAt,
 	}, true

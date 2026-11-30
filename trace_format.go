@@ -25,6 +25,7 @@ type traceSink interface {
 	Dir() string
 	FilePath() string
 	LastSeq() int
+	AddObserver(obs TraceObserver) func()
 	SetPreludeCode(code string)
 	SavePromptSnapshot(snap PromptSnapshot) error
 	LoadPromptSnapshot() (*PromptSnapshot, error)
@@ -54,6 +55,7 @@ type noopTraceSink struct{}
 func (noopTraceSink) Dir() string                                  { return "" }
 func (noopTraceSink) FilePath() string                             { return "" }
 func (noopTraceSink) LastSeq() int                                 { return 0 }
+func (noopTraceSink) AddObserver(TraceObserver) func()             { return func() {} }
 func (noopTraceSink) SetPreludeCode(string)                        {}
 func (noopTraceSink) SavePromptSnapshot(PromptSnapshot) error      { return nil }
 func (noopTraceSink) LoadPromptSnapshot() (*PromptSnapshot, error) { return nil, nil }

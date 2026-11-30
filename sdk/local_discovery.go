@@ -1,47 +1,25 @@
-package main
+package sdk
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 )
 
 const (
 	sourcePiModels           = "pi-models"
 	sourceCodex              = "codex"
+	providerCodex            = "codex"
 	defaultCodexTokenBaseURL = "https://chatgpt.com/backend-api/codex"
 	defaultCodexKeyBaseURL   = "https://api.openai.com/v1"
 	defaultCodexModel        = "gpt-6.2-sol"
 )
-
-var errLocalModelNotFound = errors.New("local model not found")
-
-type localModelSpec struct {
-	ProviderName string
-	ModelID      string
-	DisplayName  string
-	API          string
-	BaseURL      string
-	APIKey       string
-	Headers      map[string]string
-	Source       string
-	rawID        string
-}
-
-func (s localModelSpec) effectiveRawModelID() string {
-	if strings.TrimSpace(s.rawID) != "" {
-		return s.rawID
-	}
-	return s.ModelID
-}
 
 type piModelsFile struct {
 	Providers map[string]piProviderConfig `json:"providers"`
@@ -56,12 +34,13 @@ type piProviderConfig struct {
 }
 
 type piModelEntry struct {
-	ID      string            `json:"id"`
-	Name    string            `json:"name"`
-	API     string            `json:"api"`
-	BaseURL string            `json:"baseUrl"`
-	APIKey  string            `json:"apiKey"`
-	Headers map[string]string `json:"headers"`
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	API           string            `json:"api"`
+	BaseURL       string            `json:"baseUrl"`
+	APIKey        string            `json:"apiKey"`
+	Headers       map[string]string `json:"headers"`
+	ContextWindow int64             `json:"contextWindow,omitempty"`
 }
 
 type piSettingsFile struct {
@@ -76,25 +55,30 @@ type codexAuthFile struct {
 	} `json:"tokens"`
 }
 
-// discoverPiModels reads <homeDir>/.pi/agent/models.json and optional
-// settings.json, returning a deterministic slice of localModelSpec and defaultModel.
-func discoverPiModels(homeDir string) ([]localModelSpec, string, error) {
+// DiscoverPiModels reads <homeDir>/.pi/agent/models.json and optional settings.json,
+// returning a deterministically ordered slice of ModelSpec and the configured default model.
+func DiscoverPiModels(homeDir string) (specs []ModelSpec, defaultModel string, err error) {
+	specs, defaultModel, _, err = discoverPiModelsWithDiagnostics(homeDir)
+	return specs, defaultModel, err
+}
+
+func discoverPiModelsWithDiagnostics(homeDir string) ([]ModelSpec, string, []Diagnostic, error) {
 	if strings.TrimSpace(homeDir) == "" {
-		return nil, "", nil
+		return nil, "", nil, nil
 	}
 
 	modelsPath := filepath.Join(homeDir, ".pi", "agent", "models.json")
 	raw, err := os.ReadFile(modelsPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, "", nil
+			return nil, "", nil, nil
 		}
-		return nil, "", fmt.Errorf("read pi models config: %w", err)
+		return nil, "", nil, fmt.Errorf("read pi models config: %w", err)
 	}
 
 	var parsed piModelsFile
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, "", fmt.Errorf("parse pi models config: %w", err)
+		return nil, "", nil, fmt.Errorf("parse pi models config: %w", err)
 	}
 
 	providerNames := make([]string, 0, len(parsed.Providers))
@@ -103,7 +87,7 @@ func discoverPiModels(homeDir string) ([]localModelSpec, string, error) {
 	}
 	slices.Sort(providerNames)
 
-	var specs []localModelSpec
+	var specs []ModelSpec
 	for _, providerName := range providerNames {
 		prov := parsed.Providers[providerName]
 		for _, m := range prov.Models {
@@ -115,39 +99,54 @@ func discoverPiModels(homeDir string) ([]localModelSpec, string, error) {
 			if !strings.HasPrefix(modelID, providerName+"/") {
 				modelID = providerName + "/" + rawID
 			}
-			specs = append(specs, localModelSpec{
-				ProviderName: providerName,
-				ModelID:      modelID,
-				DisplayName:  strings.TrimSpace(m.Name),
-				API:          firstNonEmpty(m.API, prov.API),
-				BaseURL:      firstNonEmpty(m.BaseURL, prov.BaseURL),
-				APIKey:       firstNonEmpty(m.APIKey, prov.APIKey),
-				Headers:      mergeHeaders(prov.Headers, m.Headers),
-				Source:       sourcePiModels,
-				rawID:        rawID,
+			specs = append(specs, ModelSpec{
+				ID:            modelID,
+				RequestModel:  rawID,
+				Provider:      providerName,
+				DisplayName:   strings.TrimSpace(m.Name),
+				API:           firstNonEmpty(m.API, prov.API),
+				BaseURL:       firstNonEmpty(m.BaseURL, prov.BaseURL),
+				APIKey:        firstNonEmpty(m.APIKey, prov.APIKey),
+				Headers:       mergeHeaders(prov.Headers, m.Headers),
+				Source:        sourcePiModels,
+				ContextWindow: m.ContextWindow,
 			})
 		}
 	}
 
-	defaultModel := readPiDefaultModel(filepath.Join(homeDir, ".pi", "agent", "settings.json"))
-	return specs, defaultModel, nil
+	settingsPath := filepath.Join(homeDir, ".pi", "agent", "settings.json")
+	defaultModel, diags := readPiDefaultModel(settingsPath)
+	return specs, defaultModel, diags, nil
 }
 
-func readPiDefaultModel(settingsPath string) string {
+func readPiDefaultModel(settingsPath string) (string, []Diagnostic) {
 	raw, err := os.ReadFile(settingsPath)
 	if err != nil {
-		return ""
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", []Diagnostic{{
+			Severity: SeverityWarning,
+			Source:   settingsPath,
+			Message:  fmt.Sprintf("failed to read pi settings: %v", err),
+			Err:      err,
+		}}
 	}
 	var settings piSettingsFile
 	if err := json.Unmarshal(raw, &settings); err != nil {
-		return ""
+		return "", []Diagnostic{{
+			Severity: SeverityWarning,
+			Source:   settingsPath,
+			Message:  fmt.Sprintf("failed to parse pi settings JSON: %v", err),
+			Err:      err,
+		}}
 	}
-	return strings.TrimSpace(settings.DefaultModel)
+	return strings.TrimSpace(settings.DefaultModel), nil
 }
 
-// discoverCodexConfig reads <homeDir>/.codex/auth.json and config.toml to build
-// an OpenAI Responses model spec, or returns (nil, nil) if neither provides config.
-func discoverCodexConfig(homeDir string) (*localModelSpec, error) {
+// DiscoverCodexConfig reads <homeDir>/.codex/auth.json and config.toml to build
+// an OpenAI Responses ModelSpec, or returns (nil, nil) when neither provides config.
+func DiscoverCodexConfig(homeDir string) (*ModelSpec, error) {
 	if strings.TrimSpace(homeDir) == "" {
 		return nil, nil
 	}
@@ -164,9 +163,9 @@ func discoverCodexConfig(homeDir string) (*localModelSpec, error) {
 
 	apiKey, headers, usedAccessToken := resolveCodexAuth(auth)
 	baseURL := strings.TrimSpace(topLevel["openai_base_url"])
-	model := strings.TrimSpace(topLevel["model"])
+	modelID := strings.TrimSpace(topLevel["model"])
 
-	if apiKey == "" && baseURL == "" && model == "" {
+	if apiKey == "" && baseURL == "" && modelID == "" {
 		return nil, nil
 	}
 
@@ -177,20 +176,70 @@ func discoverCodexConfig(homeDir string) (*localModelSpec, error) {
 			baseURL = defaultCodexKeyBaseURL
 		}
 	}
-	if model == "" {
-		model = defaultCodexModel
+	if modelID == "" {
+		modelID = defaultCodexModel
 	}
 
-	return &localModelSpec{
-		ProviderName: providerCodex,
-		ModelID:      model,
-		API:          providerOpenAIResponses,
+	return &ModelSpec{
+		ID:           modelID,
+		RequestModel: modelID,
+		Provider:     providerCodex,
+		API:          APIOpenAIResponses,
 		BaseURL:      baseURL,
 		APIKey:       apiKey,
 		Headers:      headers,
 		Source:       sourceCodex,
-		rawID:        model,
 	}, nil
+}
+
+// DiscoverLocalModels combines models discovered from Pi and Codex configurations.
+func DiscoverLocalModels(homeDir string) ([]ModelSpec, error) {
+	piSpecs, _, err := DiscoverPiModels(homeDir)
+	if err != nil {
+		return nil, err
+	}
+	codexSpec, err := DiscoverCodexConfig(homeDir)
+	if err != nil {
+		return nil, err
+	}
+	if codexSpec != nil {
+		piSpecs = append(piSpecs, *codexSpec)
+	}
+	return piSpecs, nil
+}
+
+// PickDefaultLocalModel selects the best local model for zero-flag startup,
+// preferring Codex GPT models, then real OpenAI-family GPT models (excluding gpt-oss),
+// then any GPT model, then preferred, and finally the first spec.
+func PickDefaultLocalModel(specs []ModelSpec, preferred string) (ModelSpec, bool) {
+	if len(specs) == 0 {
+		return ModelSpec{}, false
+	}
+
+	predicates := []func(ModelSpec) bool{
+		func(s ModelSpec) bool { return matchesModelExact(s, "codex/gpt-6.2-sol") },
+		func(s ModelSpec) bool { return matchesModelPrefix(s, "codex/gpt-") },
+		func(s ModelSpec) bool {
+			return containsGPT(s.ID) && !containsGPTOSS(s.ID) && isOpenAIAPI(s.API)
+		},
+		func(s ModelSpec) bool { return containsGPT(s.ID) && !containsGPTOSS(s.ID) },
+		func(s ModelSpec) bool { return containsGPT(s.ID) && isOpenAIAPI(s.API) },
+		func(s ModelSpec) bool { return containsGPT(s.ID) },
+	}
+	for _, match := range predicates {
+		for _, s := range specs {
+			if match(s) {
+				return cloneModelSpec(s), true
+			}
+		}
+	}
+
+	if strings.TrimSpace(preferred) != "" {
+		if spec, err := findModelSpec(specs, preferred); err == nil {
+			return cloneModelSpec(spec), true
+		}
+	}
+	return cloneModelSpec(specs[0]), true
 }
 
 func readCodexAuth(path string) (codexAuthFile, error) {
@@ -303,80 +352,14 @@ func unquoteTOMLValue(v string) string {
 	return v
 }
 
-// findLocalModel matches query against ModelID exactly first, then by unique "/<query>" suffix.
-func findLocalModel(specs []localModelSpec, query string) (localModelSpec, error) {
-	q := strings.TrimSpace(query)
-	if q == "" {
-		return localModelSpec{}, errLocalModelNotFound
-	}
-	for _, s := range specs {
-		if s.ModelID == q {
-			return s, nil
-		}
-	}
-
-	var matches []localModelSpec
-	suffix := "/" + q
-	for _, s := range specs {
-		if strings.HasSuffix(s.ModelID, suffix) {
-			matches = append(matches, s)
-		}
-	}
-
-	switch len(matches) {
-	case 0:
-		return localModelSpec{}, fmt.Errorf("%w: %q", errLocalModelNotFound, q)
-	case 1:
-		return matches[0], nil
-	default:
-		ids := make([]string, len(matches))
-		for i, m := range matches {
-			ids[i] = m.ModelID
-		}
-		return localModelSpec{}, fmt.Errorf("model %q is ambiguous (matches: %s); pass a full model ID or run -list-models", q, strings.Join(ids, ", "))
-	}
+func matchesModelExact(s ModelSpec, target string) bool {
+	return strings.EqualFold(s.ID, target) || strings.EqualFold(s.WireModelID(), target)
 }
 
-// pickDefaultLocalGPT selects the best local GPT model for zero-flag startup.
-func pickDefaultLocalGPT(specs []localModelSpec, preferred string) (localModelSpec, bool) {
-	if len(specs) == 0 {
-		return localModelSpec{}, false
-	}
-
-	predicates := []func(localModelSpec) bool{
-		func(s localModelSpec) bool { return matchesModelExact(s, "codex/gpt-6.2-sol") },
-		func(s localModelSpec) bool { return matchesModelPrefix(s, "codex/gpt-") },
-		func(s localModelSpec) bool {
-			return containsGPT(s.ModelID) && !containsGPTOSS(s.ModelID) && isOpenAIAPI(s.API)
-		},
-		func(s localModelSpec) bool { return containsGPT(s.ModelID) && !containsGPTOSS(s.ModelID) },
-		func(s localModelSpec) bool { return containsGPT(s.ModelID) && isOpenAIAPI(s.API) },
-		func(s localModelSpec) bool { return containsGPT(s.ModelID) },
-	}
-	for _, match := range predicates {
-		for _, s := range specs {
-			if match(s) {
-				return s, true
-			}
-		}
-	}
-
-	if strings.TrimSpace(preferred) != "" {
-		if spec, err := findLocalModel(specs, preferred); err == nil {
-			return spec, true
-		}
-	}
-	return specs[0], true
-}
-
-func matchesModelExact(s localModelSpec, target string) bool {
-	return strings.EqualFold(s.ModelID, target) || strings.EqualFold(s.effectiveRawModelID(), target)
-}
-
-func matchesModelPrefix(s localModelSpec, prefix string) bool {
+func matchesModelPrefix(s ModelSpec, prefix string) bool {
 	p := strings.ToLower(prefix)
-	return strings.HasPrefix(strings.ToLower(s.ModelID), p) ||
-		strings.HasPrefix(strings.ToLower(s.effectiveRawModelID()), p)
+	return strings.HasPrefix(strings.ToLower(s.ID), p) ||
+		strings.HasPrefix(strings.ToLower(s.WireModelID()), p)
 }
 
 func containsGPT(modelID string) bool {
@@ -388,47 +371,12 @@ func containsGPTOSS(modelID string) bool {
 }
 
 func isOpenAIAPI(api string) bool {
-	switch strings.ToLower(strings.TrimSpace(api)) {
-	case providerOpenAI, providerOpenAICompletions, providerOpenAIResponses:
+	switch normalizeAPIAlias(api) {
+	case APIOpenAI, APIOpenAIResponses:
 		return true
 	default:
 		return false
 	}
-}
-
-func discoverAllLocalModels(homeDir string) ([]localModelSpec, error) {
-	piSpecs, _, err := discoverPiModels(homeDir)
-	if err != nil {
-		return nil, err
-	}
-	codexSpec, err := discoverCodexConfig(homeDir)
-	if err != nil {
-		return nil, err
-	}
-	if codexSpec != nil {
-		piSpecs = append(piSpecs, *codexSpec)
-	}
-	return piSpecs, nil
-}
-
-// printLocalModels renders discovered local models without exposing any keys, tokens, or headers.
-func printLocalModels(w io.Writer, homeDir string) error {
-	specs, err := discoverAllLocalModels(homeDir)
-	if err != nil {
-		return err
-	}
-
-	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "MODEL_ID\tPROVIDER\tAPI\tBASE_URL\tSOURCE"); err != nil {
-		return err
-	}
-	for _, s := range specs {
-		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
-			s.ModelID, s.ProviderName, s.API, s.BaseURL, s.Source); err != nil {
-			return err
-		}
-	}
-	return tw.Flush()
 }
 
 func firstNonEmpty(values ...string) string {

@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"hydrion"
-	"hydrion/internal/scrub"
 )
 
 func runCompactCommand(errOut io.Writer, sess *hydrion.Session, sigCh <-chan os.Signal) {
@@ -33,6 +32,7 @@ func runCompactCommand(errOut io.Writer, sess *hydrion.Session, sigCh <-chan os.
 		select {
 		case outcome = <-done:
 		case <-sigCh:
+			_ = sess.Abort()
 			cancel()
 			outcome = <-done
 		}
@@ -43,7 +43,7 @@ func runCompactCommand(errOut io.Writer, sess *hydrion.Session, sigCh <-chan os.
 			fmt.Fprintln(errOut, "\n[compact canceled]")
 			return
 		}
-		fmt.Fprintf(errOut, "error: %s\n", scrub.ScrubText(outcome.err.Error()))
+		fmt.Fprintf(errOut, "error: %s\n", hydrion.ScrubText(outcome.err.Error()))
 		return
 	}
 	if !outcome.result.Performed {

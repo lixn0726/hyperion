@@ -172,14 +172,62 @@ func (h *hookedSandbox) Exec(ctx context.Context, req ExecRequest, onChunk func(
 }
 
 func (h *hookedSandbox) Close(ctx context.Context) error {
+	return h.closeWith(ctx, h.inner.Spec(), h.inner)
+}
+
+func (h *hookedSandbox) closeWith(ctx context.Context, spec SandboxSpec, inner Sandbox) error {
 	// 用 sync.Once 保证即使 Session.Close 与外层 defer 重复调用 Close，钩子也只触发一次；
 	// 并且严格在 inner.Close 释放沙箱资源之前执行（比如要采集沙箱快照或工作区 diff 时资源仍可用）。
 	h.closeOnce.Do(func() {
-		hookErr := h.hooks.run(ctx, SandboxCloseEvent{Spec: h.inner.Spec()})
-		innerErr := h.inner.Close(ctx)
+		hookErr := h.hooks.run(ctx, SandboxCloseEvent{Spec: spec})
+		innerErr := inner.Close(ctx)
 		h.closeErr = errors.Join(hookErr, innerErr)
 	})
 	return h.closeErr
+}
+
+// readOnlyEnforcer is an optional unexported interface implemented by sandboxes
+// (such as *LocalBunSandbox and *hookedSandbox) that can upgrade a read-write
+// instance into an OS-enforced read-only view without mutating the original handle.
+type readOnlyEnforcer interface {
+	enforceReadOnly() Sandbox
+}
+
+var _ readOnlyEnforcer = (*hookedSandbox)(nil)
+
+func (h *hookedSandbox) enforceReadOnly() Sandbox {
+	if h == nil || h.inner == nil {
+		return h
+	}
+	enforcer, ok := h.inner.(readOnlyEnforcer)
+	if !ok {
+		return nil
+	}
+	enforcedInner := enforcer.enforceReadOnly()
+	if enforcedInner == nil {
+		return nil
+	}
+	return &readOnlyHookedSandbox{
+		parent: h,
+		inner:  enforcedInner,
+	}
+}
+
+type readOnlyHookedSandbox struct {
+	parent *hookedSandbox
+	inner  Sandbox
+}
+
+func (r *readOnlyHookedSandbox) Spec() SandboxSpec {
+	return r.inner.Spec()
+}
+
+func (r *readOnlyHookedSandbox) Exec(ctx context.Context, req ExecRequest, onChunk func(StreamChunk)) (ExecResult, error) {
+	return r.inner.Exec(ctx, req, onChunk)
+}
+
+func (r *readOnlyHookedSandbox) Close(ctx context.Context) error {
+	return r.parent.closeWith(ctx, r.inner.Spec(), r.inner)
 }
 
 type readOnlySpecSandbox struct {
@@ -189,6 +237,11 @@ type readOnlySpecSandbox struct {
 func withReadOnlySpec(sb Sandbox) Sandbox {
 	if sb == nil || isReadOnlySpec(sb.Spec()) {
 		return sb
+	}
+	if enforcer, ok := sb.(readOnlyEnforcer); ok {
+		if enforced := enforcer.enforceReadOnly(); enforced != nil {
+			return enforced
+		}
 	}
 	return &readOnlySpecSandbox{inner: sb}
 }

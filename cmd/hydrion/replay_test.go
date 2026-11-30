@@ -10,88 +10,93 @@ import (
 	"testing"
 
 	"hydrion"
+	"hydrion/sdk"
 )
 
 func TestResolveReplayExecutionPlan(t *testing.T) {
-	loc := hydrion.TracedSessionLocation{
-		SessionSummary: hydrion.SessionSummary{
-			SessionID: "sess-plan",
-			WorkDir:   "/orig/loc",
-		},
-		TraceRoot: "/traces",
-	}
-	roMeta := hydrion.SessionMeta{
-		SessionID: "sess-plan",
-		WorkDir:   "/orig/meta",
-		Sandbox:   hydrion.SandboxSpec{Filesystem: hydrion.FilesystemWorkspaceRO},
-	}
-	rwMeta := hydrion.SessionMeta{
-		SessionID: "sess-plan",
-		WorkDir:   "/orig/meta",
-		Sandbox:   hydrion.SandboxSpec{Filesystem: hydrion.FilesystemWorkspaceRW},
-	}
+	traceRoot := t.TempDir()
+	origDir := t.TempDir()
+	cloneDir := t.TempDir()
 
+	rwSpec := hydrion.SandboxSpec{Name: "local-bun", Language: "typescript", Filesystem: hydrion.FilesystemWorkspaceRW}
+	roSpec := hydrion.SandboxSpec{Name: "local-bun", Language: "typescript", Filesystem: hydrion.FilesystemWorkspaceRO}
+	writeSyntheticReplayTrace(t, traceRoot, "sess-rw", origDir, rwSpec, `console.log("rw");`)
+	writeSyntheticReplayTrace(t, traceRoot, "sess-ro", origDir, roSpec, `console.log("ro");`)
+
+	sm := sdk.NewSessionManager(traceRoot)
 	cases := []struct {
 		name            string
+		sessionID       string
 		opts            options
-		meta            hydrion.SessionMeta
 		wantOverrideDir string
 		wantEffective   string
 		wantReadOnly    bool
 	}{
 		{
 			name:            "explicit cwd overrides meta WorkDir",
-			opts:            options{cwd: "/clean/clone", cwdSet: true},
-			meta:            rwMeta,
-			wantOverrideDir: "/clean/clone",
-			wantEffective:   "/clean/clone",
+			sessionID:       "sess-rw",
+			opts:            options{cwd: cloneDir, cwdSet: true},
+			wantOverrideDir: cloneDir,
+			wantEffective:   cloneDir,
 			wantReadOnly:    false,
 		},
 		{
 			name:            "implicit cwd preserves meta WorkDir",
-			opts:            options{cwd: "/current/shell", cwdSet: false},
-			meta:            rwMeta,
+			sessionID:       "sess-rw",
+			opts:            options{cwd: cloneDir, cwdSet: false},
 			wantOverrideDir: "",
-			wantEffective:   "/orig/meta",
+			wantEffective:   origDir,
 			wantReadOnly:    false,
 		},
 		{
 			name:            "workspace-ro session auto-inherits read-only when flag omitted",
-			opts:            options{cwd: "/current/shell", cwdSet: false, readOnly: false, readOnlySet: false},
-			meta:            roMeta,
+			sessionID:       "sess-ro",
+			opts:            options{cwd: cloneDir, cwdSet: false, readOnly: false, readOnlySet: false},
 			wantOverrideDir: "",
-			wantEffective:   "/orig/meta",
+			wantEffective:   origDir,
 			wantReadOnly:    true,
 		},
 		{
 			name:            "explicit -read-only=false overrides workspace-ro inheritance",
-			opts:            options{cwd: "/clean/clone", cwdSet: true, readOnly: false, readOnlySet: true},
-			meta:            roMeta,
-			wantOverrideDir: "/clean/clone",
-			wantEffective:   "/clean/clone",
+			sessionID:       "sess-ro",
+			opts:            options{cwd: cloneDir, cwdSet: true, readOnly: false, readOnlySet: true},
+			wantOverrideDir: cloneDir,
+			wantEffective:   cloneDir,
 			wantReadOnly:    false,
 		},
 		{
 			name:            "explicit -read-only=true enforces read-only on workspace-rw session",
+			sessionID:       "sess-rw",
 			opts:            options{readOnly: true, readOnlySet: true},
-			meta:            rwMeta,
 			wantOverrideDir: "",
-			wantEffective:   "/orig/meta",
+			wantEffective:   origDir,
 			wantReadOnly:    true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := resolveReplayExecutionPlan(tc.opts, loc, tc.meta)
-			if got.replayOpts.WorkDir != tc.wantOverrideDir {
-				t.Fatalf("replayOpts.WorkDir = %q, want %q", got.replayOpts.WorkDir, tc.wantOverrideDir)
+			override := ""
+			if tc.opts.cwdSet {
+				override = tc.opts.cwd
 			}
-			if got.workDir != tc.wantEffective {
-				t.Fatalf("effective workDir = %q, want %q", got.workDir, tc.wantEffective)
+			got, err := sm.PlanReplay("", tc.sessionID, sdk.ReplayPlanOptions{
+				WorkDirOverride:  override,
+				ReadOnly:         tc.opts.readOnly,
+				ReadOnlyExplicit: tc.opts.readOnlySet,
+				AllWorkspaces:    true,
+			})
+			if err != nil {
+				t.Fatalf("PlanReplay failed: %v", err)
 			}
-			if got.readOnly != tc.wantReadOnly {
-				t.Fatalf("readOnly = %t, want %t", got.readOnly, tc.wantReadOnly)
+			if got.ReplayOpts.WorkDir != tc.wantOverrideDir {
+				t.Fatalf("ReplayOpts.WorkDir = %q, want %q", got.ReplayOpts.WorkDir, tc.wantOverrideDir)
+			}
+			if got.WorkDir != tc.wantEffective {
+				t.Fatalf("effective WorkDir = %q, want %q", got.WorkDir, tc.wantEffective)
+			}
+			if got.ReadOnly != tc.wantReadOnly {
+				t.Fatalf("ReadOnly = %t, want %t", got.ReadOnly, tc.wantReadOnly)
 			}
 		})
 	}

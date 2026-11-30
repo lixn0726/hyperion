@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,9 @@ var (
 	ErrSessionClosed = errors.New("hydrion: session is closed")
 )
 
+// CloseHook runs during Session.Close after sandbox teardown and before trace finalization.
+type CloseHook func(ctx context.Context) error
+
 // Config configures a code-first harness Session.
 type Config struct {
 	Model, WorkDir, TraceDir, SessionID string
@@ -47,11 +51,14 @@ type Config struct {
 	Context                             ContextPolicy
 	Extensions                          []Extension
 	EventSinks                          []func(Event)
+	TraceObservers                      []TraceObserver
+	OnClose                             []CloseHook
 }
 
 // SessionStats summarizes live session counters, active model settings, and cumulative usage.
 type SessionStats struct {
 	Turns, Steps, Messages int
+	Provider               string
 	Model, ReasoningEffort string
 	TotalUsage             model.Usage
 }
@@ -92,6 +99,11 @@ type Session struct {
 	sinkMu                             sync.RWMutex
 	eventSinks                         []eventSinkEntry
 	nextSinkID                         uint64
+	closeHooks                         []CloseHook
+	activeMu                           sync.Mutex
+	activeCancel                       context.CancelFunc
+	activeAborted                      bool
+	activeTurnID                       string
 }
 
 // NewSession validates dependencies, builds the static system prompt, registers extensions, and initializes tracing.
@@ -124,6 +136,7 @@ func NewSession(client model.Client, sandbox Sandbox, cfg Config) (*Session, err
 			return nil, err
 		}
 		tw.SetDumpLLMRequests(cfg.DumpLLMRequests)
+		registerTraceObservers(tw, cfg.TraceObservers)
 		trace = tw
 	}
 
@@ -168,6 +181,7 @@ func ResumeSession(client model.Client, sandbox Sandbox, cfg Config, sessionID s
 	cfg.MaxSteps = cmp.Or(max(0, cfg.MaxSteps), defaultMaxSteps)
 	cfg.SessionID = loaded.Meta.SessionID
 	tw.SetDumpLLMRequests(cfg.DumpLLMRequests)
+	registerTraceObservers(tw, cfg.TraceObservers)
 
 	if cfg.Model != loaded.Meta.Model || cfg.ReasoningEffort != loaded.Meta.ReasoningEffort {
 		_ = tw.RecordModelChange(ModelChangeRecord{
@@ -238,11 +252,12 @@ func assembleSession(client model.Client, sandbox Sandbox, cfg Config, trace tra
 		sandbox = withReadOnlySpec(sandbox)
 	}
 	sess := &Session{
-		client:  client,
-		sandbox: sandbox,
-		cfg:     cfg,
-		bridge:  cfg.Bridge,
-		trace:   trace,
+		client:     client,
+		sandbox:    sandbox,
+		cfg:        cfg,
+		bridge:     cfg.Bridge,
+		trace:      trace,
+		closeHooks: slices.Clone(cfg.OnClose),
 	}
 	spec := sess.effectiveSpec()
 	sess.contextMgr = NewContextManager(
@@ -396,34 +411,132 @@ func (s *Session) SetModel(client model.Client, modelName, reasoningEffort strin
 	})
 }
 
-// Compact forces an immediate HARD baseline compaction into m[0] and persists a CompactionRecord.
-func (s *Session) Compact(ctx context.Context) (CompactionResult, error) {
+// SetReasoningEffort updates the active reasoning effort mid-session without changing the
+// model client or model ID, and records a model_change event in the session trace.
+func (s *Session) SetReasoningEffort(level string) error {
 	release, err := s.beginOperation()
 	if err != nil {
-		return CompactionResult{}, err
+		return err
 	}
 	defer release()
-	if s.contextMgr == nil {
-		return CompactionResult{}, nil
+	trimmedEffort := strings.TrimSpace(level)
+	s.metaMu.Lock()
+	s.cfg.ReasoningEffort = trimmedEffort
+	client, modelName, currentTurn := s.client, s.cfg.Model, s.turns
+	s.metaMu.Unlock()
+	var provider string
+	if client != nil {
+		provider = client.Provider()
 	}
-	res, err := s.contextMgr.CompactNow(ctx, s.TurnCount(), s.snapshotMessages())
-	s.recordBaselineState(s.contextMgr.HasBaseline())
-	if err == nil && res.Performed {
-		s.lastInputTokens = 0
-		s.trimBaselineMessages(res.FirstKeptSeq)
+	return s.trace.RecordModelChange(ModelChangeRecord{
+		Turn:            currentTurn,
+		Provider:        provider,
+		Model:           modelName,
+		ReasoningEffort: trimmedEffort,
+	})
+}
+
+// Compact forces an immediate HARD baseline compaction into m[0] and persists a CompactionRecord.
+func (s *Session) Compact(ctx context.Context) (CompactionResult, error) {
+	return s.CompactWithInstructions(ctx, "")
+}
+
+// Messages returns a concurrency-safe deep clone of the active canonical message tail.
+func (s *Session) Messages() []SequencedMessage {
+	if s == nil {
+		return nil
 	}
-	return res, err
+	return s.snapshotMessages()
+}
+
+// Abort idempotently cancels an active RunTurn, Compact, or CompactWithInstructions call,
+// returning true if an in-flight operation was newly signaled to cancel.
+func (s *Session) Abort() bool {
+	if s == nil {
+		return false
+	}
+	s.activeMu.Lock()
+	cancel := s.activeCancel
+	alreadyAborted := s.activeAborted
+	if cancel != nil && !alreadyAborted {
+		s.activeAborted = true
+	}
+	s.activeMu.Unlock()
+	if cancel == nil || alreadyAborted {
+		return false
+	}
+	cancel()
+	return true
+}
+
+// ActiveTurnID returns the stable turn identifier ("t<N>") while a turn is running, or "" otherwise.
+func (s *Session) ActiveTurnID() string {
+	if s == nil {
+		return ""
+	}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.activeTurnID
+}
+
+// EffectiveSessionEnv returns the rendered <session_env> block for this session's
+// workspace, effective sandbox specification, and registered PromptContributor extensions.
+func (s *Session) EffectiveSessionEnv() string {
+	if s == nil {
+		return ""
+	}
+	var envSections []string
+	if s.extensions != nil {
+		envSections = s.extensions.SessionEnvSections(s.cfg.WorkDir)
+	}
+	return BuildSessionEnvBlockWithSections(s.cfg.WorkDir, s.effectiveSpec(), envSections...)
+}
+
+// AddTraceObserver registers obs on the session's TraceWriter and returns an idempotent
+// unsubscribe function (a no-op when tracing is disabled).
+func (s *Session) AddTraceObserver(obs TraceObserver) func() {
+	if s == nil || obs == nil || s.trace == nil {
+		return func() {}
+	}
+	return s.trace.AddObserver(obs)
+}
+
+// Provider returns the active model client's provider identifier.
+func (s *Session) Provider() string {
+	if s == nil {
+		return ""
+	}
+	client, _, _ := s.activeModelConfig()
+	if client == nil {
+		return ""
+	}
+	return client.Provider()
+}
+
+// IsBusy reports whether an exclusive session operation is currently running.
+func (s *Session) IsBusy() bool {
+	return s != nil && s.opState.Load() == sessionStateBusy
+}
+
+// IsClosed reports whether the session has been closed.
+func (s *Session) IsClosed() bool {
+	return s != nil && s.opState.Load() == sessionStateClosed
+}
+
+// IsReadOnly reports whether the session is effectively running in read-only mode.
+func (s *Session) IsReadOnly() bool {
+	return s != nil && s.isReadOnly()
 }
 
 // Stats returns an atomic, concurrency-safe snapshot of session counters, model settings, and usage.
 func (s *Session) Stats() SessionStats {
 	s.metaMu.RLock()
-	defer s.metaMu.RUnlock()
 	msgCount := len(s.messages)
 	if s.hasBaseline {
 		msgCount++
 	}
-	return SessionStats{
+	client := s.client
+	stats := SessionStats{
 		Turns:           s.turns,
 		Steps:           s.steps,
 		Messages:        msgCount,
@@ -431,6 +544,11 @@ func (s *Session) Stats() SessionStats {
 		ReasoningEffort: s.cfg.ReasoningEffort,
 		TotalUsage:      s.totalUsage,
 	}
+	s.metaMu.RUnlock()
+	if client != nil {
+		stats.Provider = client.Provider()
+	}
+	return stats
 }
 
 // TotalUsage returns cumulative token usage across all turns and compactions in this session.
@@ -470,15 +588,58 @@ func (s *Session) Close(ctx context.Context) error {
 }
 
 func (s *Session) closeResources(ctx context.Context) error {
-	extErr := s.extensions.Close(ctx)
-	var sbErr, traceErr error
+	var errs []error
+	if err := s.extensions.Close(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	if s.sandbox != nil {
-		sbErr = s.sandbox.Close(ctx)
+		if err := s.sandbox.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for i := len(s.closeHooks) - 1; i >= 0; i-- {
+		if hook := s.closeHooks[i]; hook != nil {
+			if err := hook(ctx); err != nil {
+				errs = append(errs, err)
+			}
+		}
 	}
 	if s.trace != nil {
-		traceErr = s.trace.Close()
+		if err := s.trace.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return errors.Join(extErr, sbErr, traceErr)
+	return errors.Join(errs...)
+}
+
+func (s *Session) beginCancelable(ctx context.Context) (context.Context, func()) {
+	opCtx, cancel := context.WithCancel(ctx)
+	s.activeMu.Lock()
+	s.activeCancel = cancel
+	s.activeAborted = false
+	s.activeMu.Unlock()
+	return opCtx, func() {
+		s.activeMu.Lock()
+		s.activeCancel = nil
+		s.activeAborted = false
+		s.activeTurnID = ""
+		s.activeMu.Unlock()
+		cancel()
+	}
+}
+
+func (s *Session) setActiveTurnID(turnID string) {
+	s.activeMu.Lock()
+	s.activeTurnID = turnID
+	s.activeMu.Unlock()
+}
+
+func registerTraceObservers(tw *TraceWriter, observers []TraceObserver) {
+	for _, obs := range observers {
+		if obs != nil {
+			_ = tw.AddObserver(obs)
+		}
+	}
 }
 
 func (s *Session) activeModelConfig() (model.Client, string, string) {

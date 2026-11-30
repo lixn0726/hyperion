@@ -9,22 +9,8 @@ import (
 	"time"
 
 	"hydrion"
-	"hydrion/internal/scrub"
+	"hydrion/sdk"
 )
-
-// resolveResumeSessionID resolves a -continue (empty query) or -resume query
-// against saved sessions under traceDir using exact then unique-prefix match.
-func resolveResumeSessionID(traceDir, query string) (string, error) {
-	dir := strings.TrimSpace(traceDir)
-	if dir == "" {
-		return "", errors.New("trace directory is required to resume a session")
-	}
-	loc, err := hydrion.FindTraceLocation(dir, "", query)
-	if err != nil {
-		return "", err
-	}
-	return loc.SessionID, nil
-}
 
 // printSavedSessions renders saved session summaries from traceDir as a table.
 func printSavedSessions(w io.Writer, traceDir string) error {
@@ -38,7 +24,7 @@ func printSavedSessionsWithScope(w io.Writer, baseTraceDir, filterWorkDir string
 	if dir == "" {
 		return errors.New("trace directory is required")
 	}
-	locs, err := hydrion.DiscoverTraces(dir, filterWorkDir, includeAll)
+	locs, err := sdk.NewSessionManager(dir).List(filterWorkDir, includeAll)
 	if err != nil {
 		return err
 	}
@@ -56,7 +42,7 @@ func printSavedSessionsWithScope(w io.Writer, baseTraceDir, filterWorkDir string
 		if !loc.UpdatedAt.IsZero() {
 			updated = loc.UpdatedAt.Local().Format(time.DateTime)
 		}
-		prompt := formatPromptPreview(scrub.ScrubText(loc.FirstPrompt), 60)
+		prompt := formatPromptPreview(hydrion.ScrubText(loc.FirstPrompt), 60)
 		if includeAll {
 			if _, err := fmt.Fprintf(tw, "%s\t%d\t%d\t%s\t%s\t%s\t%s\n",
 				loc.SessionID, loc.Turns, loc.Steps, firstNonEmpty(loc.Model, "-"), updated, prompt, firstNonEmpty(loc.WorkDir, "-")); err != nil {
