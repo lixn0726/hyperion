@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"bytes"
@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 type compactionResponder func(req model.Request) (model.Response, []model.StreamEvent, error)
@@ -2024,11 +2024,14 @@ func TestCompactionM0TwoBlockProviderWireCacheStability(t *testing.T) {
 				t.Fatalf("payload %d expected 2 content blocks in messages[0], got %d", idx, len(m0Content))
 			}
 			blk0, blk1 := m0Content[0].(map[string]any), m0Content[1].(map[string]any)
-			if blk0["text"] != envHeader || blk0["cache_control"] == nil {
-				t.Fatalf("payload %d expected cached <session_env> at content[0], got %+v", idx, blk0)
+			// Latest-first breakpoint allocation: the <context_checkpoint> block (content[1])
+			// pins the longer stable prefix; the shorter <session_env> block keeps its bytes
+			// inside that cached prefix and does not need its own pin.
+			if blk0["cache_control"] != nil {
+				t.Fatalf("payload %d expected <session_env> pin dropped under 4-slot budget, got %+v", idx, blk0)
 			}
-			if blk1["cache_control"] != nil {
-				t.Fatalf("payload %d expected content[1] cache_control trimmed to respect 4-slot budget, got %+v", idx, blk1)
+			if blk1["cache_control"] == nil {
+				t.Fatalf("payload %d expected cached <context_checkpoint> at content[1], got %+v", idx, blk1)
 			}
 		}
 	})

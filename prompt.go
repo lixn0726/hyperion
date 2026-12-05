@@ -3,7 +3,7 @@
 //     绝不塞时间戳或会变动的环境信息，以最大化 LLM 服务端的 Prompt KV Cache 命中率。
 //  2. BuildSessionEnvBlock：随工作区变化的信息（cwd、OS、AGENTS.md/CLAUDE.md），仅在首轮用户消息
 //     拼接一次（由 Session.RunTurn 负责），不污染系统前缀。
-package hydrion
+package hyperion
 
 import (
 	"fmt"
@@ -13,28 +13,88 @@ import (
 	"runtime"
 	"strings"
 	"unicode/utf8"
+
+	"hyperion/model"
 )
 
 const (
 	maxProjectInstructionBytes = 16 * 1024
 	defaultSDKDecls            = "// No extra host SDK capabilities registered in this session."
+
+	editFileToolGuideline      = "Prefer `edit_file` over regex replace and batch related edits before building/testing; reuse/refactor existing core parsers/resolvers rather than duplicating parallel logic, and write real behavioral unit tests (never source-text grep tests)."
+	searchHistoryToolGuideline = "Use `search_history` to inspect archived turns, past workspace sessions (`list_workspace_sessions` / `session_scope: \"workspace\"`), or `steps/*.out.txt` instead of re-running probes; keep stdout concise."
 )
+
+// SystemPromptOptions configures deterministic, capability-driven assembly of the
+// static system prompt.
+type SystemPromptOptions struct {
+	Sandbox           SandboxSpec
+	RuntimeDecls      string
+	RuntimeGuidelines []string
+	ActiveTools       []model.ToolDef
+	ExtraGuidelines   []string
+	SDKDecls          string
+	// PrefixOverride replaces the default persona and behavioral sections when non-empty,
+	// while still appending active Sandbox Runtime Helpers, Host Capabilities + Safety
+	// boundary (when real host capabilities are mounted), and trailing extension Sections.
+	PrefixOverride string
+	Sections       []string
+}
 
 // BuildSystemPrompt returns a deterministic, cache-safe static system prompt
 // describing the code-first execution contract, replayable trace rules,
 // host SDK declarations, approval boundaries, and verification standards.
 func BuildSystemPrompt(spec SandboxSpec, sdkDecls string) string {
-	return buildSystemPrompt(spec, DefaultRuntimeHelperDeclsForSpec(spec), sdkDecls, nil)
+	return BuildSystemPromptWithSections(spec, sdkDecls)
 }
 
 // BuildSystemPromptWithSections returns BuildSystemPrompt followed by any non-empty
 // static extension sections in deterministic registration order.
 func BuildSystemPromptWithSections(spec SandboxSpec, sdkDecls string, sections ...string) string {
-	return buildSystemPrompt(spec, DefaultRuntimeHelperDeclsForSpec(spec), sdkDecls, sections)
+	return BuildSystemPromptWithOptions(SystemPromptOptions{
+		Sandbox:           spec,
+		RuntimeDecls:      DefaultRuntimeHelperDeclsForSpec(spec),
+		RuntimeGuidelines: DefaultRuntimeHelperGuidelinesForSpec(spec),
+		ActiveTools:       builtInToolDefsForSpec(spec, isReadOnlySpec(spec)),
+		SDKDecls:          sdkDecls,
+		Sections:          sections,
+	})
 }
 
-func buildSystemPrompt(spec SandboxSpec, runtimeDecls, sdkDecls string, sections []string) string {
-	decls := strings.TrimSpace(sdkDecls)
+// BuildSystemPromptWithOptions builds a deterministic, cache-safe static system prompt
+// whose rules and capability blocks strictly track the active sandbox helpers, tools,
+// host SDK declarations, and optional PrefixOverride.
+func BuildSystemPromptWithOptions(opts SystemPromptOptions) string {
+	if prefix := strings.TrimSpace(opts.PrefixOverride); prefix != "" {
+		return buildOverriddenSystemPrompt(prefix, opts)
+	}
+	return buildDefaultSystemPrompt(opts)
+}
+
+func buildOverriddenSystemPrompt(prefix string, opts SystemPromptOptions) string {
+	var b strings.Builder
+	b.WriteString(prefix)
+	b.WriteByte('\n')
+
+	if helperDecls := strings.TrimSpace(opts.RuntimeDecls); helperDecls != "" {
+		b.WriteByte('\n')
+		writeRuntimeHelpersSection(&b, 0, opts.Sandbox, helperDecls)
+	}
+
+	if hasHostSDKDecls(opts.SDKDecls) {
+		b.WriteByte('\n')
+		writeHostCapabilitiesSection(&b, 0, strings.TrimSpace(opts.SDKDecls))
+		b.WriteByte('\n')
+		writeSafetyBoundarySection(&b, 0)
+	}
+
+	appendStaticSections(&b, opts.Sections)
+	return b.String()
+}
+
+func buildDefaultSystemPrompt(opts SystemPromptOptions) string {
+	spec := opts.Sandbox
+	decls := strings.TrimSpace(opts.SDKDecls)
 	if decls == "" {
 		decls = defaultSDKDecls
 	}
@@ -42,23 +102,17 @@ func buildSystemPrompt(spec SandboxSpec, runtimeDecls, sdkDecls string, sections
 	var b strings.Builder
 	b.WriteString("You are a code-first engineering agent.\n\n")
 
-	// 第 1 节：Code-First 执行模型与实测总结的工程纪律：
-	//   - 优先写 5~20 行沙箱原生简单脚本，防「跨语言生成临时程序（如 TS 里套 Go AST）」导致 API 幻觉飙升 Token；
-	//   - 显式披露 12 KiB 流上限与 readSpan 分页助手，消除大文件盲目整份打印引发的反复重读税；
-	//   - 读写工作区局部修改优先用 edit_file / editFile，只读工作区（workspace-ro）明确声明禁止写文件。
+	// 第 1 节：Code-First 执行模型与按激活能力拼装的工程纪律：
+	//   - 核心规则固定绑定 run_code（5-20 行原生脚本、12 KiB 流上限、只读边界）；
+	//   - 沙箱助手规则（readSpan/runCmd/editFile）与 LLM 工具规则（edit_file/search_history/扩展工具）
+	//     严格跟随实际挂载能力拼装，避免跨语言或关闭工具后残留幽灵指令。
 	b.WriteString("## 1. Execution Model (Code-First)\n")
-	fmt.Fprintf(&b, "- Act primarily via `run_code` inside sandbox %q (language: %s; network=%s, filesystem=%s).\n",
-		fallbackStr(spec.Name, "default"), fallbackStr(spec.Language, "typescript"),
-		fallbackStr(spec.Network, "unspecified"), fallbackStr(spec.Filesystem, "unspecified"))
-	b.WriteString("- Combine multi-step reads, analysis, and edits into the simplest 5-20 line script in the sandbox's native language.\n")
-	b.WriteString("- Each `run_code` stream is capped at `12 KiB` on the wire (full output in `steps/*.out.txt`); use `readSpan(path, startLine, endLine)` for large files instead of dumping whole files.\n")
-	b.WriteString("- Run shell/build/test commands via `await runCmd(cmd)` (avoid `execSync`/`grep` error filtering); pass `timeout_sec` (default 120, max 600) for slow builds instead of `&` polling.\n")
-	if isReadOnlySpec(spec) {
-		b.WriteString("- Workspace is mounted read-only (workspace-ro): do not attempt to modify workspace files.\n")
-	} else {
-		b.WriteString("- Prefer `editFile`/`edit_file` over regex replace and batch related edits before building/testing; reuse/refactor existing core parsers/resolvers rather than duplicating parallel logic, and write real behavioral unit tests (never source-text grep tests).\n")
+	for _, rule := range assembleExecutionGuidelines(opts) {
+		b.WriteString("- ")
+		b.WriteString(rule)
+		b.WriteByte('\n')
 	}
-	b.WriteString("- Use `search_history` to inspect archived turns or `steps/*.out.txt` instead of re-running probes; keep stdout concise.\n\n")
+	b.WriteByte('\n')
 
 	// 第 2 节：强制要求单句 intent，与代码一同落盘为 trace 里的「Why + What」。
 	b.WriteString("## 2. Executable Trace Contract (Why + What)\n")
@@ -69,34 +123,18 @@ func buildSystemPrompt(spec SandboxSpec, runtimeDecls, sdkDecls string, sections
 	// 后者依赖宿主审批网关与外部 MCP，即使 `-no-workspace-caps` 关闭 HostBridge 时也要保留清晰边界，
 	// 防止模型把两者的能力来源和审批语义混淆。
 	nextSec := 3
-	if helperDecls := strings.TrimSpace(runtimeDecls); helperDecls != "" {
-		fenceLang := "ts"
-		if !isJSTSLanguage(spec.Language) && strings.TrimSpace(spec.Language) != "" {
-			fenceLang = strings.ToLower(strings.TrimSpace(spec.Language))
-		}
-		fmt.Fprintf(&b, "## %d. Sandbox Runtime Helpers\n", nextSec)
-		if isJSTSLanguage(spec.Language) {
-			b.WriteString("- Preloaded on globalThis (call directly as await readSpan(...) without redefining or importing):\n")
-		} else {
-			b.WriteString("- The sandbox preloads these lightweight local helpers (in-sandbox, no host bridge required):\n")
-		}
-		fmt.Fprintf(&b, "```%s\n", fenceLang)
-		b.WriteString(helperDecls)
-		b.WriteString("\n```\n\n")
+	if helperDecls := strings.TrimSpace(opts.RuntimeDecls); helperDecls != "" {
+		writeRuntimeHelpersSection(&b, nextSec, spec, helperDecls)
+		b.WriteByte('\n')
 		nextSec++
 	}
 
-	fmt.Fprintf(&b, "## %d. Host Capabilities & Anti-Hallucination\n", nextSec)
-	b.WriteString("- Never guess or invent host/SDK function names, parameter shapes, or return types.\n")
-	b.WriteString("- Inspect available schemas or declarations first, and rely strictly on the registered capabilities below:\n")
-	b.WriteString("```ts\n")
-	b.WriteString(decls)
-	b.WriteString("\n```\n\n")
+	writeHostCapabilitiesSection(&b, nextSec, decls)
+	b.WriteByte('\n')
 	nextSec++
 
-	fmt.Fprintf(&b, "## %d. Safety & Approval Boundary\n", nextSec)
-	b.WriteString("- Credentials and API secrets remain strictly inside the host process and are never exposed to sandbox code.\n")
-	b.WriteString("- Mutating or sensitive host operations may require explicit user approval; never attempt to bypass, work around, or circumvent a denial.\n\n")
+	writeSafetyBoundarySection(&b, nextSec)
+	b.WriteByte('\n')
 	nextSec++
 
 	// 验证与防死磕纪律：针对实测中「模型连续猜错 API 仍给旧脚本打补丁」的上下文锚定惯性，
@@ -104,6 +142,134 @@ func buildSystemPrompt(spec SandboxSpec, runtimeDecls, sdkDecls string, sections
 	fmt.Fprintf(&b, "## %d. Verification & Honesty\n", nextSec)
 	b.WriteString("- Report only directly observed outputs and exit-code-0 verifications; if an approach fails twice, pause and switch to a simpler method instead of looping.\n")
 
+	appendStaticSections(&b, opts.Sections)
+	return b.String()
+}
+
+func assembleExecutionGuidelines(opts SystemPromptOptions) []string {
+	spec := opts.Sandbox
+	var rules []string
+	seen := make(map[string]struct{})
+	addRule := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		rules = append(rules, trimmed)
+	}
+
+	addRule(fmt.Sprintf(
+		"Act primarily via `run_code` inside sandbox %q (language: %s; network=%s, filesystem=%s).",
+		fallbackStr(spec.Name, "default"), fallbackStr(spec.Language, "typescript"),
+		fallbackStr(spec.Network, "unspecified"), fallbackStr(spec.Filesystem, "unspecified"),
+	))
+	addRule("Combine multi-step reads, analysis, and edits into the simplest 5-20 line script in the sandbox's native language.")
+	addRule("Each `run_code` stream is capped at `12 KiB` on the wire (full output in `steps/*.out.txt`).")
+
+	hasEditFileTool := false
+	hasSearchHistoryTool := false
+	for _, td := range opts.ActiveTools {
+		switch strings.TrimSpace(td.Name) {
+		case editFileToolName:
+			hasEditFileTool = !isReadOnlySpec(spec)
+		case searchHistoryToolName:
+			hasSearchHistoryTool = true
+		}
+	}
+
+	hasEditHelperGuideline := false
+	hasTimeoutGuideline := false
+	for _, g := range opts.RuntimeGuidelines {
+		trimmed := strings.TrimSpace(g)
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == jsEditFileGuideline {
+			hasEditHelperGuideline = true
+			if hasEditFileTool {
+				trimmed = strings.Replace(trimmed, "`editFile`", "`editFile`/`edit_file`", 1)
+			}
+		} else if strings.Contains(trimmed, "`editFile`") {
+			hasEditHelperGuideline = true
+		}
+		if strings.Contains(trimmed, "timeout_sec") {
+			hasTimeoutGuideline = true
+		}
+		addRule(trimmed)
+	}
+	if !hasTimeoutGuideline {
+		addRule("Pass `timeout_sec` (default 120, max 600) on `run_code` for slow builds or tests instead of `&` polling.")
+	}
+
+	if isReadOnlySpec(spec) {
+		addRule("Workspace is mounted read-only (workspace-ro): do not attempt to modify workspace files.")
+	}
+	if isNoFilesystemSpec(spec) && spec.NoShell {
+		addRule("Sandbox has no local filesystem or shell: operate strictly via in-memory computation and `globalThis.host` capabilities.")
+	} else if isNoFilesystemSpec(spec) {
+		addRule("Sandbox has no local filesystem access (filesystem=none): operate strictly via in-memory computation and `globalThis.host` capabilities.")
+	} else if spec.NoShell {
+		addRule("Shell execution (`runCmd`) is unavailable in this sandbox.")
+	}
+	if hasEditFileTool && !hasEditHelperGuideline {
+		addRule(editFileToolGuideline)
+	}
+	if hasSearchHistoryTool {
+		addRule(searchHistoryToolGuideline)
+	} else {
+		addRule("Keep stdout concise.")
+	}
+
+	for _, g := range opts.ExtraGuidelines {
+		addRule(g)
+	}
+	return rules
+}
+
+func writeSectionHeading(b *strings.Builder, num int, title string) {
+	if num > 0 {
+		fmt.Fprintf(b, "## %d. %s\n", num, title)
+		return
+	}
+	fmt.Fprintf(b, "## %s\n", title)
+}
+
+func writeRuntimeHelpersSection(b *strings.Builder, num int, spec SandboxSpec, helperDecls string) {
+	fenceLang := "ts"
+	if !isJSTSLanguage(spec.Language) && strings.TrimSpace(spec.Language) != "" {
+		fenceLang = strings.ToLower(strings.TrimSpace(spec.Language))
+	}
+	writeSectionHeading(b, num, "Sandbox Runtime Helpers")
+	if isJSTSLanguage(spec.Language) {
+		b.WriteString("- Preloaded on globalThis (call directly as await readSpan(...) without redefining or importing):\n")
+	} else {
+		b.WriteString("- The sandbox preloads these lightweight local helpers (in-sandbox, no host bridge required):\n")
+	}
+	fmt.Fprintf(b, "```%s\n", fenceLang)
+	b.WriteString(helperDecls)
+	b.WriteString("\n```\n")
+}
+
+func writeHostCapabilitiesSection(b *strings.Builder, num int, decls string) {
+	writeSectionHeading(b, num, "Host Capabilities & Anti-Hallucination")
+	b.WriteString("- Never guess or invent host/SDK function names, parameter shapes, or return types.\n")
+	b.WriteString("- Inspect available schemas or declarations first, and rely strictly on the registered capabilities below:\n")
+	b.WriteString("```ts\n")
+	b.WriteString(decls)
+	b.WriteString("\n```\n")
+}
+
+func writeSafetyBoundarySection(b *strings.Builder, num int) {
+	writeSectionHeading(b, num, "Safety & Approval Boundary")
+	b.WriteString("- Credentials and API secrets remain strictly inside the host process and are never exposed to sandbox code.\n")
+	b.WriteString("- Mutating or sensitive host operations may require explicit user approval; never attempt to bypass, work around, or circumvent a denial.\n")
+}
+
+func appendStaticSections(b *strings.Builder, sections []string) {
 	for _, rawSection := range sections {
 		if trimmed := strings.TrimSpace(rawSection); trimmed != "" {
 			b.WriteByte('\n')
@@ -111,8 +277,6 @@ func buildSystemPrompt(spec SandboxSpec, runtimeDecls, sdkDecls string, sections
 			b.WriteByte('\n')
 		}
 	}
-
-	return b.String()
 }
 
 // BuildSessionEnvBlock builds the initial per-session environment block for the
@@ -154,7 +318,14 @@ func BuildSessionEnvBlockWithSections(cwd string, spec SandboxSpec, sections ...
 }
 
 func appendProjectDoc(b *strings.Builder, cwd, name string) {
-	content, truncated, ok := readBoundedRegularFile(filepath.Join(cwd, name), maxProjectInstructionBytes)
+	path := filepath.Join(cwd, name)
+	// Project docs live in a possibly untrusted repo: refuse symlinks so a
+	// planted AGENTS.md -> ~/.ssh/id_ed25519 cannot smuggle host secrets into
+	// the first user turn.
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	content, truncated, ok := readBoundedRegularFile(path, maxProjectInstructionBytes)
 	if !ok {
 		return
 	}

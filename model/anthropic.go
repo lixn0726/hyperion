@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"hydrion/internal/scrub"
+	"hyperion/internal/scrub"
 )
 
 const (
@@ -93,12 +93,19 @@ type anthropicTool struct {
 	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
+type anthropicImageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
 type anthropicContentBlock struct {
 	Type         string                 `json:"type"`
 	Text         string                 `json:"text,omitempty"`
 	Thinking     string                 `json:"thinking,omitempty"`
 	Signature    string                 `json:"signature,omitempty"`
 	Data         string                 `json:"data,omitempty"`
+	Source       *anthropicImageSource  `json:"source,omitempty"`
 	ID           string                 `json:"id,omitempty"`
 	Name         string                 `json:"name,omitempty"`
 	Input        json.RawMessage        `json:"input,omitempty"`
@@ -169,7 +176,9 @@ func buildAnthropicRequest(req Request) anthropicRequest {
 
 // applyMessageCacheBreakpoints enforces Anthropic's 4-breakpoint ceiling across
 // system + tools + messages by reserving one slot for the rolling message tail
-// and granting remaining slots to explicit breakpoints in earliest-first order.
+// and granting remaining slots to explicit breakpoints in latest-first order.
+// Keeping the LAST N explicit breakpoints pins the longest stable prefix and
+// maximises cache reuse across turns — earlier redundant pins are dropped.
 // Thinking and redacted_thinking blocks are excluded because Anthropic rejects
 // cache_control on them.
 func applyMessageCacheBreakpoints(messages []anthropicMessage, remaining int, ephemeral *anthropicCacheControl) {
@@ -192,17 +201,29 @@ func applyMessageCacheBreakpoints(messages []anthropicMessage, remaining int, ep
 		return
 	}
 
+	// One slot is reserved for the rolling tail (the last cacheable block).
+	// Collect indices of all explicit CacheBreakpoint blocks in the non-tail
+	// range, then keep only the last explicitBudget of them.
 	explicitBudget := remaining - 1
-	for _, block := range cacheable[:len(cacheable)-1] {
-		if block.CacheControl == nil {
-			continue
+	body := cacheable[:len(cacheable)-1]
+	var explicitIdxs []int
+	for i, block := range body {
+		if block.CacheControl != nil {
+			explicitIdxs = append(explicitIdxs, i)
 		}
-		if explicitBudget > 0 {
-			block.CacheControl = ephemeral
-			explicitBudget--
-			continue
+	}
+	keepFrom := 0
+	if len(explicitIdxs) > explicitBudget {
+		keepFrom = len(explicitIdxs) - explicitBudget
+	}
+	kept := make(map[int]bool, explicitBudget)
+	for _, idx := range explicitIdxs[keepFrom:] {
+		kept[idx] = true
+	}
+	for i, block := range body {
+		if block.CacheControl != nil && !kept[i] {
+			block.CacheControl = nil
 		}
-		block.CacheControl = nil
 	}
 	cacheable[len(cacheable)-1].CacheControl = ephemeral
 }
@@ -291,6 +312,19 @@ func convertAnthropicBlock(b Block) (anthropicContentBlock, bool) {
 			ToolUseID:    b.ToolUseID,
 			Content:      b.Text,
 			IsError:      b.IsError,
+			CacheControl: cacheControl,
+		}, true
+	case BlockImage:
+		if !isValidImageBlock(b) {
+			return anthropicContentBlock{}, false
+		}
+		return anthropicContentBlock{
+			Type: "image",
+			Source: &anthropicImageSource{
+				Type:      "base64",
+				MediaType: strings.TrimSpace(b.MediaType),
+				Data:      strings.TrimSpace(b.Data),
+			},
 			CacheControl: cacheControl,
 		}, true
 	default:

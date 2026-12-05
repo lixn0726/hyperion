@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func TestMaxTokensTruncatedToolCallsNotExecuted(t *testing.T) {
@@ -737,10 +737,11 @@ func TestSynthesizeOnMaxStepsGracefulFinalTurnAndResume(t *testing.T) {
 					Usage:      model.Usage{InputTokens: 150, OutputTokens: 25},
 				}, nil, nil
 			},
-			// Final synthesis call (step budget exhausted): Tools MUST be nil and synthesis prompt MUST be last user message.
+			// Final synthesis call (step budget exhausted): tools[] kept identical to normal steps
+			// to preserve the cache prefix; the synthesis prompt suppresses tool calls instead.
 			func(req model.Request) (model.Response, []model.StreamEvent, error) {
-				if len(req.Tools) != 0 {
-					t.Fatalf("expected Tools: nil on final synthesis step, got %+v", req.Tools)
+				if len(req.Tools) == 0 {
+					t.Fatal("expected non-empty Tools on final synthesis step (cache-prefix preservation)")
 				}
 				lastMsg := req.Messages[len(req.Messages)-1]
 				if lastMsg.Role != model.RoleUser || !strings.Contains(extractText(lastMsg), "[Step budget reached: do not call any more tools.") {

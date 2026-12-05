@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1145,13 +1146,16 @@ func TestAnthropicExplicitCacheBreakpointsAndCap(t *testing.T) {
 		}
 
 		msgsWithPrefix := bodyWithPrefix["messages"].([]any)
-		assertHasEphemeralCache(t, msgsWithPrefix[0].(map[string]any)["content"].([]any)[0], "messages[0] (earliest explicit)")
-		for idx := 1; idx <= 3; idx++ {
+		if _, has := msgsWithPrefix[0].(map[string]any)["content"].([]any)[0].(map[string]any)["cache_control"]; has {
+			t.Fatal("messages[0] should have cache_control cleared (latest-first keeps the longer prefix)")
+		}
+		for idx := 1; idx <= 2; idx++ {
 			midBlock := msgsWithPrefix[idx].(map[string]any)["content"].([]any)[0].(map[string]any)
 			if _, has := midBlock["cache_control"]; has {
 				t.Fatalf("messages[%d] should have cache_control cleared due to 4-breakpoint cap", idx)
 			}
 		}
+		assertHasEphemeralCache(t, msgsWithPrefix[3].(map[string]any)["content"].([]any)[0], "messages[3] (latest explicit)")
 		assertHasEphemeralCache(t, msgsWithPrefix[4].(map[string]any)["content"].([]any)[0], "messages[4] (rolling tail)")
 
 		rawMessagesOnly, bodyMessagesOnly := marshalAnthropicPayload(t, Request{
@@ -1162,15 +1166,11 @@ func TestAnthropicExplicitCacheBreakpointsAndCap(t *testing.T) {
 			t.Fatalf("expected 4 total cache_control markers without system/tools, got %d in %s", count, rawMessagesOnly)
 		}
 		msgsOnly := bodyMessagesOnly["messages"].([]any)
-		for idx := 0; idx <= 2; idx++ {
-			assertHasEphemeralCache(t, msgsOnly[idx].(map[string]any)["content"].([]any)[0], "earliest explicit slot")
+		if _, has := msgsOnly[0].(map[string]any)["content"].([]any)[0].(map[string]any)["cache_control"]; has {
+			t.Fatal("messages[0] should have cache_control cleared (latest-first drops earliest)")
 		}
-		if _, has := msgsOnly[3].(map[string]any)["cache_control"].([]any); has {
-			t.Fatal("unexpected top-level cache_control on message")
-		}
-		fourthBlock := msgsOnly[3].(map[string]any)["content"].([]any)[0].(map[string]any)
-		if _, has := fourthBlock["cache_control"]; has {
-			t.Fatal("messages[3] should have cache_control cleared when 5 blocks request breakpoints")
+		for idx := 1; idx <= 3; idx++ {
+			assertHasEphemeralCache(t, msgsOnly[idx].(map[string]any)["content"].([]any)[0], fmt.Sprintf("messages[%d] (latest explicit slot)", idx))
 		}
 		assertHasEphemeralCache(t, msgsOnly[4].(map[string]any)["content"].([]any)[0], "messages[4] (rolling tail)")
 	})
@@ -1223,4 +1223,162 @@ func countCacheControlMarkers(node any) int {
 	default:
 		return 0
 	}
+}
+
+func TestImageBlockSerialization(t *testing.T) {
+	img := ImageBlock("  image/png  ", "  iVBORw0KGgo=  ")
+	if img.Kind != BlockImage || img.MediaType != "image/png" || img.Data != "iVBORw0KGgo=" {
+		t.Fatalf("ImageBlock = %+v, want trimmed BlockImage", img)
+	}
+	invalidImg := Block{Kind: BlockImage, MediaType: "image/png", Data: ""}
+
+	t.Run("anthropic_image_and_skip_invalid", func(t *testing.T) {
+		raw, body := marshalAnthropicPayload(t, Request{
+			Model: "claude-sonnet-4-5",
+			Messages: []Message{
+				{
+					Role: RoleUser,
+					Blocks: []Block{
+						{Kind: BlockText, Text: "describe"},
+						img,
+						invalidImg,
+					},
+				},
+			},
+		})
+		msgs := body["messages"].([]any)
+		content := msgs[0].(map[string]any)["content"].([]any)
+		if len(content) != 2 {
+			t.Fatalf("expected 2 blocks (text + valid image), got %d in %s", len(content), raw)
+		}
+		imgNode := content[1].(map[string]any)
+		if imgNode["type"] != "image" {
+			t.Fatalf("expected type=image, got %v", imgNode["type"])
+		}
+		src := imgNode["source"].(map[string]any)
+		if src["type"] != "base64" || src["media_type"] != "image/png" || src["data"] != "iVBORw0KGgo=" {
+			t.Fatalf("unexpected anthropic image source: %+v", src)
+		}
+		assertHasEphemeralCache(t, imgNode, "anthropic image tail")
+	})
+
+	t.Run("openai_chat_text_only_plain_string_vs_multimodal_array", func(t *testing.T) {
+		textOnly := buildOpenAIRequest(Request{
+			Model: "gpt-4o",
+			Messages: []Message{
+				{Role: RoleUser, Blocks: []Block{{Kind: BlockText, Text: "plain text"}, invalidImg}},
+			},
+		})
+		rawTextOnly, err := json.Marshal(textOnly)
+		if err != nil {
+			t.Fatalf("marshal text-only openai req: %v", err)
+		}
+		var textBody map[string]any
+		if err := json.Unmarshal(rawTextOnly, &textBody); err != nil {
+			t.Fatalf("unmarshal text-only openai req: %v", err)
+		}
+		textMsg := textBody["messages"].([]any)[0].(map[string]any)
+		if contentStr, ok := textMsg["content"].(string); !ok || contentStr != "plain text" {
+			t.Fatalf("expected plain string content for text-only message, got %T %#v", textMsg["content"], textMsg["content"])
+		}
+
+		multimodal := buildOpenAIRequest(Request{
+			Model: "gpt-4o",
+			Messages: []Message{
+				{
+					Role: RoleUser,
+					Blocks: []Block{
+						{Kind: BlockToolResult, ToolUseID: "call_1", Text: "ok"},
+						{Kind: BlockText, Text: "analyze "},
+						{Kind: BlockText, Text: "this"},
+						img,
+						invalidImg,
+					},
+				},
+				{
+					Role:   RoleUser,
+					Blocks: []Block{{Kind: BlockText, Text: ""}, ImageBlock("image/jpeg", "/9j/4AAQ")},
+				},
+			},
+		})
+		rawMM, err := json.Marshal(multimodal)
+		if err != nil {
+			t.Fatalf("marshal multimodal openai req: %v", err)
+		}
+		var mmBody map[string]any
+		if err := json.Unmarshal(rawMM, &mmBody); err != nil {
+			t.Fatalf("unmarshal multimodal openai req: %v", err)
+		}
+		msgs := mmBody["messages"].([]any)
+		if len(msgs) != 3 {
+			t.Fatalf("expected 3 messages (tool, user mm, user image-only), got %d: %s", len(msgs), rawMM)
+		}
+		if msgs[0].(map[string]any)["role"] != "tool" || msgs[0].(map[string]any)["content"] != "ok" {
+			t.Fatalf("unexpected tool message: %v", msgs[0])
+		}
+		parts := msgs[1].(map[string]any)["content"].([]any)
+		if len(parts) != 2 {
+			t.Fatalf("expected 2 content parts (text + image_url), got %v", parts)
+		}
+		if parts[0].(map[string]any)["type"] != "text" || parts[0].(map[string]any)["text"] != "analyze this" {
+			t.Fatalf("unexpected text part: %v", parts[0])
+		}
+		imgPart := parts[1].(map[string]any)
+		if imgPart["type"] != "image_url" || imgPart["image_url"].(map[string]any)["url"] != "data:image/png;base64,iVBORw0KGgo=" {
+			t.Fatalf("unexpected image_url part: %v", imgPart)
+		}
+		imgOnlyParts := msgs[2].(map[string]any)["content"].([]any)
+		if len(imgOnlyParts) != 1 || imgOnlyParts[0].(map[string]any)["type"] != "image_url" {
+			t.Fatalf("expected image-only message to omit empty text part, got %v", imgOnlyParts)
+		}
+	})
+
+	t.Run("openai_responses_input_image", func(t *testing.T) {
+		req := buildOpenAIResponsesRequest(Request{
+			Model: "gpt-5.3-codex",
+			Messages: []Message{
+				{
+					Role: RoleUser,
+					Blocks: []Block{
+						{Kind: BlockText, Text: "inspect image"},
+						img,
+						invalidImg,
+					},
+				},
+				{
+					Role:   RoleUser,
+					Blocks: []Block{{Kind: BlockText, Text: ""}, ImageBlock("image/webp", "UklGRg==")},
+				},
+			},
+		})
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal responses req: %v", err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatalf("unmarshal responses req: %v", err)
+		}
+		input := body["input"].([]any)
+		if len(input) != 2 {
+			t.Fatalf("expected 2 input items, got %d: %s", len(input), raw)
+		}
+		c0 := input[0].(map[string]any)["content"].([]any)
+		if len(c0) != 2 {
+			t.Fatalf("expected 2 parts in input[0], got %v", c0)
+		}
+		if c0[0].(map[string]any)["type"] != "input_text" || c0[0].(map[string]any)["text"] != "inspect image" {
+			t.Fatalf("unexpected c0[0]: %v", c0[0])
+		}
+		if c0[1].(map[string]any)["type"] != "input_image" || c0[1].(map[string]any)["image_url"] != "data:image/png;base64,iVBORw0KGgo=" {
+			t.Fatalf("unexpected c0[1]: %v", c0[1])
+		}
+		if _, hasText := c0[1].(map[string]any)["text"]; hasText {
+			t.Fatalf("input_image must omit text field, got %v", c0[1])
+		}
+		c1 := input[1].(map[string]any)["content"].([]any)
+		if len(c1) != 1 || c1[0].(map[string]any)["type"] != "input_image" || c1[0].(map[string]any)["image_url"] != "data:image/webp;base64,UklGRg==" {
+			t.Fatalf("expected image-only responses item without empty input_text, got %v", c1)
+		}
+	})
 }

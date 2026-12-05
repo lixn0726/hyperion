@@ -2,7 +2,7 @@
 //   - Outer loop: runs TurnLifecycleHook, appends userPrompt, runs the inner loop, then drains queued followUp prompts.
 //   - Inner loop: projects outbound context via Extensions, streams model steps, guards against truncated tool
 //     calls, executes tool batches with forward-completed 1:1 tool_results, and consumes mid-turn steering.
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -13,8 +13,8 @@ import (
 	"strings"
 	"sync"
 
-	"hydrion/internal/scrub"
-	"hydrion/model"
+	"hyperion/internal/scrub"
+	"hyperion/model"
 )
 
 const (
@@ -24,7 +24,7 @@ const (
 )
 
 // ErrMaxStepsReached indicates a turn hit Config.MaxSteps before the model produced a final reply.
-var ErrMaxStepsReached = errors.New("hydrion: max steps reached")
+var ErrMaxStepsReached = errors.New("hyperion: max steps reached")
 
 // TurnOutcome classifies the terminal settlement status of a RunTurn invocation.
 type TurnOutcome string
@@ -70,6 +70,7 @@ type Event struct {
 	Result     *ExecResult
 	HostCall   *HostCallRecord
 	Compaction *CompactionResult
+	CallUsage  model.Usage
 	TurnUsage  model.Usage
 	TotalUsage model.Usage
 	ToolCallID string
@@ -161,7 +162,13 @@ func classifyTurnOutcome(ctx context.Context, err error) TurnOutcome {
 
 // RunTurn appends userPrompt and runs the dual-loop runtime until no tool calls,
 // steering messages, or queued follow-up prompts remain.
-func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(Event)) (res TurnResult, turnErr error) {
+func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(Event)) (TurnResult, error) {
+	return s.RunTurnWithBlocks(ctx, userPrompt, nil, onEvent)
+}
+
+// RunTurnWithBlocks appends userPrompt and extraBlocks (such as BlockImage) and runs
+// the dual-loop runtime until no tool calls, steering messages, or follow-up prompts remain.
+func (s *Session) RunTurnWithBlocks(ctx context.Context, userPrompt string, extraBlocks []model.Block, onEvent func(Event)) (res TurnResult, turnErr error) {
 	release, err := s.beginOperation()
 	if err != nil {
 		return TurnResult{}, err
@@ -170,8 +177,10 @@ func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(E
 	opCtx, endCancel := s.beginCancelable(ctx)
 	defer endCancel()
 
-	if strings.TrimSpace(userPrompt) == "" {
-		return TurnResult{}, errors.New("hydrion: user prompt is empty")
+	cleanedExtra := sanitizeExtraUserBlocks(extraBlocks)
+	hasImage := hasValidImageBlock(cleanedExtra)
+	if strings.TrimSpace(userPrompt) == "" && !hasImage {
+		return TurnResult{}, errors.New("hyperion: user prompt is empty")
 	}
 
 	candidateTurn := s.TurnCount() + 1
@@ -180,7 +189,10 @@ func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(E
 		return TurnResult{}, err
 	}
 	if strings.TrimSpace(effectivePrompt) == "" {
-		return TurnResult{}, errors.New("hydrion: user prompt is empty")
+		if !hasImage {
+			return TurnResult{}, errors.New("hyperion: user prompt is empty")
+		}
+		effectivePrompt = ""
 	}
 
 	turn := s.incrementTurn()
@@ -223,11 +235,15 @@ func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(E
 	// Inject workspace metadata only once before any conversation or compaction baseline exists
 	// so retain-none compaction never re-injects <session_env> onto later turns.
 	if s.shouldInjectSessionEnv() {
-		wireContent = s.EffectiveSessionEnv() + "\n\n" + effectivePrompt
+		if effectivePrompt != "" {
+			wireContent = s.EffectiveSessionEnv() + "\n\n" + effectivePrompt
+		} else {
+			wireContent = s.EffectiveSessionEnv()
+		}
 	}
 
 	rollbackCheckpoint := s.messageSliceLen()
-	s.appendUserText(turn, effectivePrompt, wireContent)
+	s.appendUserBlocks(turn, effectivePrompt, wireContent, cleanedExtra)
 
 	var turnUsage model.Usage
 	turnSteps := 0
@@ -246,7 +262,7 @@ func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(E
 			}, innerErr
 		}
 
-		nextPrompt, ok := s.queue.dequeueFollowUp()
+		nextItem, ok := s.queue.dequeueFollowUpItem()
 		if !ok {
 			_ = s.trace.RecordTurnSummary(turn, turnSteps, turnUsage, stopReason, "")
 			return TurnResult{
@@ -264,10 +280,10 @@ func (s *Session) RunTurn(ctx context.Context, userPrompt string, onEvent func(E
 			Kind:   EventFollowUp,
 			Turn:   turn,
 			TurnID: turnID,
-			Text:   nextPrompt,
+			Text:   nextItem.text,
 		})
 		rollbackCheckpoint = s.messageSliceLen()
-		s.appendUserText(turn, nextPrompt, nextPrompt)
+		s.appendUserBlocks(turn, nextItem.text, nextItem.text, nextItem.blocks)
 	}
 }
 
@@ -296,6 +312,8 @@ func (s *Session) runInnerLoop(
 		s.emitEvent(onEvent, Event{
 			Kind:       EventUsage,
 			Turn:       turn,
+			TurnID:     formatTurnID(turn),
+			CallUsage:  resp.Usage,
 			TurnUsage:  *turnUsage,
 			TotalUsage: cumulativeUsage,
 		})
@@ -304,9 +322,9 @@ func (s *Session) runInnerLoop(
 
 		calls := extractToolCalls(resp.Message)
 		if len(calls) == 0 {
-			if steering := s.queue.drainSteering(); len(steering) > 0 {
+			if steering := s.queue.drainSteeringItems(); len(steering) > 0 {
 				rollbackCheckpoint = s.messageSliceLen()
-				s.appendSteeringMessages(turn, steering, onEvent)
+				s.appendSteeringItems(turn, steering, onEvent)
 				continue
 			}
 			return extractText(resp.Message), resp.StopReason, nil
@@ -330,9 +348,9 @@ func (s *Session) runInnerLoop(
 			return "", "", execErr
 		}
 
-		if steering := s.queue.drainSteering(); len(steering) > 0 {
+		if steering := s.queue.drainSteeringItems(); len(steering) > 0 {
 			rollbackCheckpoint = s.messageSliceLen()
-			s.appendSteeringMessages(turn, steering, onEvent)
+			s.appendSteeringItems(turn, steering, onEvent)
 		}
 	}
 
@@ -358,6 +376,8 @@ func (s *Session) runMaxStepsSynthesis(
 	s.emitEvent(onEvent, Event{
 		Kind:       EventUsage,
 		Turn:       turn,
+		TurnID:     formatTurnID(turn),
+		CallUsage:  resp.Usage,
 		TurnUsage:  *turnUsage,
 		TotalUsage: cumulativeUsage,
 	})
@@ -384,7 +404,10 @@ func (s *Session) streamStep(ctx context.Context, turn int, onEvent func(Event))
 }
 
 func (s *Session) streamSynthesisStep(ctx context.Context, turn int, onEvent func(Event)) (model.Response, error) {
-	return s.streamStepWith(ctx, turn, nil, maxStepsSynthesisPrompt, onEvent)
+	// Keep the same tools[] as a normal step to avoid busting the cache prefix.
+	// The synthesis prompt already instructs the model not to call any tools;
+	// sanitizeSynthesisMessage strips any stray tool_call blocks from the reply.
+	return s.streamStepWith(ctx, turn, s.activeTools(), maxStepsSynthesisPrompt, onEvent)
 }
 
 func (s *Session) streamStepWith(
@@ -586,19 +609,66 @@ func (s *Session) rollbackMessages(checkpoint int) {
 	}
 }
 
-func (s *Session) appendUserText(turn int, rawText, wireText string) {
-	_ = s.trace.RecordUserMessage(turn, rawText, wireText)
+func (s *Session) appendUserBlocks(turn int, rawText, wireText string, extraBlocks []model.Block) {
+	cleanedExtra := sanitizeExtraUserBlocks(extraBlocks)
+	_ = s.trace.RecordUserMessageWithBlocks(turn, rawText, wireText, cleanedExtra)
 	traceSeq := s.trace.LastSeq()
+	blocks := buildUserMessageBlocks(wireText, cleanedExtra)
 	s.metaMu.Lock()
 	seq := s.nextSeqLocked(traceSeq)
 	s.messages = append(s.messages, SequencedMessage{
 		Seq: seq,
 		Msg: model.Message{
 			Role:   model.RoleUser,
-			Blocks: []model.Block{{Kind: model.BlockText, Text: wireText}},
+			Blocks: blocks,
 		},
 	})
 	s.metaMu.Unlock()
+}
+
+func buildUserMessageBlocks(wireText string, extraBlocks []model.Block) []model.Block {
+	blocks := make([]model.Block, 0, 1+len(extraBlocks))
+	if wireText != "" || len(extraBlocks) == 0 {
+		blocks = append(blocks, model.Block{Kind: model.BlockText, Text: wireText})
+	}
+	for _, blk := range extraBlocks {
+		blocks = append(blocks, cloneBlock(blk))
+	}
+	return blocks
+}
+
+func isValidImageBlock(b model.Block) bool {
+	return b.Kind == model.BlockImage && strings.TrimSpace(b.MediaType) != "" && strings.TrimSpace(b.Data) != ""
+}
+
+func hasValidImageBlock(blocks []model.Block) bool {
+	return slices.ContainsFunc(blocks, isValidImageBlock)
+}
+
+func sanitizeExtraUserBlocks(blocks []model.Block) []model.Block {
+	if len(blocks) == 0 {
+		return nil
+	}
+	out := make([]model.Block, 0, len(blocks))
+	for _, blk := range blocks {
+		if blk.Kind == model.BlockImage {
+			if !isValidImageBlock(blk) {
+				continue
+			}
+			blk.MediaType = strings.TrimSpace(blk.MediaType)
+			blk.Data = strings.TrimSpace(blk.Data)
+			out = append(out, cloneBlock(blk))
+			continue
+		}
+		if (blk.Kind == model.BlockText || blk.Kind == "") && blk.Text == "" {
+			continue
+		}
+		out = append(out, cloneBlock(blk))
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (s *Session) appendAssistantMessage(turn int, msg model.Message) {
@@ -627,14 +697,14 @@ func (s *Session) appendToolResults(turn int, results []model.Block) {
 	s.metaMu.Unlock()
 }
 
-func (s *Session) appendSteeringMessages(turn int, texts []string, onEvent func(Event)) {
-	for _, text := range texts {
+func (s *Session) appendSteeringItems(turn int, items []queuedInput, onEvent func(Event)) {
+	for _, item := range items {
 		s.emitEvent(onEvent, Event{
 			Kind: EventSteering,
 			Turn: turn,
-			Text: text,
+			Text: item.text,
 		})
-		s.appendUserText(turn, text, text)
+		s.appendUserBlocks(turn, item.text, item.text, item.blocks)
 	}
 }
 

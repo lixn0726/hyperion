@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 func TestOpenHappyPathZeroConfigDiscoveryAndEndToEndPrompt(t *testing.T) {
@@ -63,7 +63,7 @@ func TestOpenHappyPathZeroConfigDiscoveryAndEndToEndPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prompt failed: %v", err)
 	}
-	if res.Reply != "hello from sdk" || res.Outcome != hydrion.TurnCompleted {
+	if res.Reply != "hello from sdk" || res.Outcome != hyperion.TurnCompleted {
 		t.Fatalf("unexpected TurnResult: %+v", res)
 	}
 	if st := sess.State(); st.Provider != APIOpenAI || st.Model != "local/gpt-6.2-sol" || st.RequestModel != "gpt-6.2-sol" {
@@ -79,7 +79,24 @@ func TestCreateSessionDefaultsReadOnlyToolsSkillsAndModelFallback(t *testing.T) 
 			return &scriptedClient{
 				provider: APIOpenAI,
 				handler: func(_ context.Context, _ int, req model.Request, _ func(model.StreamEvent)) (model.Response, error) {
-					if len(req.Tools) == 0 {
+					// Detect the synthesis step by the transient prompt injected as the last user message.
+					isSynthesisStep := func() bool {
+						msgs := req.Messages
+						if len(msgs) == 0 {
+							return false
+						}
+						last := msgs[len(msgs)-1]
+						if last.Role != model.RoleUser {
+							return false
+						}
+						for _, b := range last.Blocks {
+							if b.Kind == model.BlockText && strings.Contains(b.Text, "Step budget reached") {
+								return true
+							}
+						}
+						return false
+					}()
+					if isSynthesisStep {
 						return model.Response{
 							Message:    model.Message{Role: model.RoleAssistant, Blocks: []model.Block{{Kind: model.BlockText, Text: "synthesized answer"}}},
 							StopReason: "end_turn",
@@ -120,7 +137,7 @@ func TestCreateSessionDefaultsReadOnlyToolsSkillsAndModelFallback(t *testing.T) 
 			t.Fatalf("expected synthesized stop on max steps, got res=%+v err=%v", res, err)
 		}
 
-		// Explicit false: strict hydrion.ErrMaxStepsReached.
+		// Explicit false: strict hyperion.ErrMaxStepsReached.
 		sessStrict, _, err := Open(ctx,
 			WithOptions(Options{DisableLocalDiscovery: true, DisableEnvDiscovery: true}),
 			WithInMemory(),
@@ -135,7 +152,7 @@ func TestCreateSessionDefaultsReadOnlyToolsSkillsAndModelFallback(t *testing.T) 
 		}
 		defer func() { _ = sessStrict.Close(ctx) }()
 
-		if _, err := sessStrict.Prompt(ctx, "loop once", nil); !errors.Is(err, hydrion.ErrMaxStepsReached) {
+		if _, err := sessStrict.Prompt(ctx, "loop once", nil); !errors.Is(err, hyperion.ErrMaxStepsReached) {
 			t.Fatalf("expected ErrMaxStepsReached when SynthesizeOnMaxSteps=false, got %v", err)
 		}
 	})
@@ -161,7 +178,7 @@ func TestCreateSessionDefaultsReadOnlyToolsSkillsAndModelFallback(t *testing.T) 
 		defer func() { _ = sess.Close(ctx) }()
 
 		st := sess.State()
-		if !st.ReadOnly || st.Sandbox.Filesystem != hydrion.FilesystemWorkspaceRO || st.HostCapCount != 1 {
+		if !st.ReadOnly || st.Sandbox.Filesystem != hyperion.FilesystemWorkspaceRO || st.HostCapCount != 1 {
 			t.Fatalf("unexpected ReadOnly state (expected 1 RO workspace cap): %+v", st)
 		}
 
@@ -188,7 +205,7 @@ func TestCreateSessionDefaultsReadOnlyToolsSkillsAndModelFallback(t *testing.T) 
 	t.Run("Resume surfaces ModelFallback when saved model is unavailable", func(t *testing.T) {
 		traceRoot := t.TempDir()
 		ws := t.TempDir()
-		bucket := hydrion.WorkspaceTraceDir(traceRoot, ws)
+		bucket := hyperion.WorkspaceTraceDir(traceRoot, ws)
 		seedTracedSession(t, bucket, "sess-old-model", ws, "removed-vendor/ancient-model", false, false, time.Now())
 
 		mr := NewInMemoryModelRuntime(
@@ -216,7 +233,7 @@ func TestCreateSessionDefaultsReadOnlyToolsSkillsAndModelFallback(t *testing.T) 
 		if len(res.Diagnostics) == 0 || !strings.Contains(res.Diagnostics[len(res.Diagnostics)-1].Message, "removed-vendor/ancient-model") {
 			t.Fatalf("expected ModelFallback warning diagnostic, got %+v", res.Diagnostics)
 		}
-		if !hydrion.SameWorkDir(res.Session.State().WorkDir, ws) {
+		if !hyperion.SameWorkDir(res.Session.State().WorkDir, ws) {
 			t.Fatalf("expected resumed session to inherit saved WorkDir %q, got %q", ws, res.Session.State().WorkDir)
 		}
 	})
@@ -234,7 +251,7 @@ func TestCreateSessionAtomicRollbackOnMidwayFailure(t *testing.T) {
 			WithModelClient(&scriptedClient{}),
 			WithMCPConfigs(helperMCPConfig("demo", "", marker)),
 			WithMCPConnectTimeout(5*time.Second),
-			WithSandboxFactory(func(bool) (hydrion.Sandbox, error) {
+			WithSandboxFactory(func(bool) (hyperion.Sandbox, error) {
 				return nil, errors.New("sandbox init exploded")
 			}),
 		)
@@ -244,11 +261,11 @@ func TestCreateSessionAtomicRollbackOnMidwayFailure(t *testing.T) {
 		waitForFile(t, marker, 3*time.Second)
 	})
 
-	t.Run("hydrion.NewSession error rolls back owned Sandbox and MCP server", func(t *testing.T) {
+	t.Run("hyperion.NewSession error rolls back owned Sandbox and MCP server", func(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), "sess-fail.exited")
 		var createdSB *recordingSandbox
 
-		// Collide with built-in tool "run_code" so hydrion.NewSession fails AFTER Sandbox + MCP are open.
+		// Collide with built-in tool "run_code" so hyperion.NewSession fails AFTER Sandbox + MCP are open.
 		_, err := CreateSession(ctx,
 			WithOptions(Options{DisableLocalDiscovery: true, DisableEnvDiscovery: true}),
 			WithInMemory(),
@@ -256,7 +273,7 @@ func TestCreateSessionAtomicRollbackOnMidwayFailure(t *testing.T) {
 			WithModelClient(&scriptedClient{}),
 			WithMCPConfigs(helperMCPConfig("demo", "", marker)),
 			WithMCPConnectTimeout(5*time.Second),
-			WithSandboxFactory(func(bool) (hydrion.Sandbox, error) {
+			WithSandboxFactory(func(bool) (hyperion.Sandbox, error) {
 				createdSB = &recordingSandbox{}
 				return createdSB, nil
 			}),
@@ -269,5 +286,146 @@ func TestCreateSessionAtomicRollbackOnMidwayFailure(t *testing.T) {
 			t.Fatalf("expected owned Sandbox to be closed on NewSession rollback, got %+v", createdSB)
 		}
 		waitForFile(t, marker, 3*time.Second)
+	})
+}
+
+func TestCreateSessionPromptPrefixOverrideAndToolGuidelines(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("WithTools PromptGuidelines flow into default SystemPrompt", func(t *testing.T) {
+		sess, _, err := Open(ctx,
+			WithOptions(Options{DisableLocalDiscovery: true, DisableEnvDiscovery: true}),
+			WithInMemory(),
+			WithWorkDir(t.TempDir()),
+			WithModelClient(&scriptedClient{}),
+			WithSandbox(&recordingSandbox{}),
+			WithTools(ToolSpec{
+				Name:        "query_metrics",
+				Description: "Query telemetry metrics",
+				PromptGuidelines: []string{
+					"  Use `query_metrics` before guessing service latency.  ",
+					"",
+					"Always pass an explicit time window to `query_metrics`.",
+				},
+				Execute: func(context.Context, json.RawMessage) (string, error) { return "ok", nil },
+			}),
+		)
+		if err != nil {
+			t.Fatalf("Open(WithTools guidelines) failed: %v", err)
+		}
+		defer func() { _ = sess.Close(ctx) }()
+
+		sys := sess.PromptSnapshot().SystemPrompt
+		for _, want := range []string{
+			"## 1. Execution Model (Code-First)",
+			"- Use `query_metrics` before guessing service latency.",
+			"- Always pass an explicit time window to `query_metrics`.",
+		} {
+			if !strings.Contains(sys, want) {
+				t.Fatalf("expected %q in SystemPrompt:\n%s", want, sys)
+			}
+		}
+	})
+
+	t.Run("WithSystemPromptPrefixOverride without HostBridge omits host capability sections", func(t *testing.T) {
+		sess, _, err := Open(ctx,
+			WithOptions(Options{DisableLocalDiscovery: true, DisableEnvDiscovery: true}),
+			WithInMemory(),
+			WithWorkDir(t.TempDir()),
+			WithModelClient(&scriptedClient{}),
+			WithSandbox(&recordingSandbox{}),
+			WithSystemPromptPrefixOverride("You are a specialized release reviewer."),
+			WithAppendSystemPrompt("TRAILING_REVIEW_RULE"),
+		)
+		if err != nil {
+			t.Fatalf("Open(prefix override no bridge) failed: %v", err)
+		}
+		defer func() { _ = sess.Close(ctx) }()
+
+		sys := sess.PromptSnapshot().SystemPrompt
+		if !strings.HasPrefix(sys, "You are a specialized release reviewer.\n") {
+			t.Fatalf("expected custom prefix at start of SystemPrompt:\n%s", sys)
+		}
+		if strings.Contains(sys, "You are a code-first engineering agent.") {
+			t.Fatalf("default persona should be replaced by prefix override:\n%s", sys)
+		}
+		if strings.Contains(sys, "Host Capabilities & Anti-Hallucination") || strings.Contains(sys, "Safety & Approval Boundary") {
+			t.Fatalf("host capability / safety sections must be omitted when no HostBridge is mounted:\n%s", sys)
+		}
+		if !strings.Contains(sys, "TRAILING_REVIEW_RULE") {
+			t.Fatalf("expected trailing appended section to be preserved:\n%s", sys)
+		}
+	})
+
+	t.Run("WithSystemPromptPrefixOverride with WorkspaceCaps preserves host capabilities and safety boundary", func(t *testing.T) {
+		sess, _, err := Open(ctx,
+			WithOptions(Options{DisableLocalDiscovery: true, DisableEnvDiscovery: true}),
+			WithInMemory(),
+			WithWorkDir(t.TempDir()),
+			WithModelClient(&scriptedClient{}),
+			WithSandbox(&recordingSandbox{}),
+			WithWorkspaceCaps(true),
+			WithSystemPromptPrefixOverride("Custom prefix with host bridge."),
+			WithAppendSystemPrompt("TRAILING_CAP_RULE"),
+		)
+		if err != nil {
+			t.Fatalf("Open(prefix override with bridge) failed: %v", err)
+		}
+		defer func() { _ = sess.Close(ctx) }()
+
+		sys := sess.PromptSnapshot().SystemPrompt
+		if !strings.HasPrefix(sys, "Custom prefix with host bridge.\n") {
+			t.Fatalf("expected custom prefix at start of SystemPrompt:\n%s", sys)
+		}
+		if strings.Contains(sys, "You are a code-first engineering agent.") {
+			t.Fatalf("default persona should be replaced by prefix override:\n%s", sys)
+		}
+		for _, want := range []string{
+			"## Host Capabilities & Anti-Hallucination",
+			"## Safety & Approval Boundary",
+			"TRAILING_CAP_RULE",
+		} {
+			if !strings.Contains(sys, want) {
+				t.Fatalf("expected %q in overridden SystemPrompt with HostBridge:\n%s", want, sys)
+			}
+		}
+	})
+
+	t.Run("CreateSessionFromServices inherits and allows overriding SystemPromptPrefixOverride", func(t *testing.T) {
+		svc, err := CreateServices(ctx,
+			WithOptions(Options{DisableLocalDiscovery: true, DisableEnvDiscovery: true}),
+			WithWorkDir(t.TempDir()),
+			WithSystemPromptPrefixOverride("Service-level custom prefix."),
+		)
+		if err != nil {
+			t.Fatalf("CreateServices failed: %v", err)
+		}
+
+		resInherited, err := CreateSessionFromServices(ctx, svc,
+			WithInMemory(),
+			WithModelClient(&scriptedClient{}),
+			WithSandbox(&recordingSandbox{}),
+		)
+		if err != nil {
+			t.Fatalf("CreateSessionFromServices(inherited) failed: %v", err)
+		}
+		defer func() { _ = resInherited.Session.Close(ctx) }()
+		if !strings.HasPrefix(resInherited.Session.PromptSnapshot().SystemPrompt, "Service-level custom prefix.\n") {
+			t.Fatalf("expected inherited service prefix:\n%s", resInherited.Session.PromptSnapshot().SystemPrompt)
+		}
+
+		resOverridden, err := CreateSessionFromServices(ctx, svc,
+			WithInMemory(),
+			WithModelClient(&scriptedClient{}),
+			WithSandbox(&recordingSandbox{}),
+			WithSystemPromptPrefixOverride("Session-level custom prefix."),
+		)
+		if err != nil {
+			t.Fatalf("CreateSessionFromServices(overridden) failed: %v", err)
+		}
+		defer func() { _ = resOverridden.Session.Close(ctx) }()
+		if !strings.HasPrefix(resOverridden.Session.PromptSnapshot().SystemPrompt, "Session-level custom prefix.\n") {
+			t.Fatalf("expected session-level prefix override:\n%s", resOverridden.Session.PromptSnapshot().SystemPrompt)
+		}
 	})
 }
