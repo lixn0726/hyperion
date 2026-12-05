@@ -1,6 +1,6 @@
 // context_wire.go implements two-slot wire message projection, <session_env> header extraction,
 // stale tool-output freezing, protocol-safe split boundary detection, and history-search visibility.
-package hydrion
+package hyperion
 
 import (
 	"cmp"
@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func freezeStaleToolOutputs(messages []SequencedMessage, coveredThroughSeq int, artifacts map[string]ArchivedOutputRef, frozen map[string]string, archiveOutputBytes, keepRecentRawSteps int) {
@@ -173,11 +173,15 @@ func uncoveredSpan(messages []SequencedMessage, coveredThroughSeq int) (int, int
 
 func lastRealUserIndex(messages []SequencedMessage, startIdx int) int {
 	for idx := len(messages) - 1; idx >= startIdx; idx-- {
-		if msg := messages[idx].Msg; msg.Role == model.RoleUser && !hasToolResultBlock(msg) && strings.TrimSpace(extractText(msg)) != "" {
+		if msg := messages[idx].Msg; msg.Role == model.RoleUser && !hasToolResultBlock(msg) && (strings.TrimSpace(extractText(msg)) != "" || hasImageBlock(msg)) {
 			return idx
 		}
 	}
 	return -1
+}
+
+func hasImageBlock(msg model.Message) bool {
+	return slices.ContainsFunc(msg.Blocks, func(b model.Block) bool { return b.Kind == model.BlockImage })
 }
 
 func isUnsafeSplitAt(msgs []SequencedMessage, idx int) bool {
@@ -220,6 +224,8 @@ func formatTranscriptBlock(blk model.Block, frozen map[string]string) string {
 		return fmt.Sprintf("tool_call(%s id=%s): %s\n", blk.Name, blk.ID, string(blk.Input))
 	case model.BlockToolResult:
 		return fmt.Sprintf("tool_result(id=%s error=%t): %s\n", blk.ToolUseID, blk.IsError, cmp.Or(frozen[blk.ToolUseID], blk.Text))
+	case model.BlockImage:
+		return fmt.Sprintf("[image attachment (%s)]\n", cmp.Or(blk.MediaType, "image"))
 	}
 	return ""
 }

@@ -1,4 +1,4 @@
-// Command 06-rpc-client demonstrates spawning `hydrion -mode rpc` over stdio via
+// Command 06-rpc-client demonstrates spawning `hyperion -mode rpc` over stdio via
 // rpc.DialProcess, registering a fail-closed ApprovalHandler and event subscriber,
 // running a race-free PromptAndWait turn, forking the session, and shutting down cleanly.
 package main
@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"hydrion/rpc"
+	"hyperion/rpc"
 )
 
 func main() {
@@ -22,8 +22,8 @@ func main() {
 }
 
 func run() error {
-	binaryPath := flag.String("bin", "", "path to hydrion binary (defaults to hydrion in PATH)")
-	modelName := flag.String("model", "", "optional -model flag forwarded to hydrion -mode rpc")
+	binaryPath := flag.String("bin", "", "path to hyperion binary (defaults to hyperion in PATH)")
+	modelName := flag.String("model", "", "optional -model flag forwarded to hyperion -mode rpc")
 	readOnly := flag.Bool("read-only", true, "run the RPC child in read-only sandbox mode")
 	flag.Parse()
 

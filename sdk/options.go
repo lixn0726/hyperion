@@ -6,32 +6,37 @@ import (
 	"strings"
 	"time"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 // Option configures SDK service, session, and runtime construction.
 type Option func(*Options)
 
 // SandboxFactory builds a fresh Sandbox for each created, resumed, or forked session.
-type SandboxFactory func(readOnly bool) (hydrion.Sandbox, error)
+type SandboxFactory func(readOnly bool) (hyperion.Sandbox, error)
 
 // Options holds the complete configuration surface for CreateServices, CreateSession,
 // Open, and NewRuntime. Zero values select safe defaults.
 type Options struct {
 	WorkDir, HomeDir, TraceDir        string
+	BunBin                            string
 	TraceDirExplicit, WorkDirExplicit bool
 	Provider, Model, ReasoningEffort  string
 	BaseURL, APIKey                   string
 	Headers                           map[string]string
 	MaxSteps, MaxTokens               int
 	ReadOnly                          bool
+	SafetyMode                        hyperion.SafetyMode
+	SandboxRuntime                    hyperion.SandboxRuntime
+	OSSandbox                         hyperion.OSSandboxConfig
 	SynthesizeOnMaxSteps              *bool // Defaults to true in SDK (override false for strict ErrMaxStepsReached)
 	DumpLLMRequests                   bool
 	WorkspaceCaps                     bool // Opt-in host.workspace.* RPCs (false by default for local-bun)
 	RequireApprovalForEdits           bool // Mount HostBridge even with 0 caps so edit_file uses Approver
 	DisableLocalDiscovery             bool
 	DisableEnvDiscovery               bool
+	DisableMCP                        bool
 
 	// Session persistence mode:
 	SessionMode   SessionMode // "" (default Create), SessionModeInMemory, SessionModeCreate, SessionModeResume
@@ -44,22 +49,23 @@ type Options struct {
 	SessionManager    *SessionManager
 	SettingsStore     SettingsStore
 	ResourceLoader    ResourceLoader
-	Sandbox           hydrion.Sandbox
+	Sandbox           hyperion.Sandbox
 	SandboxFactory    SandboxFactory
-	Approver          hydrion.Approver
+	Approver          hyperion.Approver
 	RetryPolicy       *model.RetryPolicy
-	ContextPolicy     hydrion.ContextPolicy
-	Capabilities      []hydrion.Capability
-	MCPConfigs        []hydrion.MCPServerConfig
+	ContextPolicy     hyperion.ContextPolicy
+	Capabilities      []hyperion.Capability
+	MCPConfigs        []hyperion.MCPServerConfig
 	MCPConfigFile     string
 	MCPFlagSpecs      []string
-	MCPConnectTimeout time.Duration // Default 15s
-	AppendPrompt      []string
-	AppendSessionEnv  []string
+	MCPConnectTimeout          time.Duration // Default 15s
+	SystemPromptPrefixOverride string
+	AppendPrompt               []string
+	AppendSessionEnv           []string
 	Skills            []SkillDoc
-	Extensions        []hydrion.Extension
-	EventSinks        []func(hydrion.Event)
-	TraceObservers    []hydrion.TraceObserver
+	Extensions        []hyperion.Extension
+	EventSinks        []func(hyperion.Event)
+	TraceObservers    []hyperion.TraceObserver
 
 	// Internal explicit-override flags so With*(false) overrides Settings true values cleanly.
 	providerSet        bool
@@ -68,6 +74,9 @@ type Options struct {
 	baseURLSet         bool
 	apiKeySet          bool
 	readOnlySet        bool
+	safetyModeSet      bool
+	sandboxRuntimeSet  bool
+	osSandboxSet       bool
 	dumpLLMRequestsSet bool
 	workspaceCapsSet   bool
 	contextPolicySet   bool
@@ -93,6 +102,13 @@ func WithWorkDir(dir string) Option {
 func WithHomeDir(dir string) Option {
 	return func(o *Options) {
 		o.HomeDir = dir
+	}
+}
+
+// WithBunBin overrides the Bun executable path used by the default LocalBunSandbox.
+func WithBunBin(bin string) Option {
+	return func(o *Options) {
+		o.BunBin = bin
 	}
 }
 
@@ -197,11 +213,45 @@ func WithReadOnly(ro bool) Option {
 	return func(o *Options) {
 		o.ReadOnly = ro
 		o.readOnlySet = true
+		if ro {
+			o.SafetyMode = hyperion.SafetyModeReadOnly
+			o.safetyModeSet = true
+		} else if o.SafetyMode == hyperion.SafetyModeReadOnly {
+			o.SafetyMode = hyperion.SafetyModeAuto
+			o.safetyModeSet = true
+		}
+	}
+}
+
+// WithSafetyMode selects the session's SafetyMode (readonly, request, auto, or turbo).
+func WithSafetyMode(mode hyperion.SafetyMode) Option {
+	return func(o *Options) {
+		o.SafetyMode = mode
+		o.safetyModeSet = true
+		o.ReadOnly = mode == hyperion.SafetyModeReadOnly
+		o.readOnlySet = true
+	}
+}
+
+// WithSandboxRuntime selects the sandbox execution engine (bun or quickjs).
+func WithSandboxRuntime(rt hyperion.SandboxRuntime) Option {
+	return func(o *Options) {
+		o.SandboxRuntime = rt
+		o.sandboxRuntimeSet = true
+	}
+}
+
+// WithOSSandbox overrides the OS-level sandbox policy applied in auto, request, and readonly modes.
+func WithOSSandbox(cfg hyperion.OSSandboxConfig) Option {
+	cloned := cfg.Clone()
+	return func(o *Options) {
+		o.OSSandbox = cloned.Clone()
+		o.osSandboxSet = true
 	}
 }
 
 // WithSynthesizeOnMaxSteps controls whether hitting MaxSteps triggers a final synthesis step
-// (true by default in the SDK; pass false for strict hydrion.ErrMaxStepsReached).
+// (true by default in the SDK; pass false for strict hyperion.ErrMaxStepsReached).
 func WithSynthesizeOnMaxSteps(enabled bool) Option {
 	return func(o *Options) {
 		v := enabled
@@ -267,8 +317,8 @@ func WithResourceLoader(loader ResourceLoader) Option {
 	}
 }
 
-// WithSandbox injects a pre-built hydrion.Sandbox instance.
-func WithSandbox(sb hydrion.Sandbox) Option {
+// WithSandbox injects a pre-built hyperion.Sandbox instance.
+func WithSandbox(sb hyperion.Sandbox) Option {
 	return func(o *Options) {
 		o.Sandbox = sb
 	}
@@ -282,7 +332,7 @@ func WithSandboxFactory(fn SandboxFactory) Option {
 }
 
 // WithApprover sets the approval policy for mutating host capabilities and edit_file (when enabled).
-func WithApprover(approver hydrion.Approver) Option {
+func WithApprover(approver hyperion.Approver) Option {
 	return func(o *Options) {
 		o.Approver = approver
 	}
@@ -298,7 +348,7 @@ func WithRetryPolicy(policy model.RetryPolicy) Option {
 }
 
 // WithContextPolicy overrides automatic context compaction and projection settings.
-func WithContextPolicy(policy hydrion.ContextPolicy) Option {
+func WithContextPolicy(policy hyperion.ContextPolicy) Option {
 	return func(o *Options) {
 		o.ContextPolicy = policy
 		o.contextPolicySet = true
@@ -306,7 +356,7 @@ func WithContextPolicy(policy hydrion.ContextPolicy) Option {
 }
 
 // WithCapabilities appends custom host capabilities mounted on the session HostBridge.
-func WithCapabilities(caps ...hydrion.Capability) Option {
+func WithCapabilities(caps ...hyperion.Capability) Option {
 	copied := slices.Clone(caps)
 	return func(o *Options) {
 		o.Capabilities = append(o.Capabilities, copied...)
@@ -314,8 +364,8 @@ func WithCapabilities(caps ...hydrion.Capability) Option {
 }
 
 // WithMCPConfigs appends programmatic stdio MCP server configurations.
-func WithMCPConfigs(cfgs ...hydrion.MCPServerConfig) Option {
-	copied := make([]hydrion.MCPServerConfig, len(cfgs))
+func WithMCPConfigs(cfgs ...hyperion.MCPServerConfig) Option {
+	copied := make([]hyperion.MCPServerConfig, len(cfgs))
 	for i, cfg := range cfgs {
 		copied[i] = cloneMCPServerConfig(cfg)
 	}
@@ -341,10 +391,26 @@ func WithMCPFlagSpecs(specs ...string) Option {
 	}
 }
 
-// WithMCPConnectTimeout sets the per-server timeout for stdio MCP handshakes.
+// WithMCPConnectTimeout sets the per-server timeout for MCP handshakes.
 func WithMCPConnectTimeout(d time.Duration) Option {
 	return func(o *Options) {
 		o.MCPConnectTimeout = d
+	}
+}
+
+// WithDisableMCP disables connecting to auto-discovered, loader-provided, or configured MCP servers.
+func WithDisableMCP(disabled bool) Option {
+	return func(o *Options) {
+		o.DisableMCP = disabled
+	}
+}
+
+// WithSystemPromptPrefixOverride replaces the default system prompt persona and
+// behavioral sections while preserving active sandbox runtime helpers, mounted host
+// capabilities + safety boundaries, and trailing extension sections.
+func WithSystemPromptPrefixOverride(prefix string) Option {
+	return func(o *Options) {
+		o.SystemPromptPrefixOverride = prefix
 	}
 }
 
@@ -364,7 +430,9 @@ func WithAppendSessionEnv(sections ...string) Option {
 	}
 }
 
-// WithSkills appends inline SkillDoc documents to the session's static system prompt.
+// WithSkills attaches SkillDoc entries to the session's static system prompt:
+// file-backed skills (Path != "") render as a compact <available_skills> progressive index
+// by default unless InlineInSystemPrompt is true, while pathless skills inline their Content.
 func WithSkills(skills ...SkillDoc) Option {
 	copied := slices.Clone(skills)
 	return func(o *Options) {
@@ -372,8 +440,8 @@ func WithSkills(skills ...SkillDoc) Option {
 	}
 }
 
-// WithExtensions appends custom hydrion.Extension instances.
-func WithExtensions(exts ...hydrion.Extension) Option {
+// WithExtensions appends custom hyperion.Extension instances.
+func WithExtensions(exts ...hyperion.Extension) Option {
 	copied := slices.Clone(exts)
 	return func(o *Options) {
 		for _, ext := range copied {
@@ -387,6 +455,9 @@ func WithExtensions(exts ...hydrion.Extension) Option {
 // WithTools bundles one or more ToolSpecs into a uniquely named tool Extension.
 func WithTools(tools ...ToolSpec) Option {
 	copied := slices.Clone(tools)
+	for i := range copied {
+		copied[i].PromptGuidelines = slices.Clone(copied[i].PromptGuidelines)
+	}
 	return func(o *Options) {
 		if len(copied) == 0 {
 			return
@@ -403,8 +474,8 @@ func WithHooks(name string, hooks Hooks) Option {
 	}
 }
 
-// WithEventSinks appends live hydrion.Event callbacks attached at session creation.
-func WithEventSinks(sinks ...func(hydrion.Event)) Option {
+// WithEventSinks appends live hyperion.Event callbacks attached at session creation.
+func WithEventSinks(sinks ...func(hyperion.Event)) Option {
 	copied := slices.Clone(sinks)
 	return func(o *Options) {
 		for _, sink := range copied {
@@ -416,7 +487,7 @@ func WithEventSinks(sinks ...func(hydrion.Event)) Option {
 }
 
 // WithTraceObservers appends TraceObservers registered before the initial trace flush.
-func WithTraceObservers(obs ...hydrion.TraceObserver) Option {
+func WithTraceObservers(obs ...hyperion.TraceObserver) Option {
 	copied := slices.Clone(obs)
 	return func(o *Options) {
 		for _, ob := range copied {
@@ -439,6 +510,7 @@ func applyOptions(opts []Option) Options {
 
 func cloneOptions(o Options) Options {
 	o.Headers = cloneHeaders(o.Headers)
+	o.OSSandbox = o.OSSandbox.Clone()
 	if o.SynthesizeOnMaxSteps != nil {
 		v := *o.SynthesizeOnMaxSteps
 		o.SynthesizeOnMaxSteps = &v
@@ -449,7 +521,7 @@ func cloneOptions(o Options) Options {
 	}
 	o.Capabilities = slices.Clone(o.Capabilities)
 	if len(o.MCPConfigs) > 0 {
-		copied := make([]hydrion.MCPServerConfig, len(o.MCPConfigs))
+		copied := make([]hyperion.MCPServerConfig, len(o.MCPConfigs))
 		for i, cfg := range o.MCPConfigs {
 			copied[i] = cloneMCPServerConfig(cfg)
 		}
@@ -465,7 +537,7 @@ func cloneOptions(o Options) Options {
 	return o
 }
 
-func nextUniqueExtensionName(existing []hydrion.Extension, base string) string {
+func nextUniqueExtensionName(existing []hyperion.Extension, base string) string {
 	used := make(map[string]struct{}, len(existing))
 	for _, ext := range existing {
 		if ext != nil {

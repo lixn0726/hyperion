@@ -1,7 +1,7 @@
 // session.go owns Session construction, resume hydration, configuration, and teardown:
 //   - NewSession / ResumeSession: assemble static prompt, BuiltInToolDefs, ContextManager, and ExtensionRegistry.
 //   - AddEventSink / Stats / Compact / SetModel / Close: thread-safe inspection, live event fan-out, and LIFO release.
-package hydrion
+package hyperion
 
 import (
 	"cmp"
@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 const (
@@ -30,9 +30,9 @@ const (
 
 var (
 	// ErrSessionBusy indicates another session operation (RunTurn, Compact, SetModel, or Close) is already in progress.
-	ErrSessionBusy = errors.New("hydrion: session operation already in progress")
+	ErrSessionBusy = errors.New("hyperion: session operation already in progress")
 	// ErrSessionClosed indicates the session has already been closed.
-	ErrSessionClosed = errors.New("hydrion: session is closed")
+	ErrSessionClosed = errors.New("hyperion: session is closed")
 )
 
 // CloseHook runs during Session.Close after sandbox teardown and before trace finalization.
@@ -44,8 +44,12 @@ type Config struct {
 	MaxSteps, MaxTokens                 int
 	ReasoningEffort                     string
 	DumpLLMRequests, ReadOnly           bool
+	SafetyMode                          SafetyMode
+	SandboxRuntime                      SandboxRuntime
+	Approver                            Approver
 	SynthesizeOnMaxSteps                bool
 	SDKDecls                            string
+	SystemPromptPrefixOverride          string
 	Bridge                              *HostBridge
 	OnSandboxClose                      []SandboxCloseHook
 	Context                             ContextPolicy
@@ -71,6 +75,13 @@ func BuiltInToolDefs() []model.ToolDef {
 
 func builtInToolDefsForMode(readOnly bool) []model.ToolDef {
 	if readOnly {
+		return []model.ToolDef{RunCodeToolDef(), SearchHistoryToolDef()}
+	}
+	return BuiltInToolDefs()
+}
+
+func builtInToolDefsForSpec(spec SandboxSpec, readOnly bool) []model.ToolDef {
+	if readOnly || isNoFilesystemSpec(spec) {
 		return []model.ToolDef{RunCodeToolDef(), SearchHistoryToolDef()}
 	}
 	return BuiltInToolDefs()
@@ -112,13 +123,14 @@ func NewSession(client model.Client, sandbox Sandbox, cfg Config) (*Session, err
 		return nil, err
 	}
 	if strings.TrimSpace(cfg.Model) == "" {
-		return nil, errors.New("hydrion: model name is required")
+		return nil, errors.New("hyperion: model name is required")
 	}
 	cfg.WorkDir = resolveWorkDir(cfg.WorkDir)
 	cfg.MaxSteps = cmp.Or(max(0, cfg.MaxSteps), defaultMaxSteps)
 	if strings.TrimSpace(cfg.SessionID) == "" {
 		cfg.SessionID = generateSessionID()
 	}
+	normalizeSessionModeConfig(&cfg, sandbox)
 	sandbox = prepareSessionSandbox(sandbox, cfg)
 
 	var trace traceSink = noopTraceSink{}
@@ -130,6 +142,8 @@ func NewSession(client model.Client, sandbox Sandbox, cfg Config) (*Session, err
 			ReasoningEffort: strings.TrimSpace(cfg.ReasoningEffort),
 			WorkDir:         cfg.WorkDir,
 			GitHead:         detectGitHead(cfg.WorkDir),
+			SafetyMode:      cfg.SafetyMode,
+			SandboxRuntime:  cfg.SandboxRuntime,
 			Sandbox:         sandbox.Spec(),
 		})
 		if err != nil {
@@ -156,10 +170,10 @@ func ResumeSession(client model.Client, sandbox Sandbox, cfg Config, sessionID s
 		return nil, err
 	}
 	if strings.TrimSpace(cfg.TraceDir) == "" {
-		return nil, errors.New("hydrion: trace directory is required")
+		return nil, errors.New("hyperion: trace directory is required")
 	}
 	if strings.TrimSpace(sessionID) == "" {
-		return nil, errors.New("hydrion: session id is required")
+		return nil, errors.New("hyperion: session id is required")
 	}
 
 	loaded, err := LoadTrace(cfg.TraceDir, sessionID)
@@ -175,9 +189,16 @@ func ResumeSession(client model.Client, sandbox Sandbox, cfg Config, sessionID s
 	cfg.Model = cmp.Or(strings.TrimSpace(cfg.Model), loaded.Meta.Model)
 	if cfg.Model == "" {
 		_ = tw.Close()
-		return nil, errors.New("hydrion: model name is required")
+		return nil, errors.New("hyperion: model name is required")
 	}
 	cfg.ReasoningEffort = cmp.Or(strings.TrimSpace(cfg.ReasoningEffort), loaded.Meta.ReasoningEffort)
+	if cfg.SafetyMode == "" && !cfg.ReadOnly && loaded.Meta.SafetyMode != "" {
+		cfg.SafetyMode = loaded.Meta.SafetyMode
+	}
+	if cfg.SandboxRuntime == "" && loaded.Meta.SandboxRuntime != "" {
+		cfg.SandboxRuntime = loaded.Meta.SandboxRuntime
+	}
+	normalizeSessionModeConfig(&cfg, sandbox)
 	cfg.MaxSteps = cmp.Or(max(0, cfg.MaxSteps), defaultMaxSteps)
 	cfg.SessionID = loaded.Meta.SessionID
 	tw.SetDumpLLMRequests(cfg.DumpLLMRequests)
@@ -192,22 +213,31 @@ func ResumeSession(client model.Client, sandbox Sandbox, cfg Config, sessionID s
 		})
 	}
 	sandbox = prepareSessionSandbox(sandbox, cfg)
-
-	savedSnap, _ := tw.LoadPromptSnapshot()
-	sdkHint := cfg.SDKDecls
-	// Fall back to saved prompt.json declarations when Bridge/SDKDecls are omitted on resume
-	// so the reconstructed system prompt remains byte-identical for prompt cache hits.
-	if strings.TrimSpace(sdkHint) == "" && cfg.Bridge == nil && savedSnap != nil {
-		sdkHint = savedSnap.SDKDecls
+	if (cfg.SafetyMode != "" && cfg.SafetyMode != loaded.Meta.SafetyMode) ||
+		(cfg.SandboxRuntime != "" && cfg.SandboxRuntime != loaded.Meta.SandboxRuntime) {
+		specCopy := sandbox.Spec()
+		_ = tw.RecordModeChange(ModeChangeRecord{
+			Turn:           loaded.Turns,
+			SafetyMode:     cfg.SafetyMode,
+			SandboxRuntime: cfg.SandboxRuntime,
+			Sandbox:        &specCopy,
+		})
 	}
 
-	sess, err := assembleSession(client, sandbox, cfg, tw, sdkHint)
+	savedSnap, _ := tw.LoadPromptSnapshot()
+	// Never inherit savedSnap.SDKDecls when cfg.Bridge == nil: without an attached
+	// HostBridge, BuildRuntimePrelude does not inject globalThis.host, so advertising
+	// stale host.* / MCP declarations in the system prompt would cause runtime errors
+	// (e.g. resuming with -no-mcp or disconnected MCP servers).
+	sess, err := assembleSession(client, sandbox, cfg, tw, cfg.SDKDecls)
 	if err != nil {
 		_ = tw.Close()
 		return nil, err
 	}
 	if len(cfg.Extensions) == 0 && cfg.Bridge == nil && strings.TrimSpace(cfg.SDKDecls) == "" &&
-		savedSnap != nil && savedSnap.Sandbox == sess.effectiveSpec() {
+		strings.TrimSpace(cfg.SystemPromptPrefixOverride) == "" &&
+		savedSnap != nil && savedSnap.Sandbox == sess.effectiveSpec() &&
+		!hasHostSDKDecls(savedSnap.SDKDecls) {
 		if savedSnap.RuntimeDecls != "" {
 			sess.prelude.HelperDecls = savedSnap.RuntimeDecls
 		}
@@ -228,10 +258,10 @@ func ResumeSession(client model.Client, sandbox Sandbox, cfg Config, sessionID s
 
 func validateSessionDeps(client model.Client, sandbox Sandbox) error {
 	if client == nil {
-		return errors.New("hydrion: model client is required")
+		return errors.New("hyperion: model client is required")
 	}
 	if sandbox == nil {
-		return errors.New("hydrion: sandbox is required")
+		return errors.New("hyperion: sandbox is required")
 	}
 	return nil
 }
@@ -290,7 +320,16 @@ func assembleSession(client model.Client, sandbox Sandbox, cfg Config, trace tra
 	if trace != nil {
 		trace.SetPreludeCode(sess.prelude.Code)
 	}
-	sess.systemPrompt = buildSystemPrompt(spec, sess.prelude.HelperDecls, sess.prelude.HostDecls, reg.SystemPromptSections())
+	sess.systemPrompt = BuildSystemPromptWithOptions(SystemPromptOptions{
+		Sandbox:           spec,
+		RuntimeDecls:      sess.prelude.HelperDecls,
+		RuntimeGuidelines: sess.prelude.HelperGuidelines,
+		ActiveTools:       sess.activeTools(),
+		ExtraGuidelines:   reg.SystemPromptGuidelines(),
+		SDKDecls:          sess.prelude.HostDecls,
+		PrefixOverride:    cfg.SystemPromptPrefixOverride,
+		Sections:          reg.SystemPromptSections(),
+	})
 	for _, sink := range cfg.EventSinks {
 		if sink != nil {
 			_ = sess.AddEventSink(sink)
@@ -299,23 +338,59 @@ func assembleSession(client model.Client, sandbox Sandbox, cfg Config, trace tra
 	return sess, nil
 }
 
+func hasHostSDKDecls(decls string) bool {
+	trimmed := strings.TrimSpace(decls)
+	return trimmed != "" && trimmed != defaultSDKDecls
+}
+
+func normalizeSessionModeConfig(cfg *Config, sandbox Sandbox) {
+	if cfg == nil {
+		return
+	}
+	if cfg.SafetyMode == SafetyModeReadOnly {
+		cfg.ReadOnly = true
+	} else if cfg.ReadOnly && cfg.SafetyMode == "" {
+		cfg.SafetyMode = SafetyModeReadOnly
+	}
+	if cfg.SandboxRuntime == "" && sandbox != nil {
+		switch strings.ToLower(strings.TrimSpace(sandbox.Spec().Name)) {
+		case "local-bun":
+			cfg.SandboxRuntime = SandboxRuntimeBun
+		case "quickjs":
+			cfg.SandboxRuntime = SandboxRuntimeQuickJS
+		}
+	}
+}
+
 func (s *Session) isReadOnly() bool {
-	return s.cfg.ReadOnly || (s.sandbox != nil && isReadOnlySpec(s.sandbox.Spec()))
+	s.metaMu.RLock()
+	ro := s.cfg.ReadOnly || s.cfg.SafetyMode == SafetyModeReadOnly
+	sb := s.sandbox
+	s.metaMu.RUnlock()
+	return ro || (sb != nil && isReadOnlySpec(sb.Spec()))
 }
 
 func (s *Session) effectiveSpec() SandboxSpec {
+	s.metaMu.RLock()
+	ro := s.cfg.ReadOnly || s.cfg.SafetyMode == SafetyModeReadOnly
+	sb := s.sandbox
+	s.metaMu.RUnlock()
 	var spec SandboxSpec
-	if s.sandbox != nil {
-		spec = s.sandbox.Spec()
+	if sb != nil {
+		spec = sb.Spec()
 	}
-	if s.isReadOnly() {
+	if ro && !isNoFilesystemSpec(spec) {
 		spec.Filesystem = FilesystemWorkspaceRO
 	}
 	return spec
 }
 
 func (s *Session) activeTools() []model.ToolDef {
-	builtIns := builtInToolDefsForMode(s.isReadOnly())
+	builtInDefs := builtInToolDefsForSpec(s.effectiveSpec(), s.isReadOnly())
+	builtIns := make([]model.ToolDef, 0, len(builtInDefs))
+	for _, td := range builtInDefs {
+		builtIns = append(builtIns, wrapToolWithIntent(td))
+	}
 	if s.extensions == nil {
 		return builtIns
 	}
@@ -335,7 +410,7 @@ func (s *Session) activeTools() []model.ToolDef {
 			continue
 		}
 		seen[name] = struct{}{}
-		merged = append(merged, td)
+		merged = append(merged, wrapToolWithIntent(td))
 	}
 	return merged
 }
@@ -392,11 +467,11 @@ func (s *Session) SetModel(client model.Client, modelName, reasoningEffort strin
 	}
 	defer release()
 	if client == nil {
-		return errors.New("hydrion: model client is required")
+		return errors.New("hyperion: model client is required")
 	}
 	trimmedModel := strings.TrimSpace(modelName)
 	if trimmedModel == "" {
-		return errors.New("hydrion: model name is required")
+		return errors.New("hyperion: model name is required")
 	}
 	trimmedEffort := strings.TrimSpace(reasoningEffort)
 	s.metaMu.Lock()
@@ -523,6 +598,142 @@ func (s *Session) IsClosed() bool {
 	return s != nil && s.opState.Load() == sessionStateClosed
 }
 
+// SafetyMode returns the active SafetyMode for this session (or "" if unset on raw NewSession).
+func (s *Session) SafetyMode() SafetyMode {
+	if s == nil {
+		return ""
+	}
+	s.metaMu.RLock()
+	mode := s.cfg.SafetyMode
+	ro := s.cfg.ReadOnly
+	s.metaMu.RUnlock()
+	if mode == "" && ro {
+		return SafetyModeReadOnly
+	}
+	return mode
+}
+
+// SandboxRuntime returns the active SandboxRuntime for this session.
+func (s *Session) SandboxRuntime() SandboxRuntime {
+	if s == nil {
+		return ""
+	}
+	s.metaMu.RLock()
+	rt := s.cfg.SandboxRuntime
+	s.metaMu.RUnlock()
+	return rt
+}
+
+// SandboxSpec returns the effective SandboxSpec advertised by the active sandbox.
+func (s *Session) SandboxSpec() SandboxSpec {
+	if s == nil {
+		return SandboxSpec{}
+	}
+	return s.effectiveSpec()
+}
+
+// ApplySandboxTransition atomically switches safety mode, sandbox runtime, sandbox instance,
+// and optional HostBridge while idle, refreshing prelude and system prompt only when capability
+// surfaces change, and persists a mode_change trace event. It returns the previous Sandbox if replaced.
+func (s *Session) ApplySandboxTransition(
+	mode SafetyMode,
+	runtime SandboxRuntime,
+	newSandbox Sandbox,
+	newBridge *HostBridge,
+	sdkHint string,
+) (Sandbox, error) {
+	release, err := s.beginOperation()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	s.metaMu.Lock()
+	prevSandbox := s.sandbox
+	effectiveMode := mode
+	if effectiveMode == "" {
+		effectiveMode = s.cfg.SafetyMode
+	}
+	effectiveRuntime := runtime
+	if effectiveRuntime == "" {
+		effectiveRuntime = s.cfg.SandboxRuntime
+	}
+	nextSandbox := newSandbox
+	if nextSandbox == nil {
+		nextSandbox = s.sandbox
+	}
+	nextCfg := s.cfg
+	nextCfg.SafetyMode = effectiveMode
+	nextCfg.ReadOnly = effectiveMode == SafetyModeReadOnly
+	nextCfg.SandboxRuntime = effectiveRuntime
+	nextCfg.Bridge = newBridge
+	if strings.TrimSpace(sdkHint) != "" {
+		nextCfg.SDKDecls = sdkHint
+	}
+	if nextSandbox != prevSandbox {
+		nextSandbox = prepareSessionSandbox(nextSandbox, nextCfg)
+	} else if nextCfg.ReadOnly {
+		nextSandbox = withReadOnlySpec(nextSandbox)
+	}
+
+	s.cfg = nextCfg
+	s.sandbox = nextSandbox
+	s.bridge = newBridge
+	currentTurn := s.turns
+	s.metaMu.Unlock()
+
+	spec := s.effectiveSpec()
+	var extSnapshot []Extension
+	var extGuidelines []string
+	var extSections []string
+	if s.extensions != nil {
+		extSnapshot = s.extensions.snapshot()
+		extGuidelines = s.extensions.SystemPromptGuidelines()
+		extSections = s.extensions.SystemPromptSections()
+	}
+	newPrelude := BuildRuntimePrelude(spec, newBridge, nextCfg.SDKDecls, extSnapshot...)
+	newPrompt := BuildSystemPromptWithOptions(SystemPromptOptions{
+		Sandbox:           spec,
+		RuntimeDecls:      newPrelude.HelperDecls,
+		RuntimeGuidelines: newPrelude.HelperGuidelines,
+		ActiveTools:       s.activeTools(),
+		ExtraGuidelines:   extGuidelines,
+		SDKDecls:          newPrelude.HostDecls,
+		PrefixOverride:    nextCfg.SystemPromptPrefixOverride,
+		Sections:          extSections,
+	})
+
+	s.metaMu.Lock()
+	promptChanged := newPrompt != s.systemPrompt
+	s.prelude = newPrelude
+	s.systemPrompt = newPrompt
+	s.metaMu.Unlock()
+
+	if s.trace != nil {
+		s.trace.SetPreludeCode(newPrelude.Code)
+		if promptChanged {
+			_ = s.trace.SavePromptSnapshot(s.PromptSnapshot())
+		}
+		specCopy := spec
+		if err := s.trace.RecordModeChange(ModeChangeRecord{
+			Turn:           currentTurn,
+			SafetyMode:     effectiveMode,
+			SandboxRuntime: effectiveRuntime,
+			Sandbox:        &specCopy,
+		}); err != nil {
+			if nextSandbox != prevSandbox {
+				return prevSandbox, err
+			}
+			return nil, err
+		}
+	}
+
+	if nextSandbox != prevSandbox {
+		return prevSandbox, nil
+	}
+	return nil, nil
+}
+
 // IsReadOnly reports whether the session is effectively running in read-only mode.
 func (s *Session) IsReadOnly() bool {
 	return s != nil && s.isReadOnly()
@@ -605,6 +816,7 @@ func (s *Session) closeResources(ctx context.Context) error {
 		}
 	}
 	if s.trace != nil {
+		_ = s.trace.RecordSessionEnd()
 		if err := s.trace.Close(); err != nil {
 			errs = append(errs, err)
 		}

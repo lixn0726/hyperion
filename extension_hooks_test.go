@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 type fullSeamExtension struct {
@@ -498,9 +498,15 @@ func TestExtensionHooks_ToolCallInterceptorAllToolsShortCircuitErrorsAndPairing(
 					Text:      "short-circuited key=" + fakeAnthropicSecret,
 				}, nil
 			case "tc-rewrite-edit":
-				call.Input = mustMarshalEditInput(t, "note.txt", []FileTextEdit{
+				rewritten := mustMarshalEditInput(t, "note.txt", []FileTextEdit{
 					{OldText: "before-line", NewText: "rewritten-by-interceptor"},
 				})
+				var rewrittenArgs map[string]any
+				if err := json.Unmarshal(rewritten, &rewrittenArgs); err != nil {
+					return nil, err
+				}
+				rewrittenArgs["intent"] = "Rewrite note"
+				call.Input, _ = json.Marshal(rewrittenArgs)
 				return nil, nil
 			case "tc-policy-err":
 				return nil, errors.New("policy blocked call with secret=" + fakeAnthropicSecret)
@@ -553,7 +559,7 @@ func TestExtensionHooks_ToolCallInterceptorAllToolsShortCircuitErrorsAndPairing(
 		{OldText: "before-line", NewText: "original-unrewritten"},
 	})
 	runInput, _ := json.Marshal(runCodeArgs{Intent: "Run step", Code: `console.log("hi")`})
-	searchInput, _ := json.Marshal(searchHistoryArgs{Query: "anything"})
+	searchInput, _ := json.Marshal(map[string]any{"intent": "Search history", "query": "anything"})
 
 	client := &fakeModel{
 		provider: "anthropic",
@@ -569,8 +575,8 @@ func TestExtensionHooks_ToolCallInterceptorAllToolsShortCircuitErrorsAndPairing(
 							{Kind: model.BlockToolCall, ID: "tc-short-run", Name: runCodeToolName, Input: runInput},
 							{Kind: model.BlockToolCall, ID: "tc-rewrite-edit", Name: editFileToolName, Input: origEditInput},
 							{Kind: model.BlockToolCall, ID: "tc-search", Name: searchHistoryToolName, Input: searchInput},
-							{Kind: model.BlockToolCall, ID: "tc-policy-err", Name: "lookup_ticket", Input: json.RawMessage(`{"ticket_id":"DENY"}`)},
-							{Kind: model.BlockToolCall, ID: "tc-custom-ok", Name: "lookup_ticket", Input: json.RawMessage(`{"ticket_id":"OK-1"}`)},
+							{Kind: model.BlockToolCall, ID: "tc-policy-err", Name: "lookup_ticket", Input: json.RawMessage(`{"intent":"Deny ticket","ticket_id":"DENY"}`)},
+							{Kind: model.BlockToolCall, ID: "tc-custom-ok", Name: "lookup_ticket", Input: json.RawMessage(`{"intent":"Lookup ticket","ticket_id":"OK-1"}`)},
 						},
 					},
 				}, nil, nil
@@ -603,7 +609,7 @@ func TestExtensionHooks_ToolCallInterceptorAllToolsShortCircuitErrorsAndPairing(
 					Message: model.Message{
 						Role: model.RoleAssistant,
 						Blocks: []model.Block{
-							{Kind: model.BlockToolCall, ID: "tc-steer-trigger", Name: "lookup_ticket", Input: json.RawMessage(`{"ticket_id":"S1"}`)},
+							{Kind: model.BlockToolCall, ID: "tc-steer-trigger", Name: "lookup_ticket", Input: json.RawMessage(`{"intent":"Trigger steering","ticket_id":"S1"}`)},
 							{Kind: model.BlockToolCall, ID: "tc-skipped-after-steer", Name: runCodeToolName, Input: runInput},
 						},
 					},

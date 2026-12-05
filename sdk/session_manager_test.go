@@ -9,24 +9,24 @@ import (
 	"testing"
 	"time"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 func seedTracedSession(t *testing.T, traceRoot, sessionID, workDir, modelName string, readOnly bool, includeToolPair bool, updatedAt time.Time) {
 	t.Helper()
-	fsMode := hydrion.FilesystemWorkspaceRW
+	fsMode := hyperion.FilesystemWorkspaceRW
 	if readOnly {
-		fsMode = hydrion.FilesystemWorkspaceRO
+		fsMode = hyperion.FilesystemWorkspaceRO
 	}
-	spec := hydrion.SandboxSpec{
+	spec := hyperion.SandboxSpec{
 		Name:        "local-bun",
 		Language:    "typescript",
 		RuntimeInfo: "bun test",
 		Network:     "full",
 		Filesystem:  fsMode,
 	}
-	tw, err := hydrion.NewTraceWriter(traceRoot, sessionID, hydrion.SessionMeta{
+	tw, err := hyperion.NewTraceWriter(traceRoot, sessionID, hyperion.SessionMeta{
 		SessionID: sessionID,
 		Provider:  APIAnthropic,
 		Model:     modelName,
@@ -36,7 +36,7 @@ func seedTracedSession(t *testing.T, traceRoot, sessionID, workDir, modelName st
 	if err != nil {
 		t.Fatalf("NewTraceWriter(%s): %v", sessionID, err)
 	}
-	if err := tw.SavePromptSnapshot(hydrion.PromptSnapshot{
+	if err := tw.SavePromptSnapshot(hyperion.PromptSnapshot{
 		SessionID:    sessionID,
 		Provider:     APIAnthropic,
 		Model:        modelName,
@@ -65,7 +65,7 @@ func seedTracedSession(t *testing.T, traceRoot, sessionID, workDir, modelName st
 		if err != nil {
 			t.Fatalf("PrepareStepScript: %v", err)
 		}
-		if err := tw.RecordStepResult(1, 1, "step 1", relScript, outPath, hydrion.ExecResult{
+		if err := tw.RecordStepResult(1, 1, "step 1", relScript, outPath, hyperion.ExecResult{
 			Stdout:   "1\n",
 			ExitCode: 0,
 		}); err != nil {
@@ -85,7 +85,7 @@ func seedTracedSession(t *testing.T, traceRoot, sessionID, workDir, modelName st
 	}); err != nil {
 		t.Fatalf("RecordAssistantMessage t1: %v", err)
 	}
-	if err := tw.RecordTurnSummary(1, 1, model.Usage{InputTokens: 10, OutputTokens: 5}, "end_turn", ""); err != nil {
+	if err := tw.RecordTurnSummary(1, 1, model.Usage{InputTokens: 10, OutputTokens: 5}, "end_turn", "completed", ""); err != nil {
 		t.Fatalf("RecordTurnSummary t1: %v", err)
 	}
 
@@ -98,7 +98,7 @@ func seedTracedSession(t *testing.T, traceRoot, sessionID, workDir, modelName st
 	}); err != nil {
 		t.Fatalf("RecordAssistantMessage t2: %v", err)
 	}
-	if err := tw.RecordTurnSummary(2, 0, model.Usage{InputTokens: 12, OutputTokens: 6}, "end_turn", ""); err != nil {
+	if err := tw.RecordTurnSummary(2, 0, model.Usage{InputTokens: 12, OutputTokens: 6}, "end_turn", "completed", ""); err != nil {
 		t.Fatalf("RecordTurnSummary t2: %v", err)
 	}
 	if err := tw.Close(); err != nil {
@@ -116,24 +116,24 @@ func seedTracedSession(t *testing.T, traceRoot, sessionID, workDir, modelName st
 }
 
 type recordingSandbox struct {
-	spec      hydrion.SandboxSpec
-	lastReq   hydrion.ExecRequest
+	spec      hyperion.SandboxSpec
+	lastReq   hyperion.ExecRequest
 	execCount int
 	closed    bool
 	closeFn   func()
 }
 
-func (s *recordingSandbox) Spec() hydrion.SandboxSpec {
+func (s *recordingSandbox) Spec() hyperion.SandboxSpec {
 	if s.spec.Name == "" {
-		return hydrion.SandboxSpec{Name: "stub", Language: "typescript", Network: "none", Filesystem: hydrion.FilesystemWorkspaceRW}
+		return hyperion.SandboxSpec{Name: "stub", Language: "typescript", Network: "none", Filesystem: hyperion.FilesystemWorkspaceRW}
 	}
 	return s.spec
 }
 
-func (s *recordingSandbox) Exec(_ context.Context, req hydrion.ExecRequest, _ func(hydrion.StreamChunk)) (hydrion.ExecResult, error) {
+func (s *recordingSandbox) Exec(_ context.Context, req hyperion.ExecRequest, _ func(hyperion.StreamChunk)) (hyperion.ExecResult, error) {
 	s.lastReq = req
 	s.execCount++
-	return hydrion.ExecResult{Stdout: "ok\n", ExitCode: 0, ScriptPath: req.ScriptPath}, nil
+	return hyperion.ExecResult{Stdout: "ok\n", ExitCode: 0, ScriptPath: req.ScriptPath}, nil
 }
 
 func (s *recordingSandbox) Close(context.Context) error {
@@ -153,7 +153,7 @@ func TestSessionManagerTargetsListFindOpen(t *testing.T) {
 	if sm.BaseTraceDir() != baseTrace {
 		t.Fatalf("BaseTraceDir = %q, want %q", sm.BaseTraceDir(), baseTrace)
 	}
-	if got := DefaultTraceDir("/home/u"); got != filepath.Join("/home/u", ".hydrion", "traces") {
+	if got := DefaultTraceDir("/home/u"); got != filepath.Join("/home/u", ".hyperion", "traces") {
 		t.Fatalf("DefaultTraceDir = %q", got)
 	}
 	if DefaultWorkDir() == "" {
@@ -166,7 +166,7 @@ func TestSessionManagerTargetsListFindOpen(t *testing.T) {
 	}
 
 	createdBucketed := sm.Create(wsA, "")
-	if createdBucketed.Mode != SessionModeCreate || createdBucketed.TraceRoot != hydrion.WorkspaceTraceDir(baseTrace, wsA) {
+	if createdBucketed.Mode != SessionModeCreate || createdBucketed.TraceRoot != hyperion.WorkspaceTraceDir(baseTrace, wsA) {
 		t.Fatalf("unexpected bucketed Create target: %+v", createdBucketed)
 	}
 
@@ -179,8 +179,8 @@ func TestSessionManagerTargetsListFindOpen(t *testing.T) {
 	t1 := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	t2 := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
 	t3 := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
-	bucketA := hydrion.WorkspaceTraceDir(baseTrace, wsA)
-	bucketB := hydrion.WorkspaceTraceDir(baseTrace, wsB)
+	bucketA := hyperion.WorkspaceTraceDir(baseTrace, wsA)
+	bucketB := hyperion.WorkspaceTraceDir(baseTrace, wsB)
 
 	seedTracedSession(t, bucketA, "alpha-111", wsA, "claude-sonnet-4-5", false, false, t1)
 	seedTracedSession(t, bucketA, "alpha-222", wsA, "claude-sonnet-4-5", false, true, t2)
@@ -236,7 +236,7 @@ func TestSessionManagerTargetsListFindOpen(t *testing.T) {
 func TestSessionManagerForkBoundaries(t *testing.T) {
 	baseTrace := t.TempDir()
 	ws := t.TempDir()
-	bucket := hydrion.WorkspaceTraceDir(baseTrace, ws)
+	bucket := hyperion.WorkspaceTraceDir(baseTrace, ws)
 	seedTracedSession(t, bucket, "parent-sess", ws, "claude-sonnet-4-5", false, true, time.Now())
 
 	sm := NewSessionManager(baseTrace)
@@ -263,7 +263,7 @@ func TestSessionManagerForkBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fork(UpToTurn=1) failed: %v", err)
 	}
-	loadedT1, err := hydrion.LoadTrace(t1Fork.TraceRoot, t1Fork.SessionID)
+	loadedT1, err := hyperion.LoadTrace(t1Fork.TraceRoot, t1Fork.SessionID)
 	if err != nil || loadedT1.Turns != 1 || loadedT1.Meta.ParentSessionID != "parent-sess" {
 		t.Fatalf("unexpected UpToTurn=1 fork: loaded=%+v err=%v", loadedT1, err)
 	}
@@ -272,7 +272,7 @@ func TestSessionManagerForkBoundaries(t *testing.T) {
 	if _, err := sm.Fork(ws, "parent-sess", ForkOptions{
 		NewSessionID: "fork-split",
 		UpToSeq:      2,
-	}); !errors.Is(err, hydrion.ErrInvalidForkBoundary) {
+	}); !errors.Is(err, hyperion.ErrInvalidForkBoundary) {
 		t.Fatalf("expected ErrInvalidForkBoundary for mid-tool-pair cut, got %v", err)
 	}
 
@@ -289,7 +289,7 @@ func TestSessionManagerPlanReplayReplayAndParseReplayTarget(t *testing.T) {
 	baseTrace := t.TempDir()
 	ws := t.TempDir()
 	cloneDir := t.TempDir()
-	bucket := hydrion.WorkspaceTraceDir(baseTrace, ws)
+	bucket := hyperion.WorkspaceTraceDir(baseTrace, ws)
 	seedTracedSession(t, bucket, "sess-ro", ws, "claude-sonnet-4-5", true, true, time.Now())
 
 	sm := NewSessionManager(baseTrace)
@@ -300,11 +300,14 @@ func TestSessionManagerPlanReplayReplayAndParseReplayTarget(t *testing.T) {
 		t.Fatalf("expected inherited ReadOnly=true, got plan=%+v err=%v", planInherit, err)
 	}
 
-	// Explicit ReadOnly=false + WorkDirOverride overrides both.
+	// Explicit ReadOnly=false + WorkDirOverride overrides both. Making the replay sandbox
+	// writable also requires the AllowWrites opt-in, since replay write protection is
+	// gated on the replay sandbox alone.
 	planOverride, err := sm.PlanReplay(ws, "sess-ro", ReplayPlanOptions{
 		WorkDirOverride:  cloneDir,
 		ReadOnly:         false,
 		ReadOnlyExplicit: true,
+		AllowWrites:      true,
 	})
 	if err != nil || planOverride.ReadOnly || planOverride.WorkDir != cloneDir || planOverride.ReplayOpts.WorkDir != cloneDir {
 		t.Fatalf("expected overridden ReadOnly=false WorkDir=%q, got plan=%+v err=%v", cloneDir, planOverride, err)

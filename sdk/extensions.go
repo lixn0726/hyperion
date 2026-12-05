@@ -10,36 +10,39 @@ import (
 	"strings"
 	"time"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 // ToolHandler executes a custom extension tool given raw JSON arguments and returns
-// its textual tool output (or an error converted into a tool error result by hydrion).
+// its textual tool output (or an error converted into a tool error result by hyperion).
 type ToolHandler func(ctx context.Context, input json.RawMessage) (string, error)
 
 // ToolSpec defines one custom LLM-callable tool exposed via NewToolExtension.
 type ToolSpec struct {
-	Name        string
-	Description string
-	Parameters  map[string]any
-	Execute     ToolHandler
+	Name             string
+	Description      string
+	Parameters       map[string]any
+	PromptGuidelines []string
+	Execute          ToolHandler
 }
 
 type toolExtension struct {
-	name     string
-	defs     []model.ToolDef
-	handlers map[string]ToolHandler
+	name       string
+	defs       []model.ToolDef
+	handlers   map[string]ToolHandler
+	guidelines []string
 }
 
 var (
-	_ hydrion.Extension    = (*toolExtension)(nil)
-	_ hydrion.ToolExecutor = (*toolExtension)(nil)
+	_ hyperion.Extension                  = (*toolExtension)(nil)
+	_ hyperion.ToolExecutor               = (*toolExtension)(nil)
+	_ hyperion.PromptGuidelineContributor = (*toolExtension)(nil)
 )
 
-// NewToolExtension bundles one or more ToolSpecs into a single hydrion.Extension
-// implementing hydrion.ToolExecutor.
-func NewToolExtension(name string, tools ...ToolSpec) hydrion.Extension {
+// NewToolExtension bundles one or more ToolSpecs into a single hyperion.Extension
+// implementing hyperion.ToolExecutor and hyperion.PromptGuidelineContributor.
+func NewToolExtension(name string, tools ...ToolSpec) hyperion.Extension {
 	ext := &toolExtension{
 		name:     strings.TrimSpace(name),
 		defs:     make([]model.ToolDef, 0, len(tools)),
@@ -62,12 +65,17 @@ func NewToolExtension(name string, tools ...ToolSpec) hydrion.Extension {
 		if toolName != "" {
 			ext.handlers[toolName] = spec.Execute
 		}
+		for _, g := range spec.PromptGuidelines {
+			if trimmed := strings.TrimSpace(g); trimmed != "" {
+				ext.guidelines = append(ext.guidelines, trimmed)
+			}
+		}
 	}
 	return ext
 }
 
-// ToolFunc wraps a single ToolHandler as a ready-to-register hydrion.Extension.
-func ToolFunc(name, description string, parameters map[string]any, fn ToolHandler) hydrion.Extension {
+// ToolFunc wraps a single ToolHandler as a ready-to-register hyperion.Extension.
+func ToolFunc(name, description string, parameters map[string]any, fn ToolHandler) hyperion.Extension {
 	trimmed := strings.TrimSpace(name)
 	extName := ""
 	if trimmed != "" {
@@ -83,6 +91,10 @@ func ToolFunc(name, description string, parameters map[string]any, fn ToolHandle
 
 func (e *toolExtension) Name() string { return e.name }
 
+func (e *toolExtension) SystemPromptGuidelines() []string {
+	return slices.Clone(e.guidelines)
+}
+
 func (e *toolExtension) Tools() []model.ToolDef {
 	if len(e.defs) == 0 {
 		return nil
@@ -95,7 +107,7 @@ func (e *toolExtension) Tools() []model.ToolDef {
 	return out
 }
 
-func (e *toolExtension) BeforeModelCall(context.Context, *hydrion.OutboundCall) error { return nil }
+func (e *toolExtension) BeforeModelCall(context.Context, *hyperion.OutboundCall) error { return nil }
 func (e *toolExtension) AfterModelCall(context.Context, model.Response, time.Time) error {
 	return nil
 }
@@ -127,19 +139,20 @@ func (e *toolExtension) ExecuteTool(ctx context.Context, call model.Block) (mode
 	}, nil
 }
 
-// Hooks collects optional callbacks across every hydrion.Extension lifecycle and
+// Hooks collects optional callbacks across every hyperion.Extension lifecycle and
 // capability interface so callers can register lightweight hooks without boilerplate.
 type Hooks struct {
-	SystemPromptSection func() string
-	SessionEnvSection   func(workDir string) string
-	RuntimePrelude      func(language string) (code, typeDecls string)
-	BeforeTurn          func(ctx context.Context, turn int, prompt *string) error
-	AfterTurn           func(ctx context.Context, res hydrion.TurnResult, turnErr error)
-	BeforeToolCall      func(ctx context.Context, turn, step int, call *model.Block) (*model.Block, error)
-	AfterToolCall       func(ctx context.Context, turn, step int, call model.Block, result *model.Block)
-	BeforeModelCall     func(ctx context.Context, call *hydrion.OutboundCall) error
-	AfterModelCall      func(ctx context.Context, resp model.Response, observedAt time.Time) error
-	Close               func(ctx context.Context) error
+	SystemPromptSection    func() string
+	SystemPromptGuidelines func() []string
+	SessionEnvSection      func(workDir string) string
+	RuntimePrelude         func(language string) (code, typeDecls string)
+	BeforeTurn             func(ctx context.Context, turn int, prompt *string) error
+	AfterTurn              func(ctx context.Context, res hyperion.TurnResult, turnErr error)
+	BeforeToolCall         func(ctx context.Context, turn, step int, call *model.Block) (*model.Block, error)
+	AfterToolCall          func(ctx context.Context, turn, step int, call model.Block, result *model.Block)
+	BeforeModelCall        func(ctx context.Context, call *hyperion.OutboundCall) error
+	AfterModelCall         func(ctx context.Context, resp model.Response, observedAt time.Time) error
+	Close                  func(ctx context.Context) error
 }
 
 type hooksExtension struct {
@@ -148,16 +161,18 @@ type hooksExtension struct {
 }
 
 var (
-	_ hydrion.Extension                 = (*hooksExtension)(nil)
-	_ hydrion.PromptContributor         = (*hooksExtension)(nil)
-	_ hydrion.RuntimePreludeContributor = (*hooksExtension)(nil)
-	_ hydrion.TurnLifecycleHook         = (*hooksExtension)(nil)
-	_ hydrion.ToolCallInterceptor       = (*hooksExtension)(nil)
+	_ hyperion.Extension                  = (*hooksExtension)(nil)
+	_ hyperion.PromptContributor          = (*hooksExtension)(nil)
+	_ hyperion.PromptGuidelineContributor = (*hooksExtension)(nil)
+	_ hyperion.RuntimePreludeContributor  = (*hooksExtension)(nil)
+	_ hyperion.TurnLifecycleHook          = (*hooksExtension)(nil)
+	_ hyperion.ToolCallInterceptor        = (*hooksExtension)(nil)
 )
 
-// NewHooksExtension adapts a Hooks struct into a hydrion.Extension implementing
-// PromptContributor, RuntimePreludeContributor, TurnLifecycleHook, and ToolCallInterceptor.
-func NewHooksExtension(name string, hooks Hooks) hydrion.Extension {
+// NewHooksExtension adapts a Hooks struct into a hyperion.Extension implementing
+// PromptContributor, PromptGuidelineContributor, RuntimePreludeContributor,
+// TurnLifecycleHook, and ToolCallInterceptor.
+func NewHooksExtension(name string, hooks Hooks) hyperion.Extension {
 	return &hooksExtension{
 		name:  strings.TrimSpace(name),
 		hooks: hooks,
@@ -172,6 +187,13 @@ func (h *hooksExtension) SystemPromptSection() string {
 		return ""
 	}
 	return h.hooks.SystemPromptSection()
+}
+
+func (h *hooksExtension) SystemPromptGuidelines() []string {
+	if h.hooks.SystemPromptGuidelines == nil {
+		return nil
+	}
+	return h.hooks.SystemPromptGuidelines()
 }
 
 func (h *hooksExtension) SessionEnvSection(workDir string) string {
@@ -195,7 +217,7 @@ func (h *hooksExtension) BeforeTurn(ctx context.Context, turn int, prompt *strin
 	return h.hooks.BeforeTurn(ctx, turn, prompt)
 }
 
-func (h *hooksExtension) AfterTurn(ctx context.Context, res hydrion.TurnResult, turnErr error) {
+func (h *hooksExtension) AfterTurn(ctx context.Context, res hyperion.TurnResult, turnErr error) {
 	if h.hooks.AfterTurn != nil {
 		h.hooks.AfterTurn(ctx, res, turnErr)
 	}
@@ -214,7 +236,7 @@ func (h *hooksExtension) AfterToolCall(ctx context.Context, turn, step int, call
 	}
 }
 
-func (h *hooksExtension) BeforeModelCall(ctx context.Context, call *hydrion.OutboundCall) error {
+func (h *hooksExtension) BeforeModelCall(ctx context.Context, call *hyperion.OutboundCall) error {
 	if h.hooks.BeforeModelCall == nil {
 		return nil
 	}
@@ -236,33 +258,33 @@ func (h *hooksExtension) Close(ctx context.Context) error {
 }
 
 // ApproveAll returns an Approver that unconditionally allows every capability call.
-func ApproveAll() hydrion.Approver {
-	return func(context.Context, hydrion.ApprovalRequest) (bool, string) {
+func ApproveAll() hyperion.Approver {
+	return func(context.Context, hyperion.ApprovalRequest) (bool, string) {
 		return true, ""
 	}
 }
 
 // DenyAll returns an Approver that unconditionally denies every capability call with reason.
-func DenyAll(reason string) hydrion.Approver {
+func DenyAll(reason string) hyperion.Approver {
 	msg := strings.TrimSpace(reason)
 	if msg == "" {
 		msg = "denied"
 	}
-	return func(context.Context, hydrion.ApprovalRequest) (bool, string) {
+	return func(context.Context, hyperion.ApprovalRequest) (bool, string) {
 		return false, msg
 	}
 }
 
 // AllowCapabilities returns an Approver that permits only the listed full capability names
 // (for example "workspace.write_file" or "mcp.github.create_issue") and denies all others.
-func AllowCapabilities(fullNames ...string) hydrion.Approver {
+func AllowCapabilities(fullNames ...string) hyperion.Approver {
 	allowed := make(map[string]struct{}, len(fullNames))
 	for _, raw := range fullNames {
 		if trimmed := strings.TrimSpace(raw); trimmed != "" {
 			allowed[trimmed] = struct{}{}
 		}
 	}
-	return func(_ context.Context, req hydrion.ApprovalRequest) (bool, string) {
+	return func(_ context.Context, req hyperion.ApprovalRequest) (bool, string) {
 		capName := strings.TrimSpace(req.Capability)
 		if _, ok := allowed[capName]; ok {
 			return true, ""
@@ -273,14 +295,14 @@ func AllowCapabilities(fullNames ...string) hydrion.Approver {
 
 // WithApprovalTimeout wraps inner so each approval decision fails closed if it exceeds timeout
 // or if the caller's context is canceled.
-func WithApprovalTimeout(timeout time.Duration, inner hydrion.Approver) hydrion.Approver {
+func WithApprovalTimeout(timeout time.Duration, inner hyperion.Approver) hyperion.Approver {
 	if inner == nil {
 		return DenyAll("no approver configured")
 	}
 	if timeout <= 0 {
 		return inner
 	}
-	return func(ctx context.Context, req hydrion.ApprovalRequest) (bool, string) {
+	return func(ctx context.Context, req hyperion.ApprovalRequest) (bool, string) {
 		if ctx == nil {
 			ctx = context.Background()
 		}

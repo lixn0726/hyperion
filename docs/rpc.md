@@ -1,9 +1,9 @@
-# Hydrion Wire Protocol & RPC Client (`hydrion/rpc`)
+# Hyperion Wire Protocol & RPC Client (`hyperion/rpc`)
 
-`hydrion/rpc` defines Hydrion's out-of-process wire protocol (`ProtocolVersion = 1`) for headless frontends, IDE adapters, and multi-language hosts, alongside a first-party Go `rpc.Client` and one-shot `-mode json` writer.
+`hyperion/rpc` defines Hyperion's out-of-process wire protocol (`ProtocolVersion = 1`) for headless frontends, IDE adapters, and multi-language hosts, alongside a first-party Go `rpc.Client` and one-shot `-mode json` writer.
 
 **Core guarantees:**
-- **Zero external dependencies**: pure Go stdlib + `hydrion` + `hydrion/model` (plus optional `rpc.NewSDKBackend(*sdk.Runtime)` adapter in `rpc/sdk_backend.go`).
+- **Zero external dependencies**: pure Go stdlib + `hyperion` + `hyperion/model` (plus optional `rpc.NewSDKBackend(*sdk.Runtime)` adapter in `rpc/sdk_backend.go`).
 - **Strict LF-only JSONL framing**: one compact UTF-8 JSON object per line terminated by `\n` (`0x0A`), stripping optional preceding `\r` (`0x0D`) and **never** splitting on Unicode `U+2028` / `U+2029`.
 - **Stdout exclusivity (`StdoutGuard`)**: duplicates raw fd 1 (`CloseOnExec`) for protocol frames and redirects fd 1 / `os.Stdout` to stderr so stray logs and sandboxed child processes can never corrupt the JSONL stream.
 - **Native turn correlation & settlement**: every turn-scoped event carries `turn_id` (`t1`, `t2`, ...); `response(prompt)` is always written strictly before `turn_start`, and every started turn emits **exactly one** `turn_start` and **exactly one** authoritative `turn_end`.
@@ -62,20 +62,20 @@ Every frame can be dispatched by peeking `{"type": "...", "id": "..."}`:
 
 | Command (`type`) | Stdin Params | `response.data` on `success: true` |
 |---|---|---|
-| `get_state` | — | `StateData`: `{protocol_version, session_id, work_dir, trace_dir?, trace_file?, provider, model, reasoning_effort?, read_only, busy, active_turn_id?, turns, steps, messages, pending_steering, pending_follow_up, total_usage, sandbox}` |
+| `get_state` | — | `StateData`: `{protocol_version, session_id, work_dir, trace_dir?, trace_file?, provider, model, reasoning_effort?, read_only, busy, active_turn_id?, turns, steps, messages, pending_steering, pending_follow_up, total_usage, context_window?, sandbox}` |
 | `get_messages` | — | `{messages: [{seq, turn, message: model.Message}]}` |
 | `list_models` | — | `{models: [{provider, id, display_name?, api, source?, reasoning, thinking_levels?, context_window?}]}` (never includes API keys or headers) |
 | `set_model` | `{model, provider?, reasoning_effort?}` (`model` accepts `"provider/id"` or bare `id`) | `{provider, model, reasoning_effort?}` |
 | `set_thinking_level` | `{level}` (`""\|"off"\|"minimal"\|"low"\|"medium"\|"high"\|"xhigh"\|"max"`) | `{level}` |
-| `prompt` | `{message, streaming_behavior?: "reject"\|"steer"\|"follow_up"}` (default `"reject"`) | `{disposition: "started"\|"queued", turn_id, queue?: "steer"\|"follow_up"}` |
-| `steer` | `{message, preempt?: bool}` (default `false`) | `{disposition: "queued"\|"preempted", turn_id, canceled_turn_id?}` |
+| `prompt` | `{message, blocks?: model.Block[], streaming_behavior?: "reject"\|"steer"\|"follow_up"}` (requires non-empty `message` or `blocks`; default `"reject"`) | `{disposition: "started"\|"queued", turn_id, queue?: "steer"\|"follow_up"}` |
+| `steer` | `{message, blocks?: model.Block[], preempt?: bool}` (requires non-empty `message` or `blocks`; default `false`) | `{disposition: "queued"\|"preempted", turn_id, canceled_turn_id?}` |
 | `follow_up` | `{message}` | `{disposition: "queued", turn_id}` |
 | `clear_queue` | — | `{steering: string[], follow_up: string[]}` |
 | `abort` | — | `{aborted: bool, turn_id?}` (cancels active turn or compaction and awaits idle) |
 | `compact` | `{instructions?}` | `{performed, kind, first_kept_seq, compartment_id, archived_count, summary, usage}` |
 | `list_sessions` | `{work_dir?, all_workspaces?: bool}` | `{sessions: [{session_id, parent_session_id?, provider, model, work_dir, trace_root, turns, steps, first_prompt?, total_usage, updated_at}]}` |
-| `new_session` | `{work_dir?, model?, reasoning_effort?, read_only?: bool}` | `StateData` (+ emits `session_changed{reason:"new"}`) |
-| `switch_session` | `{session_id, trace_root?}` | `StateData` (+ emits `session_changed{reason:"switch"}`) |
+| `new_session` | `{work_dir?, model?, reasoning_effort?, read_only?: bool, approval_for_edits?: bool}` | `StateData` (+ emits `session_changed{reason:"new"}`) |
+| `switch_session` | `{session_id, trace_root?, model?, reasoning_effort?, read_only?: bool, approval_for_edits?: bool}` | `StateData` (+ emits `session_changed{reason:"switch"}`) |
 | `fork` | `{before_turn?: int, through_seq?: int}` (mutually exclusive; both omitted = clone latest) | `{session_id, parent_session_id, forked_from_seq, forked_from_turn?, state: StateData}` (+ emits `session_changed{reason:"fork"}`) |
 | `approval_response` | `{request_id, allow: bool, reason?}` | `{resolved: true}` |
 | `dialog_response` | `{request_id, confirmed?: bool, value?: string, canceled?: bool}` | `{resolved: true}` |
@@ -83,7 +83,7 @@ Every frame can be dispatched by peeking `{"type": "...", "id": "..."}`:
 
 ### Ordering & Concurrency Semantics
 - **Prompt ordering**: `Server` reserves the active turn slot and synchronously writes `response(command:"prompt", disposition:"started", turn_id:"tN")` **before** spawning the turn goroutine, so `turn_start(turn_id:"tN")` can never precede `response`.
-- **Native steer (`preempt: false`)**: calls `Session.Steer(message)` so Hydrion skips remaining tool calls in the current batch and injects the steer before the next model step inside the **same `turn_id`**. Returns `code: "no_active_turn"` if idle.
+- **Native steer (`preempt: false`)**: calls `Session.Steer(message)` so Hyperion skips remaining tool calls in the current batch and injects the steer before the next model step inside the **same `turn_id`**. Returns `code: "no_active_turn"` if idle.
 - **Server-atomic preemption (`preempt: true`)**: clears stale queues, cancels active turn `t1` and waits for its clean `turn_end{turn_id:"t1", outcome:"canceled", stop_reason:"preempted"}`, then writes `response(command:"steer", disposition:"preempted", turn_id:"t2", canceled_turn_id:"t1")` strictly before starting `t2`. If already idle, starts a fresh turn immediately with `canceled_turn_id` omitted.
 - **Out-of-order `id` correlation**: `compact` runs off the stdin loop so `get_state` and `abort` remain immediately responsive and correlate via `id`.
 
@@ -108,7 +108,7 @@ Every turn-scoped event carries `"turn_id":"t<N>"` and `"turn":<N>`. Cumulative 
 | `steering` | `{ts, turn_id, turn, text}` |
 | `follow_up` | `{ts, turn_id, turn, text}` |
 | `compaction` | `{ts, turn_id?, turn?, compaction?}` |
-| `usage` | `{ts, turn_id, turn, turn_usage, total_usage}` |
+| `usage` | `{ts, turn_id, turn, call_usage?, turn_usage, total_usage, context_window?}` |
 | `turn_end` | **Single authoritative terminal event per turn**: `{ts, turn_id, turn, outcome: "completed"\|"failed"\|"canceled", stop_reason?, steps, reply?, error?, usage}` |
 | `session_changed` | `{ts, reason: "new"\|"switch"\|"fork", session_id, previous_session_id?, work_dir, trace_dir?, trace_file?}` |
 | `approval_request` | `{ts, request_id, turn_id?, turn, step, capability, risk, args?, timeout_ms?}` |
@@ -141,7 +141,7 @@ srv := rpc.NewServer(rpc.NewSDKBackend(rt), rpc.ServerOptions{
 ## 6. One-Shot JSON Mode (`-mode json`, `rpc/json_mode.go`)
 
 ```bash
-hydrion -mode json -p "List exported packages in go.mod"
+hyperion -mode json -p "List exported packages in go.mod"
 ```
 `rpc.WriteJSONMode(ctx, sess, opts)`:
 1. Writes `SessionHeader` (`type: "session_header"`, `protocol_version: 1`, `trace_version: 2`) as line 1.
@@ -157,7 +157,7 @@ See [`examples/sdk/06-rpc-client/main.go`](../examples/sdk/06-rpc-client/main.go
 
 ```go
 client, err := rpc.DialProcess(ctx, rpc.ProcessOptions{
-    BinaryPath: "hydrion",
+    BinaryPath: "hyperion",
     Args:       []string{"-read-only"},
 })
 if err != nil {
@@ -183,7 +183,7 @@ endEv, err := client.PromptAndWait(ctx, "Summarize go.mod", func(ev rpc.EventEnv
 
 ## 8. Host / Frontend Integration Mapping (e.g. Ion)
 
-| Host / Frontend Need | Direct `hydrion/rpc` Mapping |
+| Host / Frontend Need | Direct `hyperion/rpc` Mapping |
 |---|---|
 | Turn boundary & terminal outcome | Native `turn_id` on every event + single authoritative `turn_end{turn_id, outcome, stop_reason, error, reply, usage}` |
 | Mid-turn steering & preemption | `steer{message}` (native mid-batch skip inside same `turn_id`) or `steer{message, preempt:true}` (atomic server cancel + new `turn_id`, zero client suppression flags) |

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 // Canonical model transport API identifiers.
@@ -216,11 +216,11 @@ func NewInMemoryModelRuntime(specs ...ModelSpec) *ModelRuntime {
 // Register validates and registers (or updates) a ModelSpec in the runtime catalog.
 func (r *ModelRuntime) Register(spec ModelSpec) error {
 	if r == nil {
-		return errors.New("hydrion/sdk: model runtime is nil")
+		return errors.New("hyperion/sdk: model runtime is nil")
 	}
 	normalized := normalizeRegisteredSpec(spec)
 	if normalized.ID == "" {
-		return errors.New("hydrion/sdk: model spec id must not be empty")
+		return errors.New("hyperion/sdk: model spec id must not be empty")
 	}
 	if normalized.API == "" {
 		return fmt.Errorf("%w: model %q has empty api", ErrProviderInvalid, normalized.ID)
@@ -333,7 +333,7 @@ func (r *ModelRuntime) Find(query string) (ModelSpec, error) {
 // precedence to produce a concrete ResolvedModel ready for BuildClient.
 func (r *ModelRuntime) Resolve(req ModelResolveRequest) (ResolvedModel, error) {
 	if r == nil {
-		return ResolvedModel{}, errors.New("hydrion/sdk: model runtime is nil")
+		return ResolvedModel{}, errors.New("hyperion/sdk: model runtime is nil")
 	}
 
 	r.mu.RLock()
@@ -343,7 +343,7 @@ func (r *ModelRuntime) Resolve(req ModelResolveRequest) (ResolvedModel, error) {
 	providerSet := rawProvider != ""
 	modelQuery := strings.TrimSpace(req.Model)
 	if modelQuery == "" {
-		modelQuery = strings.TrimSpace(r.lookupEnv("HYDRION_MODEL"))
+		modelQuery = strings.TrimSpace(r.lookupEnv("HYPERION_MODEL"))
 	}
 	modelSet := modelQuery != ""
 	apiKey := strings.TrimSpace(req.APIKey)
@@ -407,7 +407,7 @@ func (r *ModelRuntime) Resolve(req ModelResolveRequest) (ResolvedModel, error) {
 // retry middleware and any configured ModelRuntimeOptions.Middlewares.
 func (r *ModelRuntime) BuildClient(resolved ResolvedModel) (model.Client, error) {
 	if r == nil {
-		return nil, errors.New("hydrion/sdk: model runtime is nil")
+		return nil, errors.New("hyperion/sdk: model runtime is nil")
 	}
 
 	r.mu.RLock()

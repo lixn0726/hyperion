@@ -4,7 +4,7 @@
 //   - captureWorkspaceSnapshot / diffWorkspaceSnapshots: optional per-step dirty-path fingerprint diffing
 //     for read-write git workspaces (using GIT_OPTIONAL_LOCKS=0 and bounded 2s timeout), recording
 //     codeStepEvent.ChangedFiles while automatically ignoring gitignored build artifacts.
-package hydrion
+package hyperion
 
 import (
 	"bufio"

@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 func TestRuntimeLifecycleSwitchForkAndPersistentSubscribe(t *testing.T) {
@@ -35,18 +35,18 @@ func TestRuntimeLifecycleSwitchForkAndPersistentSubscribe(t *testing.T) {
 		WithTraceDir(traceDir),
 		WithModelRuntime(mr),
 		WithModel("gw/m1"),
-		WithSandboxFactory(func(readOnly bool) (hydrion.Sandbox, error) {
+		WithSandboxFactory(func(readOnly bool) (hyperion.Sandbox, error) {
 			sandboxCount.Add(1)
-			fs := hydrion.FilesystemWorkspaceRW
+			fs := hyperion.FilesystemWorkspaceRW
 			if readOnly {
-				fs = hydrion.FilesystemWorkspaceRO
+				fs = hyperion.FilesystemWorkspaceRO
 			}
 			return &recordingSandbox{
-				spec: hydrion.SandboxSpec{Name: "stub", Language: "typescript", Network: "none", Filesystem: fs},
+				spec: hyperion.SandboxSpec{Name: "stub", Language: "typescript", Network: "none", Filesystem: fs},
 			}, nil
 		}),
 		WithApprovalForEdits(true),
-		WithApprover(func(context.Context, hydrion.ApprovalRequest) (bool, string) {
+		WithApprover(func(context.Context, hyperion.ApprovalRequest) (bool, string) {
 			approverCalls.Add(1)
 			return true, ""
 		}),
@@ -68,8 +68,8 @@ func TestRuntimeLifecycleSwitchForkAndPersistentSubscribe(t *testing.T) {
 		turnEnds []string
 		changes  []SessionChangedEvent
 	)
-	unsubEv := rt.Subscribe(func(ev hydrion.Event) {
-		if ev.Kind == hydrion.EventTurnEnd {
+	unsubEv := rt.Subscribe(func(ev hyperion.Event) {
+		if ev.Kind == hyperion.EventTurnEnd {
 			mu.Lock()
 			turnEnds = append(turnEnds, ev.TurnID+":"+string(ev.Outcome))
 			mu.Unlock()
@@ -118,7 +118,7 @@ func TestRuntimeLifecycleSwitchForkAndPersistentSubscribe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Runtime.Fork(BeforeTurn=1) failed: %v", err)
 	}
-	if s3.State().SessionID != "forked-zero" || s3.State().Turns != 0 || !hydrion.SameWorkDir(s3.State().WorkDir, altWorkDir) {
+	if s3.State().SessionID != "forked-zero" || s3.State().Turns != 0 || !hyperion.SameWorkDir(s3.State().WorkDir, altWorkDir) {
 		t.Fatalf("unexpected 0-turn forked session state: %+v", s3.State())
 	}
 
@@ -154,7 +154,7 @@ func TestRuntimeLifecycleSwitchForkAndPersistentSubscribe(t *testing.T) {
 	if s4.bridge == nil || s4.bridge.Bridge == nil {
 		t.Fatal("expected HostBridge from RequireApprovalForEdits on NewSession")
 	}
-	if _, err := s4.bridge.Bridge.RunAuthorizedTool(ctx, 1, 1, "edit_file", hydrion.RiskMutating, json.RawMessage(`{}`), func(context.Context) (any, error) {
+	if _, err := s4.bridge.Bridge.RunAuthorizedTool(ctx, 1, 1, "edit_file", hyperion.RiskMutating, json.RawMessage(`{}`), func(context.Context) (any, error) {
 		return "ok", nil
 	}); err != nil {
 		t.Fatalf("Approver failed on NewSession: %v", err)
@@ -236,7 +236,7 @@ func TestRuntimeCloseDrainsBusyTurnAndRejectsInMemoryFork(t *testing.T) {
 		t.Fatalf("SubmitPrompt: %v", err)
 	}
 	<-started
-	if _, err := rt.NewSession(ctx); !errors.Is(err, hydrion.ErrSessionBusy) {
+	if _, err := rt.NewSession(ctx); !errors.Is(err, hyperion.ErrSessionBusy) {
 		t.Fatalf("expected ErrSessionBusy during active turn, got %v", err)
 	}
 
@@ -251,7 +251,7 @@ func TestRuntimeCloseDrainsBusyTurnAndRejectsInMemoryFork(t *testing.T) {
 	if err := rt.Close(ctx); err != nil {
 		t.Fatalf("second Runtime.Close failed: %v", err)
 	}
-	if _, err := rt.NewSession(ctx); !errors.Is(err, hydrion.ErrSessionClosed) {
+	if _, err := rt.NewSession(ctx); !errors.Is(err, hyperion.ErrSessionClosed) {
 		t.Fatalf("expected ErrSessionClosed after Runtime.Close, got %v", err)
 	}
 }
@@ -264,18 +264,18 @@ func TestRuntimeReadOnlyToWritableNewSessionEnforcesEditApproval(t *testing.T) {
 		WithInMemory(),
 		WithWorkDir(t.TempDir()),
 		WithModelClient(&scriptedClient{provider: APIOpenAI}),
-		WithSandboxFactory(func(readOnly bool) (hydrion.Sandbox, error) {
-			fs := hydrion.FilesystemWorkspaceRW
+		WithSandboxFactory(func(readOnly bool) (hyperion.Sandbox, error) {
+			fs := hyperion.FilesystemWorkspaceRW
 			if readOnly {
-				fs = hydrion.FilesystemWorkspaceRO
+				fs = hyperion.FilesystemWorkspaceRO
 			}
 			return &recordingSandbox{
-				spec: hydrion.SandboxSpec{Name: "stub", Language: "typescript", Network: "none", Filesystem: fs},
+				spec: hyperion.SandboxSpec{Name: "stub", Language: "typescript", Network: "none", Filesystem: fs},
 			}, nil
 		}),
 		WithReadOnly(true),
 		WithApprovalForEdits(true),
-		WithApprover(func(_ context.Context, req hydrion.ApprovalRequest) (bool, string) {
+		WithApprover(func(_ context.Context, req hyperion.ApprovalRequest) (bool, string) {
 			sawCap = req.Capability
 			return false, "denied edit on transitioned writable session"
 		}),
@@ -298,7 +298,7 @@ func TestRuntimeReadOnlyToWritableNewSessionEnforcesEditApproval(t *testing.T) {
 	if sRW.State().ReadOnly || sRW.bridge == nil || sRW.bridge.Bridge == nil {
 		t.Fatalf("expected writable session with HostBridge for edit approvals, got ro=%v bridge=%v", sRW.State().ReadOnly, sRW.bridge)
 	}
-	if _, err := sRW.bridge.Bridge.RunAuthorizedTool(ctx, 1, 1, "workspace.edit_file", hydrion.RiskMutating, json.RawMessage(`{"path":"a.go"}`), func(context.Context) (any, error) {
+	if _, err := sRW.bridge.Bridge.RunAuthorizedTool(ctx, 1, 1, "workspace.edit_file", hyperion.RiskMutating, json.RawMessage(`{"path":"a.go"}`), func(context.Context) (any, error) {
 		return "ok", nil
 	}); err == nil || !strings.Contains(err.Error(), "denied edit on transitioned writable session") || sawCap != "workspace.edit_file" {
 		t.Fatalf("expected Approver enforcement on transitioned writable session, sawCap=%q err=%v", sawCap, err)

@@ -1,7 +1,7 @@
 // edit_tool.go implements the built-in atomic multi-hunk edit_file tool:
 //   - Pass 1 exact unique substring matching; Pass 2 CRLF and trailing-whitespace normalized line matching.
 //   - Rejects missing, ambiguous, overlapping, or escaping hunks in memory before permission-preserving atomic rename.
-package hydrion
+package hyperion
 
 import (
 	"cmp"
@@ -13,7 +13,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 const editFileToolName = "edit_file"
@@ -125,7 +125,7 @@ func ApplyAtomicFileEdits(workDir, targetPath string, edits []FileTextEdit) (App
 }
 
 func writeAtomicallyWithPerm(target string, content []byte, perm os.FileMode) error {
-	stagedFile, err := os.CreateTemp(filepath.Dir(target), ".hydrion-edit-*")
+	stagedFile, err := os.CreateTemp(filepath.Dir(target), ".hyperion-edit-*")
 	if err != nil {
 		return err
 	}

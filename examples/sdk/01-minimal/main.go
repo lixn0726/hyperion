@@ -1,4 +1,4 @@
-// Command 01-minimal demonstrates the 5-line zero-config hydrion/sdk happy path:
+// Command 01-minimal demonstrates the 5-line zero-config hyperion/sdk happy path:
 // auto-discovering local models/env credentials, Bun sandbox, workspace trace, and retry.
 package main
 
@@ -8,7 +8,7 @@ import (
 	"os"
 	"strings"
 
-	"hydrion/sdk"
+	"hyperion/sdk"
 )
 
 func main() {

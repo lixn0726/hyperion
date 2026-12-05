@@ -18,9 +18,13 @@ import (
 )
 
 const (
-	defaultMaxSteps         = 20
-	maxStepsSynthesisStop   = "max_steps_synthesized"
-	maxStepsSynthesisPrompt = "[Step budget reached: do not call any more tools. Synthesize your complete, detailed final response now based on all evidence gathered so far.]"
+	defaultMaxSteps            = 20
+	maxStepsSynthesisStop      = "max_steps_synthesized"
+	maxStepsSynthesisEmptyStop = "max_steps_synthesized_empty"
+	maxStepsSynthesisPrompt    = "[Step budget reached: do not call any more tools. Synthesize your complete, detailed final response now based on all evidence gathered so far.]"
+	// maxStepsSynthesisFallback is the deterministic reply used when the synthesis step yields no
+	// usable text, so an empty assistant text block never reaches conversation history or trace.
+	maxStepsSynthesisFallback = "[step budget exhausted before a final answer was produced]"
 )
 
 // ErrMaxStepsReached indicates a turn hit Config.MaxSteps before the model produced a final reply.
@@ -210,6 +214,9 @@ func (s *Session) RunTurnWithBlocks(ctx context.Context, userPrompt string, extr
 		if turnErr != nil {
 			errText = scrub.ScrubText(turnErr.Error())
 		}
+		// Persist the turn summary once, after the outcome is settled, so trace, RPC and
+		// TurnResult can never disagree (e.g. a preempted turn must not be logged as completed).
+		_ = s.trace.RecordTurnSummary(turn, res.Steps, res.Usage, res.StopReason, string(res.Outcome), errText)
 		s.emitEvent(onEvent, Event{
 			Kind:       EventTurnEnd,
 			Turn:       turn,
@@ -251,20 +258,19 @@ func (s *Session) RunTurnWithBlocks(ctx context.Context, userPrompt string, extr
 	for {
 		reply, stopReason, innerErr := s.runInnerLoop(opCtx, turn, &turnSteps, &turnUsage, rollbackCheckpoint, onEvent)
 		if innerErr != nil {
-			_ = s.trace.RecordTurnSummary(turn, turnSteps, turnUsage, stopReason, innerErr.Error())
+			outcome := classifyTurnOutcome(opCtx, innerErr)
 			return TurnResult{
 				Turn:       turn,
 				TurnID:     turnID,
 				Steps:      turnSteps,
 				StopReason: stopReason,
-				Outcome:    classifyTurnOutcome(opCtx, innerErr),
+				Outcome:    outcome,
 				Usage:      turnUsage,
 			}, innerErr
 		}
 
 		nextItem, ok := s.queue.dequeueFollowUpItem()
 		if !ok {
-			_ = s.trace.RecordTurnSummary(turn, turnSteps, turnUsage, stopReason, "")
 			return TurnResult{
 				Turn:       turn,
 				TurnID:     turnID,
@@ -382,8 +388,28 @@ func (s *Session) runMaxStepsSynthesis(
 		TotalUsage: cumulativeUsage,
 	})
 	synthMsg := sanitizeSynthesisMessage(resp.Message)
+	stopReason := maxStepsSynthesisStop
+	if strings.TrimSpace(extractText(synthMsg)) == "" {
+		// The synthesis step produced only tool calls (or blank text); fall back to a deterministic
+		// reply so history never carries an empty assistant text block that providers reject.
+		synthMsg = withSynthesisFallback(synthMsg)
+		stopReason = maxStepsSynthesisEmptyStop
+	}
 	s.appendAssistantMessage(turn, synthMsg)
-	return extractText(synthMsg), maxStepsSynthesisStop, nil
+	return extractText(synthMsg), stopReason, nil
+}
+
+// withSynthesisFallback drops blank text blocks and appends the deterministic fallback reply.
+func withSynthesisFallback(msg model.Message) model.Message {
+	kept := make([]model.Block, 0, len(msg.Blocks)+1)
+	for _, blk := range msg.Blocks {
+		if blk.Kind == model.BlockText && strings.TrimSpace(blk.Text) == "" {
+			continue
+		}
+		kept = append(kept, blk)
+	}
+	kept = append(kept, model.Block{Kind: model.BlockText, Text: maxStepsSynthesisFallback})
+	return model.Message{Role: model.RoleAssistant, Blocks: kept}
 }
 
 func sanitizeSynthesisMessage(msg model.Message) model.Message {

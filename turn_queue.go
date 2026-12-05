@@ -1,42 +1,58 @@
-package hydrion
+package hyperion
 
 import (
 	"errors"
-	"slices"
 	"strings"
 	"sync"
+
+	"hyperion/model"
 )
+
+type queuedInput struct {
+	text   string
+	blocks []model.Block
+}
 
 // turnQueue holds thread-safe mid-turn steering messages and post-turn follow-up prompts.
 type turnQueue struct {
 	mu       sync.Mutex
-	steering []string
-	followUp []string
+	steering []queuedInput
+	followUp []queuedInput
 }
 
 func (q *turnQueue) enqueueSteering(text string) error {
+	return q.enqueueSteeringBlocks(text, nil)
+}
+
+func (q *turnQueue) enqueueSteeringBlocks(text string, extraBlocks []model.Block) error {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return errors.New("hydrion: steering message is empty")
+	cleaned := sanitizeExtraUserBlocks(extraBlocks)
+	if trimmed == "" && !hasValidImageBlock(cleaned) {
+		return errors.New("hyperion: steering message is empty")
 	}
 	q.mu.Lock()
-	q.steering = append(q.steering, trimmed)
+	q.steering = append(q.steering, queuedInput{text: trimmed, blocks: cleaned})
 	q.mu.Unlock()
 	return nil
 }
 
 func (q *turnQueue) enqueueFollowUp(text string) error {
+	return q.enqueueFollowUpBlocks(text, nil)
+}
+
+func (q *turnQueue) enqueueFollowUpBlocks(text string, extraBlocks []model.Block) error {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return errors.New("hydrion: follow-up prompt is empty")
+	cleaned := sanitizeExtraUserBlocks(extraBlocks)
+	if trimmed == "" && !hasValidImageBlock(cleaned) {
+		return errors.New("hyperion: follow-up prompt is empty")
 	}
 	q.mu.Lock()
-	q.followUp = append(q.followUp, trimmed)
+	q.followUp = append(q.followUp, queuedInput{text: trimmed, blocks: cleaned})
 	q.mu.Unlock()
 	return nil
 }
 
-func (q *turnQueue) drainSteering() []string {
+func (q *turnQueue) drainSteeringItems() []queuedInput {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if len(q.steering) == 0 {
@@ -47,11 +63,11 @@ func (q *turnQueue) drainSteering() []string {
 	return out
 }
 
-func (q *turnQueue) dequeueFollowUp() (string, bool) {
+func (q *turnQueue) dequeueFollowUpItem() (queuedInput, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if len(q.followUp) == 0 {
-		return "", false
+		return queuedInput{}, false
 	}
 	next := q.followUp[0]
 	if len(q.followUp) == 1 {
@@ -84,11 +100,17 @@ func (q *turnQueue) clear() (steering, followUp []string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if len(q.steering) > 0 {
-		steering = slices.Clone(q.steering)
+		steering = make([]string, len(q.steering))
+		for i, item := range q.steering {
+			steering[i] = item.text
+		}
 		q.steering = nil
 	}
 	if len(q.followUp) > 0 {
-		followUp = slices.Clone(q.followUp)
+		followUp = make([]string, len(q.followUp))
+		for i, item := range q.followUp {
+			followUp[i] = item.text
+		}
 		q.followUp = nil
 	}
 	return steering, followUp
@@ -97,13 +119,25 @@ func (q *turnQueue) clear() (steering, followUp []string) {
 // Steer queues a mid-turn course-correction message delivered inside the active
 // inner loop before the next model step (or before an idle turn concludes).
 func (s *Session) Steer(text string) error {
-	return s.queue.enqueueSteering(text)
+	return s.SteerWithBlocks(text, nil)
+}
+
+// SteerWithBlocks queues a mid-turn course-correction message with optional extra blocks
+// (such as BlockImage) delivered inside the active inner loop.
+func (s *Session) SteerWithBlocks(text string, extraBlocks []model.Block) error {
+	return s.queue.enqueueSteeringBlocks(text, extraBlocks)
 }
 
 // FollowUp queues a follow-up prompt executed only after the active inner loop
 // settles with no remaining tool calls or steering messages.
 func (s *Session) FollowUp(text string) error {
-	return s.queue.enqueueFollowUp(text)
+	return s.FollowUpWithBlocks(text, nil)
+}
+
+// FollowUpWithBlocks queues a follow-up prompt with optional extra blocks (such as BlockImage)
+// executed only after the active inner loop settles.
+func (s *Session) FollowUpWithBlocks(text string, extraBlocks []model.Block) error {
+	return s.queue.enqueueFollowUpBlocks(text, extraBlocks)
 }
 
 // ClearQueue atomically drains all queued steering and follow-up messages,

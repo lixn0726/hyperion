@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"encoding/json"
@@ -10,8 +10,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"hydrion/internal/scrub"
-	"hydrion/model"
+	"hyperion/internal/scrub"
+	"hyperion/model"
 )
 
 const (
@@ -34,12 +34,15 @@ type traceSink interface {
 	RecordCallStepResult(toolUseID string, turn, step int, intent, relScript, outPath string, res ExecResult) error
 	RecordFileEdit(rec FileEditRecord) error
 	RecordUserMessage(turn int, text, wireText string) error
+	RecordUserMessageWithBlocks(turn int, text, wireText string, extraBlocks []model.Block) error
 	RecordAssistantMessage(turn int, msg model.Message) error
 	RecordToolResults(turn int, blocks []model.Block) error
-	RecordTurnSummary(turn, steps int, usage model.Usage, stopReason, errText string) error
+	RecordTurnSummary(turn, steps int, usage model.Usage, stopReason, outcome, errText string) error
+	RecordSessionEnd() error
 	RecordCompaction(rec CompactionRecord) error
 	RecordCompartment(seg Compartment) error
 	RecordModelChange(rec ModelChangeRecord) error
+	RecordModeChange(rec ModeChangeRecord) error
 	RecordHostCall(rec HostCallRecord) error
 	RecordLLMCall(snap LLMCallSnapshot) error
 	Close() error
@@ -66,17 +69,24 @@ func (noopTraceSink) RecordStepResult(int, int, string, string, string, ExecResu
 func (noopTraceSink) RecordCallStepResult(string, int, int, string, string, string, ExecResult) error {
 	return nil
 }
-func (noopTraceSink) RecordFileEdit(FileEditRecord) error                           { return nil }
-func (noopTraceSink) RecordUserMessage(int, string, string) error                   { return nil }
-func (noopTraceSink) RecordAssistantMessage(int, model.Message) error               { return nil }
-func (noopTraceSink) RecordToolResults(int, []model.Block) error                    { return nil }
-func (noopTraceSink) RecordTurnSummary(int, int, model.Usage, string, string) error { return nil }
-func (noopTraceSink) RecordCompaction(CompactionRecord) error                       { return nil }
-func (noopTraceSink) RecordCompartment(Compartment) error                           { return nil }
-func (noopTraceSink) RecordModelChange(ModelChangeRecord) error                     { return nil }
-func (noopTraceSink) RecordHostCall(HostCallRecord) error                           { return nil }
-func (noopTraceSink) RecordLLMCall(LLMCallSnapshot) error                           { return nil }
-func (noopTraceSink) Close() error                                                  { return nil }
+func (noopTraceSink) RecordFileEdit(FileEditRecord) error         { return nil }
+func (noopTraceSink) RecordUserMessage(int, string, string) error { return nil }
+func (noopTraceSink) RecordUserMessageWithBlocks(int, string, string, []model.Block) error {
+	return nil
+}
+func (noopTraceSink) RecordAssistantMessage(int, model.Message) error { return nil }
+func (noopTraceSink) RecordToolResults(int, []model.Block) error      { return nil }
+func (noopTraceSink) RecordTurnSummary(int, int, model.Usage, string, string, string) error {
+	return nil
+}
+func (noopTraceSink) RecordSessionEnd() error                   { return nil }
+func (noopTraceSink) RecordCompaction(CompactionRecord) error   { return nil }
+func (noopTraceSink) RecordCompartment(Compartment) error       { return nil }
+func (noopTraceSink) RecordModelChange(ModelChangeRecord) error { return nil }
+func (noopTraceSink) RecordModeChange(ModeChangeRecord) error   { return nil }
+func (noopTraceSink) RecordHostCall(HostCallRecord) error       { return nil }
+func (noopTraceSink) RecordLLMCall(LLMCallSnapshot) error       { return nil }
+func (noopTraceSink) Close() error                              { return nil }
 
 type sessionStartEvent struct {
 	Type    string `json:"type"`
@@ -86,20 +96,23 @@ type sessionStartEvent struct {
 }
 
 type codeStepEvent struct {
-	Type         string   `json:"type"`
-	TS           string   `json:"ts"`
-	Turn         int      `json:"turn"`
-	Step         int      `json:"step"`
-	ToolUseID    string   `json:"tool_use_id,omitempty"`
-	Intent       string   `json:"intent"`
-	Script       string   `json:"script"`
-	OutFile      string   `json:"out_file"`
-	OutputBytes  int      `json:"output_bytes,omitempty"`
-	ExitCode     int      `json:"exit_code"`
-	DurationMS   int64    `json:"duration_ms"`
-	TimedOut     bool     `json:"timed_out"`
-	Truncated    bool     `json:"truncated"`
-	ChangedFiles []string `json:"changed_files,omitempty"`
+	Type                string   `json:"type"`
+	TS                  string   `json:"ts"`
+	Turn                int      `json:"turn"`
+	Step                int      `json:"step"`
+	ToolUseID           string   `json:"tool_use_id,omitempty"`
+	Intent              string   `json:"intent"`
+	Script              string   `json:"script"`
+	OutFile             string   `json:"out_file"`
+	OutputBytes         int      `json:"output_bytes,omitempty"`
+	ExitCode            int      `json:"exit_code"`
+	InnerExitCode       *int     `json:"inner_exit_code,omitempty"`
+	InnerExitCodeSource string   `json:"inner_exit_code_source,omitempty"` // "cmd_log" | "stdout"
+	CmdCount            int      `json:"cmd_count,omitempty"`
+	DurationMS          int64    `json:"duration_ms"`
+	TimedOut            bool     `json:"timed_out"`
+	Truncated           bool     `json:"truncated"`
+	ChangedFiles        []string `json:"changed_files,omitempty"`
 }
 
 type fileEditEvent struct {
@@ -108,13 +121,20 @@ type fileEditEvent struct {
 	FileEditRecord
 }
 
+// UserAttachmentRef records a sidecar attachment stored relative to the session trace directory.
+type UserAttachmentRef struct {
+	Path      string `json:"path"`
+	MediaType string `json:"media_type"`
+}
+
 type userMessageEvent struct {
-	Type     string `json:"type"`
-	TS       string `json:"ts"`
-	Seq      int    `json:"seq,omitempty"`
-	Turn     int    `json:"turn"`
-	Text     string `json:"text"`
-	WireText string `json:"wire_text,omitempty"`
+	Type        string              `json:"type"`
+	TS          string              `json:"ts"`
+	Seq         int                 `json:"seq,omitempty"`
+	Turn        int                 `json:"turn"`
+	Text        string              `json:"text"`
+	WireText    string              `json:"wire_text,omitempty"`
+	Attachments []UserAttachmentRef `json:"attachments,omitempty"`
 }
 
 type assistantMessageEvent struct {
@@ -142,7 +162,16 @@ type turnSummaryEvent struct {
 	Steps      int         `json:"steps"`
 	Usage      model.Usage `json:"usage"`
 	StopReason string      `json:"stop_reason,omitempty"`
+	Outcome    string      `json:"outcome,omitempty"`
 	Error      string      `json:"error,omitempty"`
+}
+
+type sessionEndEvent struct {
+	Type       string      `json:"type"`
+	TS         string      `json:"ts"`
+	Turns      int         `json:"turns"`
+	Steps      int         `json:"steps"`
+	TotalUsage model.Usage `json:"total_usage"`
 }
 
 type compactionEvent struct {
@@ -161,6 +190,12 @@ type modelChangeEvent struct {
 	Type string `json:"type"`
 	TS   string `json:"ts"`
 	ModelChangeRecord
+}
+
+type modeChangeEvent struct {
+	Type string `json:"type"`
+	TS   string `json:"ts"`
+	ModeChangeRecord
 }
 
 func extractObservationFields(ev any, rawJSON []byte) (eventType string, turn, step, seq int) {
@@ -183,6 +218,8 @@ func extractObservationFields(ev any, rawJSON []byte) (eventType string, turn, s
 		return typed.Type, typed.Turn, 0, 0
 	case modelChangeEvent:
 		return typed.Type, typed.Turn, 0, 0
+	case modeChangeEvent:
+		return typed.Type, typed.Turn, 0, 0
 	case hostCallEvent:
 		return typed.Type, typed.Turn, typed.Step, typed.Seq
 	case llmCallEvent:
@@ -203,13 +240,29 @@ func FormatCompactionCheckpoint(summary string) string {
 	return "<context_checkpoint>\n" + strings.TrimSpace(summary) + "\n</context_checkpoint>"
 }
 
+// stepFileHeaderLines is the number of lines formatStepOutputFile writes before stdout's first line:
+// four metadata lines, a blank line and "--- stdout ---". search_history(ref=...) numbers whole-file lines.
+const stepFileHeaderLines = 6
+
+// stepFileStderrLineBase returns the number of step-file lines before stderr's first line:
+// the header, the stdout body (plus the newline formatStepOutputFile appends when it is missing),
+// a blank line and "--- stderr ---".
+func stepFileStderrLineBase(stdout string) int {
+	n := strings.Count(stdout, "\n")
+	if stdout != "" && !strings.HasSuffix(stdout, "\n") {
+		n++
+	}
+	return stepFileHeaderLines + n + 2
+}
+
 // FormatToolResult formats an ExecResult concisely for the LLM, capping each
 // output stream at 12 KiB (Head 9 KiB + Tail 3 KiB with UTF-8 safe boundaries)
 // and referencing outPath when output is truncated.
 func FormatToolResult(res ExecResult, outPath string) string {
 	displayOutPath, relOutPath := normalizeStepOutPath(outPath)
-	stdout, stdoutTrunc := truncateToolStreamWithRef("stdout", scrub.ScrubText(res.Stdout), relOutPath)
-	stderr, stderrTrunc := truncateToolStreamWithRef("stderr", scrub.ScrubText(res.Stderr), relOutPath)
+	scrubbedStdout, scrubbedStderr := scrub.ScrubText(res.Stdout), scrub.ScrubText(res.Stderr)
+	stdout, stdoutTrunc := truncateToolStreamWithRef("stdout", scrubbedStdout, relOutPath, stepFileHeaderLines)
+	stderr, stderrTrunc := truncateToolStreamWithRef("stderr", scrubbedStderr, relOutPath, stepFileStderrLineBase(scrubbedStdout))
 	truncated := res.Truncated || stdoutTrunc || stderrTrunc
 
 	var b strings.Builder
@@ -246,11 +299,15 @@ func normalizeStepOutPath(outPath string) (displayPath, stepRef string) {
 	return trimmed, ""
 }
 
+// truncateToolStream is truncateToolStreamWithRef without a step-file reference.
 func truncateToolStream(streamName, s string) (string, bool) {
-	return truncateToolStreamWithRef(streamName, s, "")
+	return truncateToolStreamWithRef(streamName, s, "", 0)
 }
 
-func truncateToolStreamWithRef(streamName, s, relOutPath string) (string, bool) {
+// truncateToolStreamWithRef caps s at 12 KiB (head + tail). When relOutPath is set, the notice names the
+// omitted range in step-file line numbers (the numbering search_history(ref=...) uses); fileLineBase is
+// the number of step-file lines that precede the stream's first line in steps/*.out.txt.
+func truncateToolStreamWithRef(streamName, s, relOutPath string, fileLineBase int) (string, bool) {
 	if len(s) <= maxToolStreamBytes {
 		return s, false
 	}
@@ -262,14 +319,17 @@ func truncateToolStreamWithRef(streamName, s, relOutPath string) (string, bool) 
 	omittedLines := strings.Count(omitted, "\n")
 
 	var b strings.Builder
-	b.Grow(len(head) + len(tail) + 192)
+	b.Grow(len(head) + len(tail) + 224)
 	b.WriteString(head)
 	if head != "" && !strings.HasSuffix(head, "\n") {
 		b.WriteByte('\n')
 	}
 	if relOutPath != "" {
-		fmt.Fprintf(&b, "... [%s truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB — call search_history(ref=%q, start_line=..., end_line=...) to inspect omitted lines] ...\n",
-			streamName, len(s), omittedLines, relOutPath)
+		// The first/last omitted lines are only partly dropped by the byte cuts; name them so nothing is missed.
+		omittedFrom := fileLineBase + strings.Count(s[:headEnd], "\n") + 1
+		omittedTo := fileLineBase + strings.Count(s[:tailStart], "\n") + 1
+		fmt.Fprintf(&b, "... [%s truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB — call search_history(ref=%q, start_line=%d, end_line=%d) to inspect omitted lines (file line numbers)] ...\n",
+			streamName, len(s), omittedLines, relOutPath, omittedFrom, omittedTo)
 	} else {
 		fmt.Fprintf(&b, "... [%s truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB] ...\n",
 			streamName, len(s), omittedLines)
@@ -329,8 +389,8 @@ func scrubMessage(msg model.Message) model.Message {
 	}
 	out := model.Message{Role: msg.Role, Blocks: make([]model.Block, len(msg.Blocks))}
 	for i, blk := range msg.Blocks {
-		// Preserve opaque encrypted payloads on redacted thinking blocks verbatim.
-		if blk.Kind != model.BlockThinking || !blk.Redacted {
+		// Preserve opaque encrypted/binary payloads on redacted thinking and image blocks verbatim.
+		if (blk.Kind != model.BlockThinking || !blk.Redacted) && blk.Kind != model.BlockImage {
 			blk.Text = scrub.ScrubText(blk.Text)
 		}
 		if len(blk.Input) > 0 {

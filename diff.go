@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"fmt"

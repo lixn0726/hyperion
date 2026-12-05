@@ -89,7 +89,7 @@ type anthropicSystemBlock struct {
 type anthropicTool struct {
 	Name         string                 `json:"name"`
 	Description  string                 `json:"description,omitempty"`
-	InputSchema  map[string]any         `json:"input_schema"`
+	InputSchema  any                    `json:"input_schema"`
 	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
@@ -156,18 +156,19 @@ func buildAnthropicRequest(req Request) anthropicRequest {
 	if len(req.Tools) > 0 {
 		out.Tools = make([]anthropicTool, len(req.Tools))
 		for i, t := range req.Tools {
-			schema := t.Parameters
-			if schema == nil {
-				schema = map[string]any{}
-			}
 			out.Tools[i] = anthropicTool{
 				Name:        t.Name,
 				Description: t.Description,
-				InputSchema: schema,
+				InputSchema: OrderedToolParameters(t.Parameters),
 			}
 		}
-		out.Tools[len(out.Tools)-1].CacheControl = ephemeral
-		remainingBreakpoints--
+		// The system breakpoint caches the tools+system prefix, so a tools
+		// breakpoint would be redundant and waste one of the four slots. Only
+		// pin tools when there is no system block to cover them.
+		if req.System == "" {
+			out.Tools[len(out.Tools)-1].CacheControl = ephemeral
+			remainingBreakpoints--
+		}
 	}
 
 	applyMessageCacheBreakpoints(out.Messages, remainingBreakpoints, ephemeral)

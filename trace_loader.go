@@ -1,15 +1,20 @@
-package hydrion
+package hyperion
 
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
-	"hydrion/model"
+	"hyperion/internal/scrub"
+	"hyperion/model"
 )
 
 const (
@@ -36,6 +41,9 @@ type LoadedTrace struct {
 	Compactions       int
 	TotalUsage        model.Usage
 	UpdatedAt         time.Time
+	LastPrompt        string
+	TouchedFiles      []string
+	StepIntents       []string
 }
 
 // LoadTrace reconstructs session metadata, conversation history, step/turn counters,
@@ -176,7 +184,7 @@ func (p *traceProjection) keptEntriesAfterCompaction(c *CompactionRecord) []proj
 }
 
 func loadTrace(rootDir, sessionID string) (*LoadedTrace, string, error) {
-	_, _, filePath, err := validateTraceSession(rootDir, sessionID)
+	dir, _, filePath, err := validateTraceSession(rootDir, sessionID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -207,7 +215,7 @@ func loadTrace(rootDir, sessionID string) (*LoadedTrace, string, error) {
 		if pendingErr != nil {
 			return nil, "", pendingErr
 		}
-		if err := applyTraceLine(raw, loaded, proj, &firstPrompt); err != nil {
+		if err := applyTraceLine(dir, raw, loaded, proj, &firstPrompt); err != nil {
 			pendingErr = fmt.Errorf("parse trace line %d: %w", lineNum, err)
 		}
 	}
@@ -226,6 +234,10 @@ func loadTrace(rootDir, sessionID string) (*LoadedTrace, string, error) {
 
 func finalizeLoadedTrace(loaded *LoadedTrace, proj *traceProjection, sessionID string, fallbackTime time.Time) {
 	loaded.Meta.SessionID = firstNonEmpty(loaded.Meta.SessionID, sessionID)
+	loaded.Meta.GitHead = scrub.ScrubText(loaded.Meta.GitHead)
+	loaded.LastPrompt = scrub.ScrubText(loaded.LastPrompt)
+	loaded.TouchedFiles = scrubbedMetadataList(loaded.TouchedFiles, maxSummaryTouchedFiles)
+	loaded.StepIntents = scrubbedMetadataList(loaded.StepIntents, maxSummaryStepIntents)
 	if loaded.UpdatedAt.IsZero() {
 		loaded.UpdatedAt = fallbackTime
 	}
@@ -249,7 +261,7 @@ func finalizeLoadedTrace(loaded *LoadedTrace, proj *traceProjection, sessionID s
 	}
 }
 
-func applyTraceLine(raw []byte, loaded *LoadedTrace, proj *traceProjection, firstPrompt *string) error {
+func applyTraceLine(traceDir string, raw []byte, loaded *LoadedTrace, proj *traceProjection, firstPrompt *string) error {
 	var env traceLineEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return err
@@ -266,7 +278,7 @@ func applyTraceLine(raw []byte, loaded *LoadedTrace, proj *traceProjection, firs
 		}
 		loaded.Version, loaded.Meta = ev.Version, ev.SessionMeta
 	case "user_message":
-		return applyLoadedUserMessage(raw, loaded, proj, firstPrompt)
+		return applyLoadedUserMessage(traceDir, raw, loaded, proj, firstPrompt)
 	case "assistant_message":
 		var ev assistantMessageEvent
 		if err := json.Unmarshal(raw, &ev); err != nil {
@@ -305,6 +317,21 @@ func applyTraceLine(raw []byte, loaded *LoadedTrace, proj *traceProjection, firs
 		loaded.Meta.Model = firstNonEmpty(ev.Model, loaded.Meta.Model)
 		loaded.Meta.ReasoningEffort = ev.ReasoningEffort
 		loaded.Turns = max(loaded.Turns, ev.Turn)
+	case "mode_change":
+		var ev modeChangeEvent
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return err
+		}
+		if ev.SafetyMode != "" {
+			loaded.Meta.SafetyMode = ev.SafetyMode
+		}
+		if ev.SandboxRuntime != "" {
+			loaded.Meta.SandboxRuntime = ev.SandboxRuntime
+		}
+		if ev.Sandbox != nil {
+			loaded.Meta.Sandbox = mergeModeChangeSandbox(loaded.Meta.Sandbox, *ev.Sandbox)
+		}
+		loaded.Turns = max(loaded.Turns, ev.Turn)
 	case "llm_call":
 		var ev llmCallEvent
 		if err := json.Unmarshal(raw, &ev); err != nil {
@@ -332,7 +359,34 @@ func applyTraceLine(raw []byte, loaded *LoadedTrace, proj *traceProjection, firs
 	return nil
 }
 
-func applyLoadedUserMessage(raw []byte, loaded *LoadedTrace, proj *traceProjection, firstPrompt *string) error {
+// mergeModeChangeSandbox applies a mode_change sandbox spec onto the session meta accumulated
+// so far. The filesystem mode is merged monotonically instead of being overwritten so a replay
+// write gate built from meta can never be fooled by a session that briefly switched to
+// read-only: once a session has been observed as workspace-rw it stays writable.
+func mergeModeChangeSandbox(current, next SandboxSpec) SandboxSpec {
+	merged := next
+	merged.Filesystem = mergeModeChangeFilesystem(current.Filesystem, next.Filesystem)
+	return merged
+}
+
+// mergeModeChangeFilesystem resolves the filesystem mode for a mode_change event:
+//   - an empty next mode inherits the current value, so partial spec updates never clear it;
+//   - workspace-rw is never downgraded to workspace-ro (a temporary -read-only switch must not
+//     disguise a writable session as read-only);
+//   - workspace-ro upgrades to workspace-rw, and any other mode wins as recorded.
+func mergeModeChangeFilesystem(current, next string) string {
+	cur, nxt := strings.TrimSpace(current), strings.TrimSpace(next)
+	switch {
+	case nxt == "":
+		return cur
+	case cur == FilesystemWorkspaceRW && nxt == FilesystemWorkspaceRO:
+		return cur
+	default:
+		return nxt
+	}
+}
+
+func applyLoadedUserMessage(traceDir string, raw []byte, loaded *LoadedTrace, proj *traceProjection, firstPrompt *string) error {
 	var ev userMessageEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
 		return err
@@ -340,13 +394,89 @@ func applyLoadedUserMessage(raw []byte, loaded *LoadedTrace, proj *traceProjecti
 	if *firstPrompt == "" {
 		*firstPrompt = ev.Text
 	}
+	if scrubbedText := scrub.ScrubText(ev.Text); scrubbedText != "" {
+		loaded.LastPrompt = scrubbedText
+	}
 	wireOrRaw := firstNonEmpty(ev.WireText, ev.Text)
 	if loaded.SessionEnvHeader == "" {
 		loaded.SessionEnvHeader, _ = extractSessionEnvHeader(wireOrRaw)
 	}
-	proj.appendUser(ev.Seq, model.Message{Role: model.RoleUser, Blocks: []model.Block{{Kind: model.BlockText, Text: wireOrRaw}}})
+	blocks := make([]model.Block, 0, 1+len(ev.Attachments))
+	if wireOrRaw != "" || len(ev.Attachments) == 0 {
+		blocks = append(blocks, model.Block{Kind: model.BlockText, Text: wireOrRaw})
+	}
+	if traceDir != "" {
+		for _, att := range ev.Attachments {
+			blk, err := loadAttachmentBlock(traceDir, att)
+			if err != nil {
+				return err
+			}
+			blocks = append(blocks, blk)
+		}
+	}
+	proj.appendUser(ev.Seq, model.Message{Role: model.RoleUser, Blocks: blocks})
 	loaded.Turns = max(loaded.Turns, ev.Turn)
 	return nil
+}
+
+func loadAttachmentBlock(traceDir string, att UserAttachmentRef) (model.Block, error) {
+	relPath := strings.TrimSpace(att.Path)
+	if relPath == "" {
+		return model.Block{}, errors.New("empty attachment path")
+	}
+	if filepath.IsAbs(relPath) || strings.HasPrefix(filepath.ToSlash(relPath), "/") {
+		return model.Block{}, fmt.Errorf("attachment path %q must be relative", att.Path)
+	}
+	cleanRel := filepath.Clean(filepath.FromSlash(relPath))
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
+		return model.Block{}, fmt.Errorf("attachment path %q escapes trace directory", att.Path)
+	}
+
+	absDir, err := filepath.Abs(traceDir)
+	if err != nil {
+		return model.Block{}, fmt.Errorf("resolve trace dir: %w", err)
+	}
+	realRoot, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return model.Block{}, fmt.Errorf("eval trace dir symlinks: %w", err)
+	}
+	candidate := filepath.Join(realRoot, cleanRel)
+	if !isStrictlyWithinDir(realRoot, candidate) {
+		return model.Block{}, fmt.Errorf("attachment path %q escapes trace directory", att.Path)
+	}
+
+	if _, lstatErr := os.Lstat(candidate); errors.Is(lstatErr, os.ErrNotExist) {
+		return model.Block{
+			Kind: model.BlockText,
+			Text: fmt.Sprintf("[missing image attachment: %s]", att.Path),
+		}, nil
+	} else if lstatErr != nil {
+		return model.Block{}, fmt.Errorf("stat attachment %q: %w", att.Path, lstatErr)
+	}
+
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return model.Block{}, fmt.Errorf("resolve attachment %q: %w", att.Path, err)
+	}
+	if !isStrictlyWithinDir(realRoot, resolved) {
+		return model.Block{}, fmt.Errorf("attachment path %q escapes trace directory", att.Path)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return model.Block{}, fmt.Errorf("stat attachment %q: %w", att.Path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return model.Block{}, fmt.Errorf("attachment %q is not a regular file", att.Path)
+	}
+	rawBytes, err := os.ReadFile(resolved)
+	if err != nil {
+		return model.Block{}, fmt.Errorf("read attachment %q: %w", att.Path, err)
+	}
+	return model.Block{
+		Kind:      model.BlockImage,
+		MediaType: att.MediaType,
+		Data:      base64.StdEncoding.EncodeToString(rawBytes),
+	}, nil
 }
 
 func applyLoadedCompartment(raw []byte, loaded *LoadedTrace) error {
@@ -377,6 +507,10 @@ func applyLoadedCodeStep(raw []byte, loaded *LoadedTrace) error {
 		loaded.ToolArtifacts[ev.ToolUseID] = ArchivedOutputRef{OutFile: ev.OutFile, ByteCount: ev.OutputBytes}
 	}
 	loaded.Steps, loaded.Turns = max(loaded.Steps, ev.Step), max(loaded.Turns, ev.Turn)
+	loaded.StepIntents = appendUniqueMetadata(loaded.StepIntents, singleLine(ev.Intent), maxSummaryStepIntents)
+	for _, path := range ev.ChangedFiles {
+		loaded.TouchedFiles = appendUniqueMetadata(loaded.TouchedFiles, path, maxSummaryTouchedFiles)
+	}
 	return nil
 }
 
@@ -386,6 +520,7 @@ func applyLoadedFileEdit(raw []byte, loaded *LoadedTrace) error {
 		return err
 	}
 	loaded.Steps, loaded.Turns = max(loaded.Steps, ev.Step), max(loaded.Turns, ev.Turn)
+	loaded.TouchedFiles = appendUniqueMetadata(loaded.TouchedFiles, ev.Path, maxSummaryTouchedFiles)
 	return nil
 }
 

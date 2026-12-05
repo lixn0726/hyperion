@@ -114,9 +114,10 @@ func buildDefaultSystemPrompt(opts SystemPromptOptions) string {
 	}
 	b.WriteByte('\n')
 
-	// 第 2 节：强制要求单句 intent，与代码一同落盘为 trace 里的「Why + What」。
+	// 第 2 节：所有工具调用都携带简短 intent，作为 trace 里的「Why + What」。
 	b.WriteString("## 2. Executable Trace Contract (Why + What)\n")
-	b.WriteString("- Each `run_code` step is saved as a replayable trace script: pass a sharp single-sentence `intent`, and keep read-only probes separate from mutations.\n\n")
+	b.WriteString("- Every advertised tool call must include a brief `intent` explaining why it runs and what it expects to observe or change. Write it in the user's language, using a concise form such as `Label: detail`; keep read-only probes separate from mutations.\n")
+	b.WriteString("- Each `run_code` step is saved as a replayable trace script, so keep its intent sharp and single-sentence.\n\n")
 
 	// 沙箱内嵌 Runtime Helpers 与宿主 Host Capabilities 分节声明：
 	// 前者跟随沙箱语言（如 JS/TS 的 editFile），在沙箱本地运行、无需 HostBridge；
@@ -318,11 +319,8 @@ func BuildSessionEnvBlockWithSections(cwd string, spec SandboxSpec, sections ...
 }
 
 func appendProjectDoc(b *strings.Builder, cwd, name string) {
-	path := filepath.Join(cwd, name)
-	// Project docs live in a possibly untrusted repo: refuse symlinks so a
-	// planted AGENTS.md -> ~/.ssh/id_ed25519 cannot smuggle host secrets into
-	// the first user turn.
-	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink != 0 {
+	path, ok := resolveProjectDocPath(cwd, filepath.Join(cwd, name))
+	if !ok {
 		return
 	}
 	content, truncated, ok := readBoundedRegularFile(path, maxProjectInstructionBytes)
@@ -335,6 +333,53 @@ func appendProjectDoc(b *strings.Builder, cwd, name string) {
 		b.WriteString("\n... [truncated at 16 KiB; read full file if needed]")
 	}
 	b.WriteString("\n</project_doc>\n")
+}
+
+// resolveProjectDocPath vets a project doc (AGENTS.md / CLAUDE.md) before it is
+// read into the first user turn. Project docs live in a possibly untrusted repo,
+// so a planted AGENTS.md -> ~/.ssh/id_ed25519 must not be able to smuggle host
+// secrets into the prompt.
+//
+// Policy: symlinks that stay inside the workspace are allowed (so the common
+// CLAUDE.md -> AGENTS.md arrangement still works), symlinks that resolve outside
+// cwd are refused, and the final target must be a regular file.
+//
+// Threat model: git-representable links only. Hard links are not detectable from
+// this layer, and the TOCTOU window between Lstat and Open is accepted; neither
+// can be expressed in a committed repo tree.
+func resolveProjectDocPath(cwd, path string) (string, bool) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", false
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		if !info.Mode().IsRegular() {
+			return "", false
+		}
+		return path, true
+	}
+
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	resolvedCwd, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(resolvedCwd, resolved)
+	if err != nil {
+		return "", false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+
+	target, err := os.Lstat(resolved)
+	if err != nil || !target.Mode().IsRegular() {
+		return "", false
+	}
+	return resolved, true
 }
 
 func readBoundedRegularFile(path string, maxBytes int) (string, bool, bool) {

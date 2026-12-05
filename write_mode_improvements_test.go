@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func TestWriteModeTimeoutDefaultsAndActionableHint(t *testing.T) {

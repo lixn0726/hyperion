@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 type fakeModel struct {

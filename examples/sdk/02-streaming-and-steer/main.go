@@ -10,8 +10,8 @@ import (
 	"syscall"
 	"time"
 
-	"hydrion"
-	"hydrion/sdk"
+	"hyperion"
+	"hyperion/sdk"
 )
 
 func main() {
@@ -46,21 +46,21 @@ func run() error {
 		}
 	}()
 
-	onEvent := func(ev hydrion.Event) {
+	onEvent := func(ev hyperion.Event) {
 		switch ev.Kind {
-		case hydrion.EventTurnStart:
+		case hyperion.EventTurnStart:
 			fmt.Fprintf(os.Stderr, "[turn %s start] %s\n", ev.TurnID, ev.Prompt)
-		case hydrion.EventTextDelta:
+		case hyperion.EventTextDelta:
 			fmt.Print(ev.Text)
-		case hydrion.EventToolStart:
+		case hyperion.EventToolStart:
 			fmt.Fprintf(os.Stderr, "\n[tool start] %s (%s)\n", ev.ToolName, ev.ToolCallID)
-		case hydrion.EventToolEnd:
+		case hyperion.EventToolEnd:
 			fmt.Fprintf(os.Stderr, "[tool end] %s (%dms, err=%t)\n", ev.ToolName, ev.DurationMS, ev.ToolError)
-		case hydrion.EventSteering:
+		case hyperion.EventSteering:
 			fmt.Fprintf(os.Stderr, "\n[steering delivered] %s\n", ev.Text)
-		case hydrion.EventFollowUp:
+		case hyperion.EventFollowUp:
 			fmt.Fprintf(os.Stderr, "\n[follow-up started] %s\n", ev.Text)
-		case hydrion.EventTurnEnd:
+		case hyperion.EventTurnEnd:
 			fmt.Fprintf(os.Stderr, "\n[turn %s end] outcome=%s stop=%s steps=%d\n",
 				ev.TurnID, ev.Outcome, ev.StopReason, ev.Step)
 		}

@@ -1,35 +1,47 @@
-package hydrion
+package hyperion
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"hydrion/internal/scrub"
-	"hydrion/model"
+	"hyperion/internal/scrub"
+	"hyperion/model"
 )
 
 const TraceFormatVersion = 2
 
 // SessionMeta captures static metadata recorded at the start of a session trace.
 type SessionMeta struct {
-	SessionID       string      `json:"session_id"`
-	Provider        string      `json:"provider"`
-	Model           string      `json:"model"`
-	ReasoningEffort string      `json:"reasoning_effort,omitempty"`
-	WorkDir         string      `json:"work_dir"`
-	GitHead         string      `json:"git_head,omitempty"`
-	Sandbox         SandboxSpec `json:"sandbox"`
-	ParentSessionID string      `json:"parent_session_id,omitempty"`
-	ForkedFromSeq   int         `json:"forked_from_seq,omitempty"`
-	ForkedFromTurn  int         `json:"forked_from_turn,omitempty"`
+	SessionID       string         `json:"session_id"`
+	Provider        string         `json:"provider"`
+	Model           string         `json:"model"`
+	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
+	WorkDir         string         `json:"work_dir"`
+	GitHead         string         `json:"git_head,omitempty"`
+	SafetyMode      SafetyMode     `json:"safety_mode,omitempty"`
+	SandboxRuntime  SandboxRuntime `json:"sandbox_runtime,omitempty"`
+	Sandbox         SandboxSpec    `json:"sandbox"`
+	ParentSessionID string         `json:"parent_session_id,omitempty"`
+	ForkedFromSeq   int            `json:"forked_from_seq,omitempty"`
+	ForkedFromTurn  int            `json:"forked_from_turn,omitempty"`
+}
+
+// ModeChangeRecord captures a mid-session or resume-time safety mode or sandbox runtime transition.
+type ModeChangeRecord struct {
+	Turn           int            `json:"turn,omitempty"`
+	SafetyMode     SafetyMode     `json:"safety_mode,omitempty"`
+	SandboxRuntime SandboxRuntime `json:"sandbox_runtime,omitempty"`
+	Sandbox        *SandboxSpec   `json:"sandbox,omitempty"`
 }
 
 // CompactionRecord captures a context compaction checkpoint persisted to trace.jsonl.
@@ -84,27 +96,32 @@ type traceObserverEntry struct {
 // NewTraceWriter defers creating directories and files until the first recorded
 // conversation/execution event (lazy flush), avoiding empty trace folders for unused sessions.
 type TraceWriter struct {
-	mu              sync.Mutex
-	dir             string
-	stepsDir        string
-	filePath        string
-	file            *os.File
-	flushed         bool
-	closed          bool
-	pendingStart    []byte
-	pendingPrompt   []byte
-	nextSeq         int
-	meta            SessionMeta
-	firstPrompt     string
-	turns           int
-	steps           int
-	totalUsage      model.Usage
-	updatedAt       time.Time
-	dumpLLMRequests bool
-	preludeCode     string
-	preludeWritten  bool
-	nextObserverID  uint64
-	observers       []traceObserverEntry
+	mu               sync.Mutex
+	dir              string
+	stepsDir         string
+	filePath         string
+	file             *os.File
+	flushed          bool
+	openedExisting   bool
+	newTurnSummaries int
+	closed           bool
+	pendingStart     []byte
+	pendingPrompt    []byte
+	nextSeq          int
+	meta             SessionMeta
+	firstPrompt      string
+	lastPrompt       string
+	touchedFiles     []string
+	stepIntents      []string
+	turns            int
+	steps            int
+	totalUsage       model.Usage
+	updatedAt        time.Time
+	dumpLLMRequests  bool
+	preludeCode      string
+	preludeWritten   bool
+	nextObserverID   uint64
+	observers        []traceObserverEntry
 }
 
 // NewTraceWriter validates session paths and buffers the initial session_start
@@ -167,18 +184,22 @@ func OpenTraceWriter(rootDir, sessionID string) (*TraceWriter, error) {
 		return nil, fmt.Errorf("open trace file: %w", err)
 	}
 	return &TraceWriter{
-		dir:         dir,
-		stepsDir:    stepsDir,
-		filePath:    filePath,
-		file:        f,
-		flushed:     true,
-		nextSeq:     max(1, seed.lastSeq+1),
-		meta:        seed.meta,
-		firstPrompt: seed.firstPrompt,
-		turns:       seed.turns,
-		steps:       seed.steps,
-		totalUsage:  seed.totalUsage,
-		updatedAt:   seed.updatedAt,
+		dir:            dir,
+		stepsDir:       stepsDir,
+		filePath:       filePath,
+		file:           f,
+		flushed:        true,
+		openedExisting: true,
+		nextSeq:        max(1, seed.lastSeq+1),
+		meta:           seed.meta,
+		firstPrompt:    seed.firstPrompt,
+		lastPrompt:     seed.lastPrompt,
+		touchedFiles:   slices.Clone(seed.touchedFiles),
+		stepIntents:    slices.Clone(seed.stepIntents),
+		turns:          seed.turns,
+		steps:          seed.steps,
+		totalUsage:     seed.totalUsage,
+		updatedAt:      seed.updatedAt,
 	}, nil
 }
 
@@ -262,6 +283,10 @@ func (w *TraceWriter) RecordStepResult(turn, step int, intent, relScript, outPat
 func (w *TraceWriter) RecordCallStepResult(toolUseID string, turn, step int, intent, relScript, outPath string, res ExecResult) error {
 	scrubbedOut := scrub.ScrubText(res.Stdout)
 	scrubbedErr := scrub.ScrubText(res.Stderr)
+	changedFiles := slices.Clone(res.ChangedFiles)
+	for i := range changedFiles {
+		changedFiles[i] = scrub.ScrubText(strings.TrimSpace(changedFiles[i]))
+	}
 	if outPath != "" {
 		if err := w.writeStepOutput(outPath, formatStepOutputFile(res, scrubbedOut, scrubbedErr)); err != nil {
 			return err
@@ -269,23 +294,109 @@ func (w *TraceWriter) RecordCallStepResult(toolUseID string, turn, step int, int
 	}
 
 	ts := time.Now().UTC()
+	innerExitCode, innerSource, cmdCount := resolveInnerExitCode(res, scrubbedOut)
 	ev := codeStepEvent{
 		Type: "code_step", TS: ts.Format(time.RFC3339Nano), Turn: turn, Step: step,
-		ToolUseID:    scrub.ScrubText(strings.TrimSpace(toolUseID)),
-		Intent:       scrub.ScrubText(singleLine(intent)),
-		Script:       relScript,
-		OutFile:      w.relativeTracePath(outPath),
-		OutputBytes:  len(scrubbedOut) + len(scrubbedErr),
-		ExitCode:     res.ExitCode,
-		DurationMS:   res.Duration.Milliseconds(),
-		TimedOut:     res.TimedOut,
-		Truncated:    res.Truncated,
-		ChangedFiles: slices.Clone(res.ChangedFiles),
+		ToolUseID:           scrub.ScrubText(strings.TrimSpace(toolUseID)),
+		Intent:              scrub.ScrubText(singleLine(intent)),
+		Script:              relScript,
+		OutFile:             w.relativeTracePath(outPath),
+		OutputBytes:         len(scrubbedOut) + len(scrubbedErr),
+		ExitCode:            res.ExitCode,
+		InnerExitCode:       innerExitCode,
+		InnerExitCodeSource: innerSource,
+		CmdCount:            cmdCount,
+		DurationMS:          res.Duration.Milliseconds(),
+		TimedOut:            res.TimedOut,
+		Truncated:           res.Truncated,
+		ChangedFiles:        changedFiles,
 	}
 	return w.appendEvent(func() (any, error) {
 		w.steps, w.turns, w.updatedAt = max(w.steps, step), max(w.turns, turn), ts
+		w.stepIntents = appendUniqueMetadata(w.stepIntents, ev.Intent, maxSummaryStepIntents)
+		for _, path := range changedFiles {
+			w.touchedFiles = appendUniqueMetadata(w.touchedFiles, path, maxSummaryTouchedFiles)
+		}
 		return ev, nil
 	}, false)
+}
+
+// resolveInnerExitCode determines the inner runCmd exit code for a code step.
+//
+// Preferred source is the structured HYPERION_CMD_LOG side-channel (res.CmdResults),
+// which is immune to stdout head truncation and to markers echoed from files a
+// script happens to cat/grep. Only when the sandbox provides no structured results
+// do we fall back to scraping the stdout marker, and never from a truncated stdout:
+// cutting "... exit_code=137" at the 512 KiB head/tail boundary can silently turn
+// it into "13".
+//
+// The returned *int is nil when the outcome is unknown (no runCmd, unsupported
+// sandbox, or truncated stdout without a side-channel). A nil value means
+// "unknown", not "succeeded" -- callers must not treat it as exit code 0.
+func resolveInnerExitCode(res ExecResult, scrubbedOut string) (inner *int, source string, cmdCount int) {
+	if n := len(res.CmdResults); n > 0 {
+		code := res.CmdResults[n-1].ExitCode
+		return &code, "cmd_log", n
+	}
+	if res.Truncated {
+		return nil, "", 0
+	}
+	if code := parseInnerExitCode(scrubbedOut); code != nil {
+		return code, "stdout", 0
+	}
+	return nil, "", 0
+}
+
+// parseInnerExitCode extracts the exit code of the last runCmd invocation from
+// the step stdout marker emitted by the sandbox runtime prelude. It is
+// best-effort: scripts that never call runCmd (or that echo the marker) yield nil.
+//
+// 加固点：marker 必须位于行首（允许前一个字节是 \n 或 \r，兼容 CRLF），且数字后必须
+// 紧跟空格 / tab / CR / LF 或行尾，避免截断后的半截数字（如 137 → 13）被误读。
+func parseInnerExitCode(stdout string) *int {
+	const marker = "[cmd] exit_code="
+	searchEnd := len(stdout)
+	for searchEnd > 0 {
+		idx := strings.LastIndex(stdout[:searchEnd], marker)
+		if idx < 0 {
+			return nil
+		}
+		if idx == 0 || stdout[idx-1] == '\n' || stdout[idx-1] == '\r' {
+			rest := stdout[idx+len(marker):]
+			end := 0
+			if strings.HasPrefix(rest, "-") {
+				end = 1
+			}
+			for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+				end++
+			}
+			if end > 0 && !(end == 1 && rest[0] == '-') {
+				if !hasMarkerTerminator(rest[end:]) {
+					return nil
+				}
+				if v, err := strconv.Atoi(rest[:end]); err == nil {
+					return &v
+				}
+			}
+			return nil
+		}
+		searchEnd = idx
+	}
+	return nil
+}
+
+// hasMarkerTerminator reports whether the text following the exit-code digits
+// closes the marker: empty (end of stdout) or starting with space/tab/CR/LF.
+func hasMarkerTerminator(rest string) bool {
+	if rest == "" {
+		return true
+	}
+	switch rest[0] {
+	case ' ', '\t', '\r', '\n':
+		return true
+	default:
+		return false
+	}
 }
 
 // RecordFileEdit scrubs path/tool ID metadata and appends a file_edit event to trace.jsonl.
@@ -295,6 +406,7 @@ func (w *TraceWriter) RecordFileEdit(rec FileEditRecord) error {
 	rec.Path = scrub.ScrubText(strings.TrimSpace(rec.Path))
 	return w.appendEvent(func() (any, error) {
 		w.steps, w.turns, w.updatedAt = max(w.steps, rec.Step), max(w.turns, rec.Turn), ts
+		w.touchedFiles = appendUniqueMetadata(w.touchedFiles, rec.Path, maxSummaryTouchedFiles)
 		return fileEditEvent{Type: "file_edit", TS: ts.Format(time.RFC3339Nano), FileEditRecord: rec}, nil
 	}, false)
 }
@@ -313,6 +425,23 @@ func (w *TraceWriter) writeStepOutput(outPath, body string) error {
 
 // RecordUserMessage appends a user_message event to trace.jsonl.
 func (w *TraceWriter) RecordUserMessage(turn int, text, wireText string) error {
+	return w.RecordUserMessageWithBlocks(turn, text, wireText, nil)
+}
+
+type decodedImageAttachment struct {
+	mediaType string
+	rawBytes  []byte
+	ext       string
+}
+
+// RecordUserMessageWithBlocks writes any valid BlockImage attachments to sidecar files under
+// <traceDir>/attachments/ and appends a compact user_message event to trace.jsonl.
+func (w *TraceWriter) RecordUserMessageWithBlocks(turn int, text, wireText string, extraBlocks []model.Block) error {
+	decoded, err := decodeImageAttachments(extraBlocks)
+	if err != nil {
+		return err
+	}
+
 	ts := time.Now().UTC()
 	scrubbedText := scrub.ScrubText(text)
 	scrubbedWire := ""
@@ -321,16 +450,93 @@ func (w *TraceWriter) RecordUserMessage(turn int, text, wireText string) error {
 	}
 	return w.appendEvent(func() (any, error) {
 		seq := w.nextSeq
+		var attachments []UserAttachmentRef
+		if len(decoded) > 0 {
+			attachmentsDir := filepath.Join(w.dir, "attachments")
+			if err := os.MkdirAll(attachmentsDir, 0o700); err != nil {
+				return nil, fmt.Errorf("create trace attachments dir: %w", err)
+			}
+			attachments = make([]UserAttachmentRef, len(decoded))
+			for i, img := range decoded {
+				fileName := fmt.Sprintf("seq_%03d_img_%d%s", seq, i+1, img.ext)
+				absPath := filepath.Join(attachmentsDir, fileName)
+				if err := os.WriteFile(absPath, img.rawBytes, 0o600); err != nil {
+					return nil, fmt.Errorf("write image attachment %s: %w", fileName, err)
+				}
+				attachments[i] = UserAttachmentRef{
+					Path:      filepath.ToSlash(filepath.Join("attachments", fileName)),
+					MediaType: img.mediaType,
+				}
+			}
+		}
 		w.nextSeq++
 		if w.firstPrompt == "" {
 			w.firstPrompt = scrubbedText
 		}
+		if scrubbedText != "" {
+			w.lastPrompt = scrubbedText
+		}
 		w.turns, w.updatedAt = max(w.turns, turn), ts
 		return userMessageEvent{
-			Type: "user_message", TS: ts.Format(time.RFC3339Nano),
-			Seq: seq, Turn: turn, Text: scrubbedText, WireText: scrubbedWire,
+			Type:        "user_message",
+			TS:          ts.Format(time.RFC3339Nano),
+			Seq:         seq,
+			Turn:        turn,
+			Text:        scrubbedText,
+			WireText:    scrubbedWire,
+			Attachments: attachments,
 		}, nil
 	}, false)
+}
+
+func decodeImageAttachments(extraBlocks []model.Block) ([]decodedImageAttachment, error) {
+	if len(extraBlocks) == 0 {
+		return nil, nil
+	}
+	var out []decodedImageAttachment
+	for _, blk := range extraBlocks {
+		if !isValidImageBlock(blk) {
+			continue
+		}
+		rawBytes, err := decodeBase64Payload(blk.Data)
+		if err != nil {
+			return nil, fmt.Errorf("decode image attachment %d: %w", len(out)+1, err)
+		}
+		mediaType := strings.TrimSpace(blk.MediaType)
+		out = append(out, decodedImageAttachment{
+			mediaType: mediaType,
+			rawBytes:  rawBytes,
+			ext:       imageExtensionForMediaType(mediaType),
+		})
+	}
+	return out, nil
+}
+
+func decodeBase64Payload(encoded string) ([]byte, error) {
+	trimmed := strings.TrimSpace(encoded)
+	if data, err := base64.StdEncoding.DecodeString(trimmed); err == nil {
+		return data, nil
+	}
+	return base64.RawStdEncoding.DecodeString(trimmed)
+}
+
+func imageExtensionForMediaType(mediaType string) string {
+	normalized := strings.ToLower(strings.TrimSpace(mediaType))
+	if semi := strings.IndexByte(normalized, ';'); semi >= 0 {
+		normalized = strings.TrimSpace(normalized[:semi])
+	}
+	switch normalized {
+	case "image/png":
+		return ".png"
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	default:
+		return ".bin"
+	}
 }
 
 // RecordAssistantMessage scrubs message text and appends an assistant_message event to trace.jsonl.
@@ -363,15 +569,44 @@ func (w *TraceWriter) RecordToolResults(turn int, blocks []model.Block) error {
 }
 
 // RecordTurnSummary appends a turn_summary event to trace.jsonl and updates summary.json.
-func (w *TraceWriter) RecordTurnSummary(turn, steps int, usage model.Usage, stopReason, errText string) error {
+func (w *TraceWriter) RecordTurnSummary(turn, steps int, usage model.Usage, stopReason, outcome, errText string) error {
 	ts := time.Now().UTC()
 	scrubbedErr := scrub.ScrubText(errText)
-	return w.appendEvent(func() (any, error) {
+	err := w.appendEvent(func() (any, error) {
 		w.turns, w.updatedAt = max(w.turns, turn), ts
 		w.totalUsage.Add(usage)
 		return turnSummaryEvent{
 			Type: "turn_summary", TS: ts.Format(time.RFC3339Nano),
-			Turn: turn, Steps: steps, Usage: usage, StopReason: stopReason, Error: scrubbedErr,
+			Turn: turn, Steps: steps, Usage: usage,
+			StopReason: stopReason, Outcome: outcome, Error: scrubbedErr,
+		}, nil
+	}, true)
+	if err == nil {
+		w.mu.Lock()
+		w.newTurnSummaries++
+		w.mu.Unlock()
+	}
+	return err
+}
+
+// RecordSessionEnd appends a session_end event summarising the full session,
+// using the writer's accumulated totals (seeded on open, incremented per event).
+// It is a no-op when the trace was never flushed (unused session), preserving
+// the lazy-flush invariant that idle sessions leave no files on disk. It is also
+// a no-op for a resumed or forked trace that recorded no new turns, so closing
+// such a session never appends a second, contradictory session_end.
+func (w *TraceWriter) RecordSessionEnd() error {
+	w.mu.Lock()
+	flushed, skip := w.flushed, w.openedExisting && w.newTurnSummaries == 0
+	w.mu.Unlock()
+	if !flushed || skip {
+		return nil
+	}
+	ts := time.Now().UTC()
+	return w.appendEvent(func() (any, error) {
+		return sessionEndEvent{
+			Type: "session_end", TS: ts.Format(time.RFC3339Nano),
+			Turns: w.turns, Steps: w.steps, TotalUsage: w.totalUsage,
 		}, nil
 	}, true)
 }
@@ -445,6 +680,24 @@ func (w *TraceWriter) RecordModelChange(rec ModelChangeRecord) error {
 		w.meta.Model, w.meta.ReasoningEffort = rec.Model, rec.ReasoningEffort
 		w.turns, w.updatedAt = max(w.turns, rec.Turn), ts
 		return modelChangeEvent{Type: "model_change", TS: ts.Format(time.RFC3339Nano), ModelChangeRecord: rec}, nil
+	}, true)
+}
+
+// RecordModeChange appends a mode_change event to trace.jsonl and updates session metadata.
+func (w *TraceWriter) RecordModeChange(rec ModeChangeRecord) error {
+	ts := time.Now().UTC()
+	return w.appendEvent(func() (any, error) {
+		if rec.SafetyMode != "" {
+			w.meta.SafetyMode = rec.SafetyMode
+		}
+		if rec.SandboxRuntime != "" {
+			w.meta.SandboxRuntime = rec.SandboxRuntime
+		}
+		if rec.Sandbox != nil {
+			w.meta.Sandbox = *rec.Sandbox
+		}
+		w.turns, w.updatedAt = max(w.turns, rec.Turn), ts
+		return modeChangeEvent{Type: "mode_change", TS: ts.Format(time.RFC3339Nano), ModeChangeRecord: rec}, nil
 	}, true)
 }
 

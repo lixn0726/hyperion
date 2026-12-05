@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 func TestToolExtensionAndToolFunc(t *testing.T) {
@@ -54,7 +54,7 @@ func TestToolExtensionAndToolFunc(t *testing.T) {
 		},
 	)
 
-	reg, err := hydrion.NewExtensionRegistry(greetExt, multiExt)
+	reg, err := hyperion.NewExtensionRegistry(greetExt, multiExt)
 	if err != nil {
 		t.Fatalf("NewExtensionRegistry: %v", err)
 	}
@@ -75,9 +75,9 @@ func TestToolExtensionAndToolFunc(t *testing.T) {
 		Kind:  model.BlockToolCall,
 		ID:    "c1",
 		Name:  "greet",
-		Input: json.RawMessage(`{"name":"hydrion"}`),
+		Input: json.RawMessage(`{"name":"hyperion"}`),
 	})
-	if err != nil || !matched || blk.IsError || blk.Text != "hello hydrion" || blk.ToolUseID != "c1" {
+	if err != nil || !matched || blk.IsError || blk.Text != "hello hyperion" || blk.ToolUseID != "c1" {
 		t.Fatalf("unexpected greet result: blk=%+v matched=%v err=%v", blk, matched, err)
 	}
 
@@ -91,7 +91,7 @@ func TestToolExtensionAndToolFunc(t *testing.T) {
 		t.Fatalf("expected normalized '{}' input, got blk=%+v matched=%v err=%v", blk, matched, err)
 	}
 
-	// Handler error propagates so hydrion can convert/cancel appropriately.
+	// Handler error propagates so hyperion can convert/cancel appropriately.
 	_, matched, err = reg.ExecuteTool(context.Background(), model.Block{
 		Kind: model.BlockToolCall,
 		ID:   "c3",
@@ -112,9 +112,61 @@ func TestToolExtensionAndToolFunc(t *testing.T) {
 	}
 }
 
+func TestToolExtensionPromptGuidelineContributor(t *testing.T) {
+	inputGuidelines := []string{"  First rule  ", "", "   ", "Second rule"}
+	ext := NewToolExtension("guided",
+		ToolSpec{
+			Name:             "tool_a",
+			Description:      "Tool A",
+			PromptGuidelines: inputGuidelines,
+		},
+		ToolSpec{
+			Name:             "tool_b",
+			Description:      "Tool B",
+			PromptGuidelines: []string{"Third rule"},
+		},
+	)
+
+	// Mutating caller's input slice after construction must not affect the extension.
+	inputGuidelines[0] = "MUTATED_INPUT"
+
+	contributor, ok := ext.(hyperion.PromptGuidelineContributor)
+	if !ok {
+		t.Fatal("expected NewToolExtension to implement hyperion.PromptGuidelineContributor")
+	}
+
+	got := contributor.SystemPromptGuidelines()
+	want := []string{"First rule", "Second rule", "Third rule"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("SystemPromptGuidelines = %+v, want %+v", got, want)
+	}
+
+	// Mutating returned slice must not mutate internal state (defensive copy).
+	got[0] = "MUTATED_OUTPUT"
+	again := contributor.SystemPromptGuidelines()
+	if strings.Join(again, "|") != strings.Join(want, "|") {
+		t.Fatalf("expected defensive copy from SystemPromptGuidelines, got %+v", again)
+	}
+
+	// Verify ExtensionRegistry collects guidelines in order.
+	reg, err := hyperion.NewExtensionRegistry(ext)
+	if err != nil {
+		t.Fatalf("NewExtensionRegistry: %v", err)
+	}
+	if regGot := reg.SystemPromptGuidelines(); strings.Join(regGot, "|") != strings.Join(want, "|") {
+		t.Fatalf("registry.SystemPromptGuidelines = %+v, want %+v", regGot, want)
+	}
+
+	// Tool extension without guidelines returns nil/empty.
+	emptyExt := NewToolExtension("plain", ToolSpec{Name: "plain_tool", Description: "Plain"})
+	if emptyGot := emptyExt.(hyperion.PromptGuidelineContributor).SystemPromptGuidelines(); len(emptyGot) != 0 {
+		t.Fatalf("expected empty guidelines for tool without PromptGuidelines, got %+v", emptyGot)
+	}
+}
+
 func TestHooksExtensionDispatchAndNilSafety(t *testing.T) {
 	// Zero-value Hooks must be nil-safe across every interface.
-	noopReg, err := hydrion.NewExtensionRegistry(NewHooksExtension("noop", Hooks{}))
+	noopReg, err := hyperion.NewExtensionRegistry(NewHooksExtension("noop", Hooks{}))
 	if err != nil {
 		t.Fatalf("NewExtensionRegistry(noop): %v", err)
 	}
@@ -122,12 +174,12 @@ func TestHooksExtensionDispatchAndNilSafety(t *testing.T) {
 	if err := noopReg.BeforeTurn(context.Background(), 1, &prompt); err != nil {
 		t.Fatalf("noop BeforeTurn: %v", err)
 	}
-	noopReg.AfterTurn(context.Background(), hydrion.TurnResult{}, nil)
+	noopReg.AfterTurn(context.Background(), hyperion.TurnResult{}, nil)
 	if sc, err := noopReg.BeforeToolCall(context.Background(), 1, 1, &model.Block{Name: "run_code"}); sc != nil || err != nil {
 		t.Fatalf("noop BeforeToolCall: sc=%+v err=%v", sc, err)
 	}
 	noopReg.AfterToolCall(context.Background(), 1, 1, model.Block{}, &model.Block{})
-	if err := noopReg.BeforeModelCall(context.Background(), &hydrion.OutboundCall{}); err != nil {
+	if err := noopReg.BeforeModelCall(context.Background(), &hyperion.OutboundCall{}); err != nil {
 		t.Fatalf("noop BeforeModelCall: %v", err)
 	}
 	if err := noopReg.AfterModelCall(context.Background(), model.Response{}, time.Now()); err != nil {
@@ -148,7 +200,7 @@ func TestHooksExtensionDispatchAndNilSafety(t *testing.T) {
 			*p = *p + "!"
 			return nil
 		},
-		AfterTurn: func(_ context.Context, res hydrion.TurnResult, _ error) {
+		AfterTurn: func(_ context.Context, res hyperion.TurnResult, _ error) {
 			trace = append(trace, "after_turn:"+res.Reply)
 		},
 		BeforeToolCall: func(_ context.Context, _, _ int, call *model.Block) (*model.Block, error) {
@@ -159,7 +211,7 @@ func TestHooksExtensionDispatchAndNilSafety(t *testing.T) {
 			trace = append(trace, "after_tool:"+call.Name)
 			result.Text += "+audited"
 		},
-		BeforeModelCall: func(_ context.Context, call *hydrion.OutboundCall) error {
+		BeforeModelCall: func(_ context.Context, call *hyperion.OutboundCall) error {
 			trace = append(trace, "before_model")
 			call.System = "updated"
 			return nil
@@ -174,7 +226,7 @@ func TestHooksExtensionDispatchAndNilSafety(t *testing.T) {
 		},
 	})
 
-	reg, err := hydrion.NewExtensionRegistry(ext)
+	reg, err := hyperion.NewExtensionRegistry(ext)
 	if err != nil {
 		t.Fatalf("NewExtensionRegistry(full): %v", err)
 	}
@@ -192,7 +244,7 @@ func TestHooksExtensionDispatchAndNilSafety(t *testing.T) {
 	if err := reg.BeforeTurn(context.Background(), 1, &prompt); err != nil || prompt != "hello!" {
 		t.Fatalf("BeforeTurn: prompt=%q err=%v", prompt, err)
 	}
-	reg.AfterTurn(context.Background(), hydrion.TurnResult{Reply: "done"}, nil)
+	reg.AfterTurn(context.Background(), hyperion.TurnResult{Reply: "done"}, nil)
 
 	callBlk := model.Block{Kind: model.BlockToolCall, ID: "tc1", Name: "run_code"}
 	sc, err := reg.BeforeToolCall(context.Background(), 1, 1, &callBlk)
@@ -204,7 +256,7 @@ func TestHooksExtensionDispatchAndNilSafety(t *testing.T) {
 		t.Fatalf("AfterToolCall did not mutate result: %+v", sc)
 	}
 
-	outCall := &hydrion.OutboundCall{}
+	outCall := &hyperion.OutboundCall{}
 	if err := reg.BeforeModelCall(context.Background(), outCall); err != nil || outCall.System != "updated" {
 		t.Fatalf("BeforeModelCall: sys=%q err=%v", outCall.System, err)
 	}
@@ -230,11 +282,11 @@ func TestHooksExtensionDispatchAndNilSafety(t *testing.T) {
 }
 
 func TestApprovalPresets(t *testing.T) {
-	req := hydrion.ApprovalRequest{
+	req := hyperion.ApprovalRequest{
 		Turn:       1,
 		Step:       1,
 		Capability: "workspace.write_file",
-		Risk:       hydrion.RiskMutating,
+		Risk:       hyperion.RiskMutating,
 	}
 
 	t.Run("ApproveAll", func(t *testing.T) {
@@ -260,7 +312,7 @@ func TestApprovalPresets(t *testing.T) {
 		if ok, reason := approver(context.Background(), req); !ok || reason != "" {
 			t.Fatalf("allowed cap rejected: (%v, %q)", ok, reason)
 		}
-		deniedReq := hydrion.ApprovalRequest{Capability: "mcp.demo.delete", Risk: hydrion.RiskMutating}
+		deniedReq := hyperion.ApprovalRequest{Capability: "mcp.demo.delete", Risk: hyperion.RiskMutating}
 		if ok, reason := approver(context.Background(), deniedReq); ok || !strings.Contains(reason, "mcp.demo.delete") {
 			t.Fatalf("unexpected allowlist denial: (%v, %q)", ok, reason)
 		}
@@ -281,7 +333,7 @@ func TestApprovalPresets(t *testing.T) {
 		// Blocking inner times out cleanly.
 		release := make(chan struct{})
 		defer close(release)
-		slow := WithApprovalTimeout(25*time.Millisecond, func(ctx context.Context, _ hydrion.ApprovalRequest) (bool, string) {
+		slow := WithApprovalTimeout(25*time.Millisecond, func(ctx context.Context, _ hyperion.ApprovalRequest) (bool, string) {
 			select {
 			case <-ctx.Done():
 				return false, "inner canceled"

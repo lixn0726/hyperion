@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"fmt"
@@ -66,7 +66,7 @@ func TestFormatToolResultHeadTailTruncationAndOmittedLineCount(t *testing.T) {
 		"STDERR_HEAD_MARKER",
 		"STDERR_TAIL_MARKER",
 		"stdout truncated at 12 KiB of ",
-		`showing first 9 KiB and last 3 KiB — call search_history(ref="steps/007_probe.out.txt", start_line=..., end_line=...) to inspect omitted lines] ...`,
+		`showing first 9 KiB and last 3 KiB — call search_history(ref="steps/007_probe.out.txt", start_line=`,
 		"stderr truncated at 12 KiB of ",
 	} {
 		if !strings.Contains(got, want) {
@@ -85,10 +85,14 @@ func TestFormatToolResultHeadTailTruncationAndOmittedLineCount(t *testing.T) {
 	headEnd := trimUTF8End(largeStdout, headToolStreamBytes)
 	tailStart := trimUTF8Start(largeStdout, len(largeStdout)-tailToolStreamBytes)
 	wantOmittedLines := strings.Count(largeStdout[headEnd:tailStart], "\n")
+	wantFrom := truncStepHeaderLines + strings.Count(largeStdout[:headEnd], "\n") + 1
+	wantTo := truncStepHeaderLines + strings.Count(largeStdout[:tailStart], "\n") + 1
 	wantNotice := fmt.Sprintf(
-		`... [stdout truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB — call search_history(ref="steps/007_probe.out.txt", start_line=..., end_line=...) to inspect omitted lines] ...`,
+		`... [stdout truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB — call search_history(ref="steps/007_probe.out.txt", start_line=%d, end_line=%d) to inspect omitted lines (file line numbers)] ...`,
 		len(largeStdout),
 		wantOmittedLines,
+		wantFrom,
+		wantTo,
 	)
 	if !strings.Contains(got, wantNotice) {
 		t.Fatalf("expected exact truncation notice %q in:\n%s", wantNotice, got)

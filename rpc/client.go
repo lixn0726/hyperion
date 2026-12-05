@@ -24,9 +24,9 @@ const (
 	processExitGracePeriod   = 2 * time.Second
 )
 
-// ProcessOptions configures spawning a `hydrion -mode rpc` child process via DialProcess.
+// ProcessOptions configures spawning a `hyperion -mode rpc` child process via DialProcess.
 type ProcessOptions struct {
-	BinaryPath string   // defaults to exec.LookPath("hydrion")
+	BinaryPath string   // defaults to exec.LookPath("hyperion")
 	Args       []string // extra CLI flags; "-mode", "rpc" are prepended automatically
 	Dir        string
 	Env        []string // appended to os.Environ()
@@ -110,7 +110,7 @@ func (b *tailBuffer) String() string {
 	return string(b.buf)
 }
 
-// Client is the first-party Go client for Hydrion's LF-JSONL RPC protocol.
+// Client is the first-party Go client for Hyperion's LF-JSONL RPC protocol.
 // It supports concurrent out-of-order id-correlated RPC calls, ordered event
 // subscriptions, fail-closed approval handling, and race-free PromptAndWait.
 type Client struct {
@@ -154,16 +154,16 @@ type Client struct {
 	stderrDone chan struct{}
 }
 
-// DialProcess spawns a `hydrion -mode rpc` subprocess and returns a connected Client.
+// DialProcess spawns a `hyperion -mode rpc` subprocess and returns a connected Client.
 func DialProcess(ctx context.Context, opts ProcessOptions) (*Client, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	binPath := strings.TrimSpace(opts.BinaryPath)
 	if binPath == "" {
-		found, err := exec.LookPath("hydrion")
+		found, err := exec.LookPath("hyperion")
 		if err != nil {
-			return nil, fmt.Errorf("rpc: locate hydrion binary: %w", err)
+			return nil, fmt.Errorf("rpc: locate hyperion binary: %w", err)
 		}
 		binPath = found
 	}
@@ -638,7 +638,7 @@ func (c *Client) closedError() error {
 	return io.ErrUnexpectedEOF
 }
 
-// Typed RPC methods (all 18 commands + race-free PromptAndWait).
+// Typed RPC methods (all 19 commands + race-free PromptAndWait).
 
 func (c *Client) GetState(ctx context.Context) (StateData, error) {
 	var out StateData
@@ -692,19 +692,31 @@ func (c *Client) SetThinkingLevel(ctx context.Context, level string) (string, er
 	return out.Level, err
 }
 
+func (c *Client) SetMode(ctx context.Context, req SetModeParams) (StateData, error) {
+	var out StateData
+	err := c.call(ctx, CmdSetMode, func(h RequestHeader) any {
+		return struct {
+			RequestHeader
+			SetModeParams
+		}{RequestHeader: h, SetModeParams: req}
+	}, &out)
+	return out, err
+}
+
 func (c *Client) Prompt(ctx context.Context, message string, behavior StreamingBehavior) (PromptData, error) {
+	return c.PromptWithParams(ctx, PromptParams{
+		Message:           message,
+		StreamingBehavior: behavior,
+	})
+}
+
+func (c *Client) PromptWithParams(ctx context.Context, req PromptParams) (PromptData, error) {
 	var out PromptData
 	err := c.call(ctx, CmdPrompt, func(h RequestHeader) any {
 		return struct {
 			RequestHeader
 			PromptParams
-		}{
-			RequestHeader: h,
-			PromptParams: PromptParams{
-				Message:           message,
-				StreamingBehavior: behavior,
-			},
-		}
+		}{RequestHeader: h, PromptParams: req}
 	}, &out)
 	return out, err
 }
@@ -713,8 +725,21 @@ func (c *Client) Prompt(ctx context.Context, message string, behavior StreamingB
 // missed between the prompt response and early turn_start/turn_end frames.
 // onEvent runs on the caller's goroutine so callbacks may safely invoke Client RPCs.
 func (c *Client) PromptAndWait(ctx context.Context, message string, onEvent func(EventEnvelope)) (TurnEndEvent, error) {
+	return c.PromptAndWaitWithParams(ctx, PromptParams{
+		Message:           message,
+		StreamingBehavior: StreamingReject,
+	}, onEvent)
+}
+
+// PromptAndWaitWithParams subscribes before submitting req so zero events can be
+// missed between the prompt response and early turn_start/turn_end frames.
+// When req.StreamingBehavior is empty, it defaults to StreamingReject.
+func (c *Client) PromptAndWaitWithParams(ctx context.Context, req PromptParams, onEvent func(EventEnvelope)) (TurnEndEvent, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if req.StreamingBehavior == "" {
+		req.StreamingBehavior = StreamingReject
 	}
 
 	var (
@@ -734,7 +759,7 @@ func (c *Client) PromptAndWait(ctx context.Context, message string, onEvent func
 	})
 	defer unsub()
 
-	promptRes, err := c.Prompt(ctx, message, StreamingReject)
+	promptRes, err := c.PromptWithParams(ctx, req)
 	if err != nil {
 		return TurnEndEvent{}, err
 	}
@@ -792,12 +817,16 @@ func (c *Client) PromptAndWait(ctx context.Context, message string, onEvent func
 }
 
 func (c *Client) Steer(ctx context.Context, message string, preempt bool) (SteerData, error) {
+	return c.SteerWithParams(ctx, SteerParams{Message: message, Preempt: preempt})
+}
+
+func (c *Client) SteerWithParams(ctx context.Context, req SteerParams) (SteerData, error) {
 	var out SteerData
 	err := c.call(ctx, CmdSteer, func(h RequestHeader) any {
 		return struct {
 			RequestHeader
 			SteerParams
-		}{RequestHeader: h, SteerParams: SteerParams{Message: message, Preempt: preempt}}
+		}{RequestHeader: h, SteerParams: req}
 	}, &out)
 	return out, err
 }
@@ -874,18 +903,19 @@ func (c *Client) NewSession(ctx context.Context, req NewSessionParams) (StateDat
 }
 
 func (c *Client) SwitchSession(ctx context.Context, sessionID, traceRoot string) (StateData, error) {
+	return c.SwitchSessionWithParams(ctx, SwitchSessionParams{
+		SessionID: sessionID,
+		TraceRoot: traceRoot,
+	})
+}
+
+func (c *Client) SwitchSessionWithParams(ctx context.Context, req SwitchSessionParams) (StateData, error) {
 	var out StateData
 	err := c.call(ctx, CmdSwitchSession, func(h RequestHeader) any {
 		return struct {
 			RequestHeader
 			SwitchSessionParams
-		}{
-			RequestHeader: h,
-			SwitchSessionParams: SwitchSessionParams{
-				SessionID: sessionID,
-				TraceRoot: traceRoot,
-			},
-		}
+		}{RequestHeader: h, SwitchSessionParams: req}
 	}, &out)
 	return out, err
 }

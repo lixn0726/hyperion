@@ -1,47 +1,65 @@
-package hydrion
+package hyperion
 
 import (
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
-	"hydrion/internal/scrub"
+	"hyperion/internal/scrub"
 )
 
 const (
-	defaultBunTimeout    = 120 * time.Second
-	bunVersionTimeout    = 3 * time.Second
-	maxStreamRetain      = 512 * 1024
-	streamReadChunk      = 4096
-	termGracePeriod      = 2 * time.Second
-	darwinSandboxExecBin = "/usr/bin/sandbox-exec"
-	retainedCapNotice    = "\n... [sandbox stream retained cap reached at 512 KiB] ...\n"
+	defaultBunTimeout = 120 * time.Second
+	bunVersionTimeout = 3 * time.Second
+	maxStreamRetain   = 512 * 1024
+	streamReadChunk   = 4096
+	termGracePeriod   = 2 * time.Second
+	retainedCapNotice = "\n... [sandbox stream retained cap reached at 512 KiB] ...\n"
 )
+
+func init() {
+	RegisterSandboxRuntime(SandboxRuntimeBun, func(opts SandboxBuildOptions) (Sandbox, error) {
+		mode := opts.Mode
+		if mode == "" {
+			mode = SafetyModeAuto
+		}
+		return NewLocalBunSandboxWithOptions(LocalBunOptions{
+			BunBin:     opts.BunBin,
+			ReadOnly:   mode == SafetyModeReadOnly,
+			SafetyMode: mode,
+			OSSandbox:  opts.OSSandbox,
+		})
+	})
+}
 
 // LocalBunOptions configures a LocalBunSandbox instance.
 type LocalBunOptions struct {
-	BunBin   string
-	ReadOnly bool
+	BunBin     string
+	ReadOnly   bool
+	SafetyMode SafetyMode
+	OSSandbox  OSSandboxConfig
 }
 
 // LocalBunSandbox executes agent-authored TypeScript snippets using a local Bun runtime.
 type LocalBunSandbox struct {
-	bunBin   string
-	readOnly bool
-	spec     SandboxSpec
+	bunBin     string
+	readOnly   bool
+	safetyMode SafetyMode
+	osSandbox  OSSandboxConfig
+	spec       SandboxSpec
 
 	mu         sync.Mutex
 	closed     bool
@@ -103,18 +121,39 @@ func NewLocalBunSandboxWithOptions(opts LocalBunOptions) (*LocalBunSandbox, erro
 	if err != nil {
 		return nil, err
 	}
+	mode := opts.SafetyMode
+	readOnly := opts.ReadOnly
+	if readOnly && mode == "" {
+		mode = SafetyModeReadOnly
+	} else if mode == SafetyModeReadOnly {
+		readOnly = true
+	} else if mode == "" {
+		// Preserve legacy unrestricted behavior for direct callers of NewLocalBunSandbox("").
+		mode = SafetyModeTurbo
+	}
+	osCfg, err := NormalizeOSSandboxConfig(opts.OSSandbox)
+	if err != nil {
+		return nil, err
+	}
+
 	filesystem := FilesystemWorkspaceRW
-	if opts.ReadOnly {
+	if readOnly {
 		filesystem = FilesystemWorkspaceRO
 	}
+	network := "full"
+	if mode != SafetyModeTurbo && osCfg.NetworkAccess == NetworkAccessBridgeOnly {
+		network = string(NetworkAccessBridgeOnly)
+	}
 	return &LocalBunSandbox{
-		bunBin:   resolved,
-		readOnly: opts.ReadOnly,
+		bunBin:     resolved,
+		readOnly:   readOnly,
+		safetyMode: mode,
+		osSandbox:  osCfg,
 		spec: SandboxSpec{
 			Name:        "local-bun",
 			Language:    "typescript",
 			RuntimeInfo: fmt.Sprintf("Bun %s (TypeScript, top-level await)", ver),
-			Network:     "full",
+			Network:     network,
 			Filesystem:  filesystem,
 		},
 	}, nil
@@ -172,6 +211,14 @@ func (s *LocalBunSandbox) execWithMode(ctx context.Context, req ExecRequest, onC
 		cmd.Dir = req.WorkDir
 	}
 	cmd.Env = buildChildEnv(req)
+	// runCmd in the runtime prelude appends one JSON line per invocation to this
+	// side-channel log, so inner exit codes survive stdout head truncation and are
+	// never confused with markers echoed from files the script happens to cat/grep.
+	cmdLogPath, cmdLogCleanup := createCmdLogFile()
+	if cmdLogPath != "" {
+		defer cmdLogCleanup()
+		cmd.Env = append(cmd.Env, "HYPERION_CMD_LOG="+cmdLogPath)
+	}
 	// Isolate child into its own process group so timeouts terminate descendant processes too.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -210,10 +257,62 @@ func (s *LocalBunSandbox) execWithMode(ctx context.Context, req ExecRequest, onC
 		TimedOut:  errors.Is(execCtx.Err(), context.DeadlineExceeded),
 		Truncated: stdoutTrunc || stderrTrunc,
 	}
+	if cmdLogPath != "" {
+		res.CmdResults = readCmdLog(cmdLogPath)
+	}
 	if req.ScriptPath != "" {
 		res.ScriptPath = req.ScriptPath
 	}
 	return res, nil
+}
+
+// maxCmdLogBytes caps the side-channel log we are willing to parse, so a
+// runaway script spawning millions of commands cannot balloon memory here.
+const maxCmdLogBytes = 1 << 20
+
+// createCmdLogFile makes an empty temp log file for runCmd results and returns
+// its path plus a cleanup func. Failure to create the file is non-fatal: the
+// returned path is empty and Exec proceeds without the side-channel.
+func createCmdLogFile() (string, func()) {
+	f, err := os.CreateTemp("", "hyperion-cmdlog-*.jsonl")
+	if err != nil {
+		return "", func() {}
+	}
+	path := f.Name()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", func() {}
+	}
+	return path, func() { _ = os.Remove(path) }
+}
+
+// readCmdLog parses the side-channel log into CmdResults, one JSON object per
+// line. Unreadable or malformed entries are ignored: this is best-effort
+// metadata and must never fail the step.
+func readCmdLog(path string) []CmdResult {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxCmdLogBytes))
+	if err != nil {
+		return nil
+	}
+	var results []CmdResult
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var cr CmdResult
+		if err := json.Unmarshal([]byte(line), &cr); err != nil {
+			continue
+		}
+		results = append(results, cr)
+	}
+	return results
 }
 
 // Close runs registered close hooks in registration order and removes any
@@ -264,7 +363,7 @@ func (s *LocalBunSandbox) ensurePreludeFile(code string) (string, error) {
 		return path, nil
 	}
 	if s.preludeDir == "" {
-		dir, err := os.MkdirTemp("", "hydrion-bun-prelude-*")
+		dir, err := os.MkdirTemp("", "hyperion-bun-prelude-*")
 		if err != nil {
 			return "", fmt.Errorf("create bun prelude dir: %w", err)
 		}
@@ -329,7 +428,7 @@ func prepareScript(req ExecRequest) (string, func(), error) {
 	if req.ScriptPath != "" {
 		return req.ScriptPath, nil, nil
 	}
-	f, err := os.CreateTemp("", "hydrion-*.ts")
+	f, err := os.CreateTemp("", "hyperion-*.ts")
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp script: %w", err)
 	}
@@ -351,10 +450,10 @@ func prepareScript(req ExecRequest) (string, func(), error) {
 func buildChildEnv(req ExecRequest) []string {
 	var extra []string
 	if req.BridgeAddr != "" {
-		extra = append(extra, "HYDRION_BRIDGE_ADDR="+req.BridgeAddr)
+		extra = append(extra, "HYPERION_BRIDGE_ADDR="+req.BridgeAddr)
 	}
 	if req.BridgeAuth != "" {
-		extra = append(extra, "HYDRION_BRIDGE_AUTH="+req.BridgeAuth)
+		extra = append(extra, "HYPERION_BRIDGE_AUTH="+req.BridgeAuth)
 	}
 	return scrub.ScrubChildEnv(os.Environ(), extra)
 }
@@ -475,40 +574,20 @@ func extractExitCode(waitErr error) (int, error) {
 }
 
 func (s *LocalBunSandbox) buildExecCommand(req ExecRequest, bunArgs []string, readOnly bool) (*exec.Cmd, error) {
-	if !readOnly || strings.TrimSpace(req.WorkDir) == "" || !hasDarwinSeatbelt() {
+	mode := s.safetyMode
+	if readOnly {
+		mode = SafetyModeReadOnly
+	}
+	if mode == "" || mode == SafetyModeTurbo {
 		return exec.Command(s.bunBin, bunArgs...), nil
 	}
-	profile, err := buildReadOnlySeatbeltProfile(req.WorkDir, req.ScriptPath)
-	if err != nil {
-		return nil, fmt.Errorf("build read-only sandbox profile: %w", err)
-	}
-	seatbeltArgs := make([]string, 0, 3+len(bunArgs))
-	seatbeltArgs = append(seatbeltArgs, "-p", profile, s.bunBin)
-	seatbeltArgs = append(seatbeltArgs, bunArgs...)
-	return exec.Command(darwinSandboxExecBin, seatbeltArgs...), nil
-}
-
-func hasDarwinSeatbelt() bool {
-	if runtime.GOOS != "darwin" {
-		return false
-	}
-	_, err := exec.LookPath(darwinSandboxExecBin)
-	return err == nil
-}
-
-func buildReadOnlySeatbeltProfile(workDir, scriptPath string) (string, error) {
-	realWorkDir, err := resolveWorkRoot(workDir)
-	if err != nil {
-		return "", err
-	}
-	var b strings.Builder
-	b.WriteString("(version 1)\n(allow default)\n")
-	fmt.Fprintf(&b, "(deny file-write* (subpath \"%s\"))\n", escapeSBPLString(realWorkDir))
-	if allowRule := buildTraceScriptAllowRule(realWorkDir, scriptPath); allowRule != "" {
-		b.WriteString(allowRule)
-		b.WriteByte('\n')
-	}
-	return b.String(), nil
+	return buildOSSandboxedCommand(osSandboxRequest{
+		Mode:       mode,
+		WorkDir:    req.WorkDir,
+		ScriptPath: req.ScriptPath,
+		BridgeAddr: req.BridgeAddr,
+		Config:     s.osSandbox,
+	}, s.bunBin, bunArgs)
 }
 
 func buildTraceScriptAllowRule(realWorkDir, scriptPath string) string {

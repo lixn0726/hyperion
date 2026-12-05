@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hydrion/internal/scrub"
+	"hyperion/internal/scrub"
 )
 
 // DefaultStreamIdleTimeout bounds how long an open SSE stream may wait without

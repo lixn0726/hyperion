@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func TestCompactionHistorianRoutingAndCompartmentObserver(t *testing.T) {
@@ -454,7 +454,7 @@ func TestSearchTraceCacheHitInvalidationAndConcurrentAppend(t *testing.T) {
 		if err := tw.RecordAssistantMessage(turn, textMessage(model.RoleAssistant, tok+"reply")); err != nil {
 			t.Fatalf("RecordAssistantMessage %d: %v", turn, err)
 		}
-		if err := tw.RecordTurnSummary(turn, 0, model.Usage{InputTokens: 20, OutputTokens: 10}, "end_turn", ""); err != nil {
+		if err := tw.RecordTurnSummary(turn, 0, model.Usage{InputTokens: 20, OutputTokens: 10}, "end_turn", "completed", ""); err != nil {
 			t.Fatalf("RecordTurnSummary %d: %v", turn, err)
 		}
 	}

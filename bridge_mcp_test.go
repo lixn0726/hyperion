@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"bufio"
@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func TestHostBridgePermissionsAndTokenLifecycle(t *testing.T) {
@@ -296,11 +296,11 @@ func TestSDKGenAndRealBunPreloadEndToEnd(t *testing.T) {
 	bunScript := `
 const written = await host.workspace.write_file({ path: "ok.txt", content: "hello bridge" });
 const readRes = await host.workspace.read_file({ path: "ok.txt" });
-if (process.env.HYDRION_BRIDGE_AUTH !== undefined) {
-  throw new Error("HYDRION_BRIDGE_AUTH leaked to process.env");
+if (process.env.HYPERION_BRIDGE_AUTH !== undefined) {
+  throw new Error("HYPERION_BRIDGE_AUTH leaked to process.env");
 }
-if (typeof Bun !== "undefined" && Bun.env && Bun.env.HYDRION_BRIDGE_AUTH !== undefined) {
-  throw new Error("HYDRION_BRIDGE_AUTH leaked to Bun.env");
+if (typeof Bun !== "undefined" && Bun.env && Bun.env.HYPERION_BRIDGE_AUTH !== undefined) {
+  throw new Error("HYPERION_BRIDGE_AUTH leaked to Bun.env");
 }
 let deniedMsg = "";
 try {
@@ -457,6 +457,18 @@ func TestMCPStdioAndTraceInspectEndToEnd(t *testing.T) {
 		sessionID := "sess-mcp-e2e"
 
 		bunScript := `
+const catalog = await host.mcp.describe();
+const serverInfo = await host.mcp.describe("demo");
+const toolDetail = await host.mcp.describe("mcp.demo.echo");
+if (catalog.mode !== "catalog" || catalog.toolCount !== 2) {
+  throw new Error("unexpected catalog: " + JSON.stringify(catalog));
+}
+if (serverInfo.mode !== "server" || serverInfo.server !== "demo" || serverInfo.tools.length !== 2) {
+  throw new Error("unexpected serverInfo: " + JSON.stringify(serverInfo));
+}
+if (toolDetail.mode !== "detail" || toolDetail.tools.length !== 1 || !toolDetail.tools[0].inputSchema?.properties?.msg) {
+  throw new Error("unexpected toolDetail: " + JSON.stringify(toolDetail));
+}
 const echoOut = await host.mcp.demo.echo({ msg: "hi-mcp" });
 const mutOut = await host.mcp.demo.mutate({ item: "x" });
 if (echoOut !== "echo:hi-mcp") {
@@ -524,18 +536,25 @@ console.log(JSON.stringify({ echoOut, mutOut }));
 		if insp.Prompt == nil {
 			t.Fatalf("expected non-nil PromptSnapshot")
 		}
-		if !strings.Contains(insp.Prompt.SDKDecls, "mcp: {\n    demo: {") {
-			t.Fatalf("expected mcp: { demo: ... } in SDKDecls, got:\n%s", insp.Prompt.SDKDecls)
+		if !strings.Contains(insp.Prompt.SDKDecls, "describe(") ||
+			!strings.Contains(insp.Prompt.SDKDecls, "// - demo (2): echo [ro], mutate") ||
+			strings.Contains(insp.Prompt.SDKDecls, "Echo a message") {
+			t.Fatalf("expected compact lazy mcp catalog in SDKDecls, got:\n%s", insp.Prompt.SDKDecls)
 		}
 
-		if len(insp.HostCalls) != 2 {
-			t.Fatalf("expected 2 MCP HostCalls, got %d (%+v)", len(insp.HostCalls), insp.HostCalls)
+		if len(insp.HostCalls) != 5 {
+			t.Fatalf("expected 5 MCP HostCalls (3 describe + 2 tool calls), got %d (%+v)", len(insp.HostCalls), insp.HostCalls)
 		}
-		if insp.HostCalls[0].Capability != "mcp.demo.echo" || insp.HostCalls[0].Approval != "auto" || !insp.HostCalls[0].OK {
-			t.Fatalf("unexpected echo HostCallRecord: %+v", insp.HostCalls[0])
+		for i := 0; i < 3; i++ {
+			if insp.HostCalls[i].Capability != "mcp.describe" || insp.HostCalls[i].Approval != "auto" || !insp.HostCalls[i].OK {
+				t.Fatalf("unexpected describe HostCallRecord[%d]: %+v", i, insp.HostCalls[i])
+			}
 		}
-		if insp.HostCalls[1].Capability != "mcp.demo.mutate" || insp.HostCalls[1].Approval != "approved" || !insp.HostCalls[1].OK {
-			t.Fatalf("unexpected mutate HostCallRecord: %+v", insp.HostCalls[1])
+		if insp.HostCalls[3].Capability != "mcp.demo.echo" || insp.HostCalls[3].Approval != "auto" || !insp.HostCalls[3].OK {
+			t.Fatalf("unexpected echo HostCallRecord: %+v", insp.HostCalls[3])
+		}
+		if insp.HostCalls[4].Capability != "mcp.demo.mutate" || insp.HostCalls[4].Approval != "approved" || !insp.HostCalls[4].OK {
+			t.Fatalf("unexpected mutate HostCallRecord: %+v", insp.HostCalls[4])
 		}
 	})
 
@@ -566,7 +585,7 @@ console.log(JSON.stringify({ echoOut, mutOut }));
 		}); err != nil {
 			t.Fatalf("RecordStepResult: %v", err)
 		}
-		if err := tw.RecordTurnSummary(1, 1, model.Usage{InputTokens: 10, OutputTokens: 5}, "end_turn", ""); err != nil {
+		if err := tw.RecordTurnSummary(1, 1, model.Usage{InputTokens: 10, OutputTokens: 5}, "end_turn", "completed", ""); err != nil {
 			t.Fatalf("RecordTurnSummary: %v", err)
 		}
 		if err := tw.Close(); err != nil {
@@ -775,4 +794,224 @@ func makeRunCodeResponse(id, intent, code string) func(model.Request) (model.Res
 			Usage:      model.Usage{InputTokens: 80, OutputTokens: 30},
 		}, nil, nil
 	}
+}
+
+func TestResumeSession_HostBridgeCapabilityAlignment(t *testing.T) {
+	ctx := context.Background()
+	spec := SandboxSpec{
+		Name:       "fake-bun",
+		Language:   "typescript",
+		Network:    "full",
+		Filesystem: FilesystemWorkspaceRW,
+	}
+
+	makeDemoBridge := func(t *testing.T) *HostBridge {
+		t.Helper()
+		bridge, err := NewHostBridge([]Capability{
+			{
+				Namespace:   "mcp.demo",
+				Name:        "echo",
+				Description: "Echo a message",
+				Risk:        RiskReadOnly,
+				Invoke: func(context.Context, json.RawMessage) (any, error) {
+					return map[string]any{"ok": true}, nil
+				},
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewHostBridge: %v", err)
+		}
+		return bridge
+	}
+
+	seedSession := func(t *testing.T, exts ...Extension) (traceRoot, workDir, sessionID, origSystemPrompt string) {
+		t.Helper()
+		traceRoot = t.TempDir()
+		workDir = t.TempDir()
+		sessionID = "sess-resume-bridge"
+
+		bridge := makeDemoBridge(t)
+		defer func() { _ = bridge.Close(ctx) }()
+
+		cm := &fakeModel{
+			provider: "anthropic",
+			responses: []func(model.Request) (model.Response, []model.StreamEvent, error){
+				testTextResponse("Turn 1 with MCP ok.", model.Usage{InputTokens: 20, OutputTokens: 5}),
+			},
+		}
+		sess, err := NewSession(cm, &fakeSandbox{spec: spec}, Config{
+			Model:      "claude-test",
+			WorkDir:    workDir,
+			TraceDir:   traceRoot,
+			SessionID:  sessionID,
+			Bridge:     bridge,
+			Extensions: exts,
+		})
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		origSystemPrompt = sess.SystemPrompt()
+		if !strings.Contains(origSystemPrompt, "declare const host:") || !strings.Contains(origSystemPrompt, "demo") {
+			t.Fatalf("expected original SystemPrompt to advertise MCP demo bridge:\n%s", origSystemPrompt)
+		}
+		if _, err := sess.RunTurn(ctx, "Initial turn", nil); err != nil {
+			t.Fatalf("Turn 1 failed: %v", err)
+		}
+		if err := sess.Close(ctx); err != nil {
+			t.Fatalf("sess.Close: %v", err)
+		}
+		return traceRoot, workDir, sessionID, origSystemPrompt
+	}
+
+	t.Run("resumed_without_bridge_drops_stale_host_declarations", func(t *testing.T) {
+		traceRoot, _, sessionID, _ := seedSession(t)
+
+		var capturedPrelude string
+		sb := &fakeSandbox{
+			spec: spec,
+			results: []func(ExecRequest) (ExecResult, []StreamChunk, error){
+				func(req ExecRequest) (ExecResult, []StreamChunk, error) {
+					capturedPrelude = req.PreludeCode
+					return ExecResult{Stdout: "ok\n", ExitCode: 0}, nil, nil
+				},
+			},
+		}
+		cm := &fakeModel{
+			provider: "anthropic",
+			responses: []func(model.Request) (model.Response, []model.StreamEvent, error){
+				makeRunCodeResponse("tc-resume-1", "Check runtime", `console.log(typeof globalThis.host);`),
+				testTextResponse("Resumed without bridge ok.", model.Usage{InputTokens: 25, OutputTokens: 6}),
+			},
+		}
+
+		resumed, err := ResumeSession(cm, sb, Config{TraceDir: traceRoot}, sessionID)
+		if err != nil {
+			t.Fatalf("ResumeSession without bridge: %v", err)
+		}
+		if snap := resumed.PromptSnapshot(); snap.SDKDecls != "" {
+			t.Fatalf("expected empty PromptSnapshot.SDKDecls when resumed without Bridge, got:\n%s", snap.SDKDecls)
+		}
+		if !strings.Contains(resumed.SystemPrompt(), defaultSDKDecls) {
+			t.Fatalf("expected defaultSDKDecls in resumed SystemPrompt, got:\n%s", resumed.SystemPrompt())
+		}
+		if strings.Contains(resumed.SystemPrompt(), "declare const host:") || strings.Contains(resumed.SystemPrompt(), "mcp.demo") || strings.Contains(resumed.SystemPrompt(), "demo (1)") {
+			t.Fatalf("resumed SystemPrompt leaked stale host declarations:\n%s", resumed.SystemPrompt())
+		}
+
+		if _, err := resumed.RunTurn(ctx, "Continue without MCP", nil); err != nil {
+			t.Fatalf("resumed.RunTurn: %v", err)
+		}
+		if err := resumed.Close(ctx); err != nil {
+			t.Fatalf("resumed.Close: %v", err)
+		}
+
+		if len(cm.requests) == 0 || cm.requests[0].System != resumed.SystemPrompt() {
+			t.Fatalf("expected outbound resumed request System to match resumed.SystemPrompt()")
+		}
+		if strings.Contains(capturedPrelude, "globalThis.host") {
+			t.Fatalf("expected no globalThis.host injection in PreludeCode when resumed without Bridge")
+		}
+
+		insp, err := InspectTrace(traceRoot, sessionID)
+		if err != nil {
+			t.Fatalf("InspectTrace: %v", err)
+		}
+		if insp.Prompt == nil || !strings.Contains(insp.Prompt.SDKDecls, "demo") {
+			t.Fatalf("expected persisted prompt.json to keep original Turn 1 SDKDecls for historical audit, got %+v", insp.Prompt)
+		}
+	})
+
+	t.Run("resumed_with_extensions_and_without_bridge_keeps_extensions_only", func(t *testing.T) {
+		skillsExt := &fullSeamExtension{
+			recordingExtension: recordingExtension{extName: "skills"},
+			sysSection:         "## Skills Registry\n- audit: inspect code",
+		}
+		traceRoot, _, sessionID, _ := seedSession(t, skillsExt)
+
+		resumed, err := ResumeSession(&fakeModel{provider: "anthropic"}, &fakeSandbox{spec: spec}, Config{
+			TraceDir:   traceRoot,
+			Extensions: []Extension{skillsExt},
+		}, sessionID)
+		if err != nil {
+			t.Fatalf("ResumeSession with extensions and no bridge: %v", err)
+		}
+		defer func() { _ = resumed.Close(ctx) }()
+
+		gotPrompt := resumed.SystemPrompt()
+		if !strings.Contains(gotPrompt, "## Skills Registry") {
+			t.Fatalf("expected resumed SystemPrompt to retain extension section, got:\n%s", gotPrompt)
+		}
+		if !strings.Contains(gotPrompt, defaultSDKDecls) || strings.Contains(gotPrompt, "declare const host:") {
+			t.Fatalf("expected resumed SystemPrompt to omit stale host declarations, got:\n%s", gotPrompt)
+		}
+		if resumed.PromptSnapshot().SDKDecls != "" {
+			t.Fatalf("expected empty SDKDecls in PromptSnapshot, got %q", resumed.PromptSnapshot().SDKDecls)
+		}
+	})
+
+	t.Run("resumed_with_matching_bridge_preserves_byte_identical_system_prompt", func(t *testing.T) {
+		traceRoot, _, sessionID, origSystemPrompt := seedSession(t)
+
+		bridge2 := makeDemoBridge(t)
+		defer func() { _ = bridge2.Close(ctx) }()
+
+		var capturedPrelude string
+		sb := &fakeSandbox{
+			spec: spec,
+			results: []func(ExecRequest) (ExecResult, []StreamChunk, error){
+				func(req ExecRequest) (ExecResult, []StreamChunk, error) {
+					capturedPrelude = req.PreludeCode
+					return ExecResult{Stdout: "ok\n", ExitCode: 0}, nil, nil
+				},
+			},
+		}
+		cm := &fakeModel{
+			provider: "anthropic",
+			responses: []func(model.Request) (model.Response, []model.StreamEvent, error){
+				makeRunCodeResponse("tc-resume-bridge", "Check host", `console.log(typeof globalThis.host);`),
+				testTextResponse("Resumed with bridge ok.", model.Usage{InputTokens: 25, OutputTokens: 6}),
+			},
+		}
+
+		resumed, err := ResumeSession(cm, sb, Config{
+			TraceDir: traceRoot,
+			Bridge:   bridge2,
+		}, sessionID)
+		if err != nil {
+			t.Fatalf("ResumeSession with matching bridge: %v", err)
+		}
+		if resumed.SystemPrompt() != origSystemPrompt {
+			t.Fatalf("expected byte-identical SystemPrompt when resumed with matching Bridge:\ngot:\n%s\nwant:\n%s", resumed.SystemPrompt(), origSystemPrompt)
+		}
+		if _, err := resumed.RunTurn(ctx, "Continue with MCP", nil); err != nil {
+			t.Fatalf("resumed.RunTurn: %v", err)
+		}
+		if err := resumed.Close(ctx); err != nil {
+			t.Fatalf("resumed.Close: %v", err)
+		}
+		if !strings.Contains(capturedPrelude, "globalThis.host") {
+			t.Fatalf("expected globalThis.host in PreludeCode when Bridge is re-attached")
+		}
+	})
+
+	t.Run("resumed_with_explicit_sdk_decls_without_bridge_honors_override", func(t *testing.T) {
+		traceRoot, _, sessionID, _ := seedSession(t)
+		customDecls := "declare const host: { customPing(): Promise<string>; };"
+
+		resumed, err := ResumeSession(&fakeModel{provider: "anthropic"}, &fakeSandbox{spec: spec}, Config{
+			TraceDir: traceRoot,
+			SDKDecls: customDecls,
+		}, sessionID)
+		if err != nil {
+			t.Fatalf("ResumeSession with explicit SDKDecls: %v", err)
+		}
+		defer func() { _ = resumed.Close(ctx) }()
+
+		if resumed.PromptSnapshot().SDKDecls != customDecls {
+			t.Fatalf("expected explicit SDKDecls %q, got %q", customDecls, resumed.PromptSnapshot().SDKDecls)
+		}
+		if !strings.Contains(resumed.SystemPrompt(), customDecls) || strings.Contains(resumed.SystemPrompt(), "demo (1)") {
+			t.Fatalf("expected explicit SDKDecls without stale demo decls, got:\n%s", resumed.SystemPrompt())
+		}
+	})
 }

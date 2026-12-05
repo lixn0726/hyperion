@@ -5,7 +5,7 @@
 //   - Sandbox Runtime Helper 层（本文件）：跟随沙箱语言与读写边界注入极薄本地助手（JS/TS 常驻注入 readSpan，
 //     非只读模式下注入 editFile），在沙箱内直接完成按行分页读取与原子局部修改，不经过 HostBridge、不涉及密钥；
 //   - Host Capability 层（bridge.go / sdkgen.go）：只承载需要宿主密钥、审批拦截或外部 MCP 的跨边界调用。
-package hydrion
+package hyperion
 
 import "strings"
 
@@ -19,12 +19,60 @@ const jsEditFileDecl = `/** Atomically replace one unique match or ordered {oldT
 declare function editFile(path: string, oldText: string, newText: string): Promise<string>;
 declare function editFile(path: string, edits: Array<{ oldText: string; newText: string }>): Promise<string>;`
 
-// RuntimePrelude holds the language-matched runtime helper declarations, host SDK
-// declarations, and combined prelude source injected into a Sandbox.
+const (
+	jsReadSpanGuideline = "Use `readSpan(path, startLine, endLine)` for large files instead of dumping whole files."
+	jsRunCmdGuideline   = "Run shell/build/test commands via `await runCmd(cmd)` (avoid `execSync`/`grep` error filtering); pass `timeout_sec` (default 120, max 600) for slow builds instead of `&` polling."
+	jsEditFileGuideline = "Prefer `editFile` over regex replace and batch related edits before building/testing; reuse/refactor existing core parsers/resolvers rather than duplicating parallel logic, and write real behavioral unit tests (never source-text grep tests)."
+)
+
+type runtimeHelperSpec struct {
+	name      string
+	decl      string
+	guideline string
+	jsSource  func() string
+}
+
+// RuntimePrelude holds the language-matched runtime helper declarations,
+// co-located prompt guidelines, host SDK declarations, and combined prelude
+// source injected into a Sandbox.
 type RuntimePrelude struct {
-	HelperDecls string
-	HostDecls   string
-	Code        string
+	HelperDecls      string
+	HelperGuidelines []string
+	HostDecls        string
+	Code             string
+}
+
+func defaultRuntimeHelpersForSpec(spec SandboxSpec) []runtimeHelperSpec {
+	if !isJSTSLanguage(spec.Language) {
+		return nil
+	}
+	hasLocalFS := !isNoFilesystemSpec(spec)
+	var helpers []runtimeHelperSpec
+	if hasLocalFS {
+		helpers = append(helpers, runtimeHelperSpec{
+			name:      "readSpan",
+			decl:      jsReadSpanDecl,
+			guideline: jsReadSpanGuideline,
+			jsSource:  generateReadSpanHelperJS,
+		})
+	}
+	if !spec.NoShell {
+		helpers = append(helpers, runtimeHelperSpec{
+			name:      "runCmd",
+			decl:      jsRunCmdDecl,
+			guideline: jsRunCmdGuideline,
+			jsSource:  generateRunCmdHelperJS,
+		})
+	}
+	if hasLocalFS && !isReadOnlySpec(spec) {
+		helpers = append(helpers, runtimeHelperSpec{
+			name:      "editFile",
+			decl:      jsEditFileDecl,
+			guideline: jsEditFileGuideline,
+			jsSource:  generateEditFileHelperJS,
+		})
+	}
+	return helpers
 }
 
 // DefaultRuntimeHelperDecls returns TypeScript ambient declarations for thin
@@ -35,42 +83,70 @@ func DefaultRuntimeHelperDecls(language string) string {
 
 // DefaultRuntimeHelperDeclsForSpec returns TypeScript ambient declarations for
 // built-in sandbox helpers matching spec. Read-only sandboxes ("workspace-ro")
-// always include readSpan while omitting mutating editFile.
+// always include readSpan and runCmd while omitting mutating editFile.
 func DefaultRuntimeHelperDeclsForSpec(spec SandboxSpec) string {
-	if !isJSTSLanguage(spec.Language) {
+	helpers := defaultRuntimeHelpersForSpec(spec)
+	if len(helpers) == 0 {
 		return ""
 	}
-	if isReadOnlySpec(spec) {
-		return jsReadSpanDecl + "\n\n" + jsRunCmdDecl
+	decls := make([]string, 0, len(helpers))
+	for _, h := range helpers {
+		if d := strings.TrimSpace(h.decl); d != "" {
+			decls = append(decls, d)
+		}
 	}
-	return jsReadSpanDecl + "\n\n" + jsRunCmdDecl + "\n\n" + jsEditFileDecl
+	return strings.Join(decls, "\n\n")
 }
 
-// BuildRuntimePrelude assembles the runtime helper declarations, host capability
-// declarations, and executable prelude code for spec, an optional HostBridge, and
-// any RuntimePreludeContributor extensions in registration order.
+// DefaultRuntimeHelperGuidelinesForSpec returns deterministic prompt guidelines
+// co-located with each built-in runtime helper active for spec.
+func DefaultRuntimeHelperGuidelinesForSpec(spec SandboxSpec) []string {
+	helpers := defaultRuntimeHelpersForSpec(spec)
+	if len(helpers) == 0 {
+		return nil
+	}
+	guidelines := make([]string, 0, len(helpers))
+	for _, h := range helpers {
+		if g := strings.TrimSpace(h.guideline); g != "" {
+			guidelines = append(guidelines, g)
+		}
+	}
+	return guidelines
+}
+
+// BuildRuntimePrelude assembles the runtime helper declarations, co-located helper
+// prompt guidelines, host capability declarations, and executable prelude code for
+// spec, an optional HostBridge, and any RuntimePreludeContributor extensions in
+// registration order.
 //
 // 按 SandboxSpec.Language 与 Filesystem 条件拼接：
-//   - 非 JS/TS 沙箱（如 Python 沙箱）不会误注入 JS 代码，保证多语言扩展安全；
-//   - JS/TS 沙箱始终注入 readSpan，且仅在非 workspace-ro 时注入 editFile。
+//   - 非 JS/TS 沙箱（如 Python 沙箱）不会误注入 JS 代码或 JS 规则，保证多语言扩展安全；
+//   - JS/TS 沙箱始终注入 readSpan/runCmd，且仅在非 workspace-ro 时注入 editFile。
 func BuildRuntimePrelude(spec SandboxSpec, bridge *HostBridge, sdkHint string, extensions ...Extension) RuntimePrelude {
+	helpers := defaultRuntimeHelpersForSpec(spec)
 	var declParts []string
-	if baseHelperDecls := strings.TrimSpace(DefaultRuntimeHelperDeclsForSpec(spec)); baseHelperDecls != "" {
-		declParts = append(declParts, baseHelperDecls)
+	var guidelines []string
+	var parts []string
+	for _, h := range helpers {
+		if d := strings.TrimSpace(h.decl); d != "" {
+			declParts = append(declParts, d)
+		}
+		if g := strings.TrimSpace(h.guideline); g != "" {
+			guidelines = append(guidelines, g)
+		}
+		if h.jsSource != nil {
+			parts = append(parts, h.jsSource())
+		}
 	}
 
 	var hostDecls string
 	if bridge != nil {
 		hostDecls = GenerateSDKDecls(bridge.Capabilities())
 	} else {
-		// ResumeSession 且未重新挂载 Bridge 时，沿用 prompt.json 里保存的旧声明以维持历史语义一致。
+		// 仅在调用方显式传入 Config.SDKDecls（自定义沙箱自注入 host SDK）时透传声明。
 		hostDecls = strings.TrimSpace(sdkHint)
 	}
 
-	var parts []string
-	if isJSTSLanguage(spec.Language) {
-		parts = append(parts, generateRuntimeHelpersJSForSpec(spec))
-	}
 	if bridge != nil {
 		if hostJS := strings.TrimSpace(GenerateHostPreloadJS(bridge.Capabilities())); hostJS != "" {
 			parts = append(parts, hostJS)
@@ -82,9 +158,10 @@ func BuildRuntimePrelude(spec SandboxSpec, bridge *HostBridge, sdkHint string, e
 	parts = append(parts, extraCodes...)
 
 	return RuntimePrelude{
-		HelperDecls: strings.Join(declParts, "\n\n"),
-		HostDecls:   hostDecls,
-		Code:        strings.Join(parts, "\n"),
+		HelperDecls:      strings.Join(declParts, "\n\n"),
+		HelperGuidelines: guidelines,
+		HostDecls:        hostDecls,
+		Code:             strings.Join(parts, "\n"),
 	}
 }
 
@@ -98,7 +175,11 @@ func isJSTSLanguage(language string) bool {
 }
 
 func isReadOnlySpec(spec SandboxSpec) bool {
-	return strings.TrimSpace(spec.Filesystem) == "workspace-ro"
+	return strings.TrimSpace(spec.Filesystem) == FilesystemWorkspaceRO
+}
+
+func isNoFilesystemSpec(spec SandboxSpec) bool {
+	return strings.TrimSpace(spec.Filesystem) == FilesystemNone
 }
 
 func generateRuntimeHelpersJS() string {
@@ -106,10 +187,17 @@ func generateRuntimeHelpersJS() string {
 }
 
 func generateRuntimeHelpersJSForSpec(spec SandboxSpec) string {
-	if isReadOnlySpec(spec) {
-		return generateReadSpanHelperJS() + "\n" + generateRunCmdHelperJS()
+	helpers := defaultRuntimeHelpersForSpec(spec)
+	if len(helpers) == 0 {
+		return ""
 	}
-	return generateReadSpanHelperJS() + "\n" + generateRunCmdHelperJS() + "\n" + generateEditFileHelperJS()
+	parts := make([]string, 0, len(helpers))
+	for _, h := range helpers {
+		if h.jsSource != nil {
+			parts = append(parts, h.jsSource())
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 // generateReadSpanHelperJS 生成挂载到 globalThis.readSpan 的惰性按行分页读取辅助脚本，
@@ -174,6 +262,10 @@ func generateReadSpanHelperJS() string {
 //  4. 支持独立进程组超时终止（SIGTERM → 1s → SIGKILL），彻底防止孤儿构建进程残留。
 func generateRunCmdHelperJS() string {
 	return `(() => {
+  // Capture the host-side command log path once, then remove it from the
+  // environment so sandbox code cannot append forged entries.
+  const cmdLogPath = typeof process !== "undefined" && process.env ? process.env.HYPERION_CMD_LOG : undefined;
+  if (typeof process !== "undefined" && process.env) delete process.env.HYPERION_CMD_LOG;
   const MAX_STREAM_BYTES = 512 * 1024;
   const HEAD_BYTES = 128 * 1024;
   const TAIL_BYTES = MAX_STREAM_BYTES - HEAD_BYTES;
@@ -293,9 +385,10 @@ func generateRunCmdHelperJS() string {
     }
 
     const cp = await import("node:child_process");
-    const spawnEnv = options.env && typeof options.env === "object"
-      ? Object.assign({}, process.env, options.env)
-      : process.env;
+    const spawnEnv = Object.assign({}, process.env, options.env && typeof options.env === "object" ? options.env : {});
+    // Never expose the host-side command log to child commands: it is trace
+    // metadata, and letting a script append forged entries would corrupt it.
+    delete spawnEnv.HYPERION_CMD_LOG;
 
     return await new Promise((resolve) => {
       const startMs = Date.now();
@@ -325,6 +418,20 @@ func generateRunCmdHelperJS() string {
         const sections = [header];
         if (stdout !== "") sections.push(stdout.replace(/\n$/, ""));
         if (stderr !== "") sections.push("[stderr]\n" + stderr.replace(/\n$/, ""));
+        // Structured side-channel: the host appends HYPERION_CMD_LOG to the child env and
+        // parses one JSON line per runCmd, so inner exit codes survive stdout truncation and
+        // can never be forged by a script that cats an old .out.txt marker. Best-effort only.
+        // The path was captured and removed from process.env at preload time.
+        if (typeof cmdLogPath === "string" && cmdLogPath !== "") {
+          try {
+            const fs = require("node:fs");
+            fs.appendFileSync(cmdLogPath, JSON.stringify({
+              exit_code: exitCode,
+              timed_out: timedOut,
+              duration_ms: durationMs,
+            }) + "\n", "utf8");
+          } catch {}
+        }
         resolve({
           exitCode,
           timedOut,
@@ -509,7 +616,7 @@ func generateEditFileHelperJS() string {
     }
 
     const dir = path.dirname(filePath);
-    const stagingPath = path.join(dir, ".hydrion-edit-" + crypto.randomBytes(6).toString("hex") + ".tmp");
+    const stagingPath = path.join(dir, ".hyperion-edit-" + crypto.randomBytes(6).toString("hex") + ".tmp");
 
     try {
       await fs.writeFile(stagingPath, after, "utf8");

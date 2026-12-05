@@ -9,8 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 // StreamingBehavior defines how SubmitPrompt behaves when a turn is already active.
@@ -39,7 +39,7 @@ type PromptSubmission struct {
 
 // TurnDoneOutcome carries the terminal result and error of an asynchronous turn started by SubmitPrompt.
 type TurnDoneOutcome struct {
-	Result hydrion.TurnResult
+	Result hyperion.TurnResult
 	Err    error
 }
 
@@ -59,9 +59,11 @@ type SessionState struct {
 	Provider        string              `json:"provider"`
 	Model           string              `json:"model"`
 	RequestModel    string              `json:"request_model"`
-	ReasoningEffort string              `json:"reasoning_effort,omitempty"`
-	ReadOnly        bool                `json:"read_only"`
-	Busy            bool                `json:"busy"`
+	ReasoningEffort string                  `json:"reasoning_effort,omitempty"`
+	ReadOnly        bool                    `json:"read_only"`
+	SafetyMode      hyperion.SafetyMode     `json:"safety_mode,omitempty"`
+	SandboxRuntime  hyperion.SandboxRuntime `json:"sandbox_runtime,omitempty"`
+	Busy            bool                    `json:"busy"`
 	Closed          bool                `json:"closed"`
 	ActiveTurnID    string              `json:"active_turn_id,omitempty"`
 	Turns           int                 `json:"turns"`
@@ -69,22 +71,32 @@ type SessionState struct {
 	Messages        int                 `json:"messages"`
 	PendingSteering int                 `json:"pending_steering"`
 	PendingFollowUp int                 `json:"pending_follow_up"`
-	Sandbox         hydrion.SandboxSpec `json:"sandbox"`
+	Sandbox         hyperion.SandboxSpec `json:"sandbox"`
 	HostCapCount    int                 `json:"host_cap_count"`
 	TotalUsage      model.Usage         `json:"total_usage"`
 }
 
 type sessionSubEntry struct {
 	id uint64
-	fn func(hydrion.Event)
+	fn func(hyperion.Event)
 }
 
-// Session wraps a core *hydrion.Session with managed HostBridge/MCP ownership,
+type sessionSandboxConfig struct {
+	workDir        string
+	bunBin         string
+	osSandbox      hyperion.OSSandboxConfig
+	customSandbox  hyperion.Sandbox
+	sandboxFactory SandboxFactory
+	ownsSandbox    bool
+}
+
+// Session wraps a core *hyperion.Session with managed HostBridge/MCP ownership,
 // model runtime switching, race-free SubmitPrompt, and persistent event subscriptions.
 type Session struct {
-	core    *hydrion.Session
+	core    *hyperion.Session
 	bridge  *ManagedBridge
 	modelRT *ModelRuntime
+	sbCfg   sessionSandboxConfig
 
 	metaMu       sync.RWMutex
 	provider     string
@@ -109,15 +121,17 @@ type Session struct {
 }
 
 func newSession(
-	core *hydrion.Session,
+	core *hyperion.Session,
 	bridge *ManagedBridge,
 	modelRT *ModelRuntime,
 	provider, displayModel, requestModel string,
+	sbCfg sessionSandboxConfig,
 ) *Session {
 	s := &Session{
 		core:         core,
 		bridge:       bridge,
 		modelRT:      modelRT,
+		sbCfg:        sbCfg,
 		provider:     strings.TrimSpace(provider),
 		displayModel: strings.TrimSpace(displayModel),
 		requestModel: strings.TrimSpace(requestModel),
@@ -129,10 +143,16 @@ func newSession(
 }
 
 // Prompt executes a single turn synchronously, streaming live events to onEvent.
-func (s *Session) Prompt(ctx context.Context, text string, onEvent func(hydrion.Event)) (hydrion.TurnResult, error) {
-	sub, err := s.SubmitPrompt(ctx, text, StreamingReject, onEvent)
+func (s *Session) Prompt(ctx context.Context, text string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
+	return s.PromptWithBlocks(ctx, text, nil, onEvent)
+}
+
+// PromptWithBlocks executes a single turn synchronously with optional extra blocks (such as BlockImage),
+// streaming live events to onEvent.
+func (s *Session) PromptWithBlocks(ctx context.Context, text string, extraBlocks []model.Block, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
+	sub, err := s.SubmitPromptWithBlocks(ctx, text, extraBlocks, StreamingReject, onEvent)
 	if err != nil {
-		return hydrion.TurnResult{}, err
+		return hyperion.TurnResult{}, err
 	}
 	out := <-sub.Done
 	return out.Result, out.Err
@@ -141,26 +161,33 @@ func (s *Session) Prompt(ctx context.Context, text string, onEvent func(hydrion.
 // SubmitPrompt atomically reserves the turn slot and cancel handle before returning
 // DispositionStarted (or routes to Steer/FollowUp when already busy), ensuring an immediate
 // Abort() cancels the turn and every started turn emits an authoritative EventTurnEnd.
-func (s *Session) SubmitPrompt(ctx context.Context, text string, behavior StreamingBehavior, onEvent func(hydrion.Event)) (PromptSubmission, error) {
+func (s *Session) SubmitPrompt(ctx context.Context, text string, behavior StreamingBehavior, onEvent func(hyperion.Event)) (PromptSubmission, error) {
+	return s.SubmitPromptWithBlocks(ctx, text, nil, behavior, onEvent)
+}
+
+// SubmitPromptWithBlocks atomically reserves the turn slot and cancel handle with optional
+// extra blocks (such as BlockImage) before returning DispositionStarted, or queues via SteerWithBlocks/FollowUpWithBlocks.
+func (s *Session) SubmitPromptWithBlocks(ctx context.Context, text string, extraBlocks []model.Block, behavior StreamingBehavior, onEvent func(hyperion.Event)) (PromptSubmission, error) {
 	if s == nil || s.core == nil {
-		return PromptSubmission{}, hydrion.ErrSessionClosed
+		return PromptSubmission{}, hyperion.ErrSessionClosed
 	}
 	effectiveBehavior, err := normalizeStreamingBehavior(behavior)
 	if err != nil {
 		return PromptSubmission{}, err
 	}
-	if strings.TrimSpace(text) == "" {
-		return PromptSubmission{}, errors.New("hydrion/sdk: user prompt is empty")
+	clonedBlocks := cloneSDKBlocks(extraBlocks)
+	if strings.TrimSpace(text) == "" && !hasValidSDKImageBlock(clonedBlocks) {
+		return PromptSubmission{}, errors.New("hyperion/sdk: user prompt is empty")
 	}
 
 	s.opMu.Lock()
 	if s.closed || s.closing || s.core.IsClosed() {
 		s.opMu.Unlock()
-		return PromptSubmission{}, hydrion.ErrSessionClosed
+		return PromptSubmission{}, hyperion.ErrSessionClosed
 	}
 	if s.active || s.core.IsBusy() {
 		s.opMu.Unlock()
-		return s.queueWhileBusy(text, effectiveBehavior)
+		return s.queueWhileBusyWithBlocks(text, clonedBlocks, effectiveBehavior)
 	}
 
 	turnNum := s.core.TurnCount() + 1
@@ -181,7 +208,7 @@ func (s *Session) SubmitPrompt(ctx context.Context, text string, behavior Stream
 	s.idleCh = idleCh
 	s.opMu.Unlock()
 
-	go s.runSubmittedTurn(runCtx, cancel, turnNum, turnID, text, onEvent, idleCh, done)
+	go s.runSubmittedTurn(runCtx, cancel, turnNum, turnID, text, clonedBlocks, onEvent, idleCh, done)
 
 	return PromptSubmission{
 		Disposition: DispositionStarted,
@@ -190,22 +217,22 @@ func (s *Session) SubmitPrompt(ctx context.Context, text string, behavior Stream
 	}, nil
 }
 
-func (s *Session) queueWhileBusy(text string, behavior StreamingBehavior) (PromptSubmission, error) {
+func (s *Session) queueWhileBusyWithBlocks(text string, extraBlocks []model.Block, behavior StreamingBehavior) (PromptSubmission, error) {
 	switch behavior {
 	case StreamingReject:
-		return PromptSubmission{}, hydrion.ErrSessionBusy
+		return PromptSubmission{}, hyperion.ErrSessionBusy
 	case StreamingSteer:
-		if err := s.core.Steer(text); err != nil {
+		if err := s.core.SteerWithBlocks(text, extraBlocks); err != nil {
 			return PromptSubmission{}, err
 		}
 		return PromptSubmission{Disposition: DispositionQueued}, nil
 	case StreamingFollowUp:
-		if err := s.core.FollowUp(text); err != nil {
+		if err := s.core.FollowUpWithBlocks(text, extraBlocks); err != nil {
 			return PromptSubmission{}, err
 		}
 		return PromptSubmission{Disposition: DispositionQueued}, nil
 	default:
-		return PromptSubmission{}, fmt.Errorf("hydrion/sdk: unsupported streaming behavior %q", behavior)
+		return PromptSubmission{}, fmt.Errorf("hyperion/sdk: unsupported streaming behavior %q", behavior)
 	}
 }
 
@@ -215,13 +242,14 @@ func (s *Session) runSubmittedTurn(
 	turnNum int,
 	turnID string,
 	text string,
-	onEvent func(hydrion.Event),
+	extraBlocks []model.Block,
+	onEvent func(hyperion.Event),
 	idleCh chan struct{},
 	done chan<- TurnDoneOutcome,
 ) {
 	var sawTurnEnd atomic.Bool
-	wrappedOnEvent := func(ev hydrion.Event) {
-		if ev.Kind == hydrion.EventTurnEnd {
+	wrappedOnEvent := func(ev hyperion.Event) {
+		if ev.Kind == hyperion.EventTurnEnd {
 			sawTurnEnd.Store(true)
 		}
 		if onEvent != nil {
@@ -229,7 +257,7 @@ func (s *Session) runSubmittedTurn(
 		}
 	}
 
-	res, err := s.core.RunTurn(runCtx, text, wrappedOnEvent)
+	res, err := s.core.RunTurnWithBlocks(runCtx, text, extraBlocks, wrappedOnEvent)
 	if !sawTurnEnd.Load() {
 		outcome := classifySDKTurnOutcome(runCtx, err)
 		if res.Turn == 0 {
@@ -242,10 +270,10 @@ func (s *Session) runSubmittedTurn(
 
 		var errText string
 		if err != nil {
-			errText = hydrion.ScrubText(err.Error())
+			errText = hyperion.ScrubText(err.Error())
 		}
-		endEv := hydrion.Event{
-			Kind:       hydrion.EventTurnEnd,
+		endEv := hyperion.Event{
+			Kind:       hyperion.EventTurnEnd,
 			Turn:       res.Turn,
 			TurnID:     res.TurnID,
 			Step:       res.Steps,
@@ -271,18 +299,48 @@ func (s *Session) runSubmittedTurn(
 
 // Steer queues a mid-turn course-correction message delivered before the next model step.
 func (s *Session) Steer(text string) error {
+	return s.SteerWithBlocks(text, nil)
+}
+
+// SteerWithBlocks queues a mid-turn course-correction message with optional extra blocks.
+func (s *Session) SteerWithBlocks(text string, extraBlocks []model.Block) error {
 	if s == nil || s.core == nil || s.IsClosed() {
-		return hydrion.ErrSessionClosed
+		return hyperion.ErrSessionClosed
 	}
-	return s.core.Steer(text)
+	return s.core.SteerWithBlocks(text, extraBlocks)
 }
 
 // FollowUp queues a follow-up prompt executed after the active turn settles.
 func (s *Session) FollowUp(text string) error {
+	return s.FollowUpWithBlocks(text, nil)
+}
+
+// FollowUpWithBlocks queues a follow-up prompt with optional extra blocks executed after the active turn settles.
+func (s *Session) FollowUpWithBlocks(text string, extraBlocks []model.Block) error {
 	if s == nil || s.core == nil || s.IsClosed() {
-		return hydrion.ErrSessionClosed
+		return hyperion.ErrSessionClosed
 	}
-	return s.core.FollowUp(text)
+	return s.core.FollowUpWithBlocks(text, extraBlocks)
+}
+
+func cloneSDKBlocks(blocks []model.Block) []model.Block {
+	if len(blocks) == 0 {
+		return nil
+	}
+	out := make([]model.Block, len(blocks))
+	for i, blk := range blocks {
+		if blk.Input != nil {
+			blk.Input = slices.Clone(blk.Input)
+		}
+		out[i] = blk
+	}
+	return out
+}
+
+func hasValidSDKImageBlock(blocks []model.Block) bool {
+	return slices.ContainsFunc(blocks, func(b model.Block) bool {
+		return b.Kind == model.BlockImage && strings.TrimSpace(b.MediaType) != "" && strings.TrimSpace(b.Data) != ""
+	})
 }
 
 // ClearQueue atomically drains all queued steering and follow-up messages in FIFO order.
@@ -342,14 +400,14 @@ func (s *Session) WaitForIdle(ctx context.Context) error {
 }
 
 // Compact forces an immediate HARD baseline compaction into m[0].
-func (s *Session) Compact(ctx context.Context) (hydrion.CompactionResult, error) {
+func (s *Session) Compact(ctx context.Context) (hyperion.CompactionResult, error) {
 	return s.CompactWithInstructions(ctx, "")
 }
 
 // CompactWithInstructions forces an immediate HARD baseline compaction with optional summarizer instructions.
-func (s *Session) CompactWithInstructions(ctx context.Context, instructions string) (hydrion.CompactionResult, error) {
+func (s *Session) CompactWithInstructions(ctx context.Context, instructions string) (hyperion.CompactionResult, error) {
 	if s == nil || s.core == nil {
-		return hydrion.CompactionResult{}, hydrion.ErrSessionClosed
+		return hyperion.CompactionResult{}, hyperion.ErrSessionClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -358,11 +416,11 @@ func (s *Session) CompactWithInstructions(ctx context.Context, instructions stri
 	s.opMu.Lock()
 	if s.closed || s.closing || s.core.IsClosed() {
 		s.opMu.Unlock()
-		return hydrion.CompactionResult{}, hydrion.ErrSessionClosed
+		return hyperion.CompactionResult{}, hyperion.ErrSessionClosed
 	}
 	if s.active || s.core.IsBusy() {
 		s.opMu.Unlock()
-		return hydrion.CompactionResult{}, hydrion.ErrSessionBusy
+		return hyperion.CompactionResult{}, hyperion.ErrSessionBusy
 	}
 	opCtx, cancel := context.WithCancel(ctx)
 	idleCh := make(chan struct{})
@@ -387,13 +445,13 @@ func (s *Session) SetModel(query string) (ModelSpec, error) {
 // SetModelWithOptions switches the active model with optional provider and reasoning effort overrides.
 func (s *Session) SetModelWithOptions(req SetModelRequest) (ModelSpec, error) {
 	if s == nil || s.core == nil {
-		return ModelSpec{}, hydrion.ErrSessionClosed
+		return ModelSpec{}, hyperion.ErrSessionClosed
 	}
 	if err := s.checkIdleForMutation(); err != nil {
 		return ModelSpec{}, err
 	}
 	if s.modelRT == nil {
-		return ModelSpec{}, errors.New("hydrion/sdk: session has no model runtime configured")
+		return ModelSpec{}, errors.New("hyperion/sdk: session has no model runtime configured")
 	}
 	query := strings.TrimSpace(req.Query)
 	provider := strings.TrimSpace(req.Provider)
@@ -433,7 +491,7 @@ func (s *Session) SetModelWithOptions(req SetModelRequest) (ModelSpec, error) {
 // SetModelClient switches directly to a caller-provided model.Client without using ModelRuntime.
 func (s *Session) SetModelClient(client model.Client, modelName, reasoningEffort string) error {
 	if s == nil || s.core == nil {
-		return hydrion.ErrSessionClosed
+		return hyperion.ErrSessionClosed
 	}
 	if err := s.checkIdleForMutation(); err != nil {
 		return err
@@ -453,7 +511,7 @@ func (s *Session) SetModelClient(client model.Client, modelName, reasoningEffort
 // SetReasoningEffort updates the active reasoning effort level without changing the model client.
 func (s *Session) SetReasoningEffort(level string) error {
 	if s == nil || s.core == nil {
-		return hydrion.ErrSessionClosed
+		return hyperion.ErrSessionClosed
 	}
 	if err := s.checkIdleForMutation(); err != nil {
 		return err
@@ -461,9 +519,9 @@ func (s *Session) SetReasoningEffort(level string) error {
 	return s.core.SetReasoningEffort(level)
 }
 
-// Subscribe registers fn for live hydrion.Event notifications on this session and returns
+// Subscribe registers fn for live hyperion.Event notifications on this session and returns
 // an idempotent unsubscribe function safe to call from inside fn.
-func (s *Session) Subscribe(fn func(hydrion.Event)) func() {
+func (s *Session) Subscribe(fn func(hyperion.Event)) func() {
 	if s == nil || fn == nil {
 		return func() {}
 	}
@@ -486,7 +544,7 @@ func (s *Session) Subscribe(fn func(hydrion.Event)) func() {
 }
 
 // AddTraceObserver registers obs on the underlying TraceWriter and returns an idempotent unsubscribe func.
-func (s *Session) AddTraceObserver(obs hydrion.TraceObserver) func() {
+func (s *Session) AddTraceObserver(obs hyperion.TraceObserver) func() {
 	if s == nil || s.core == nil {
 		return func() {}
 	}
@@ -528,6 +586,8 @@ func (s *Session) State() SessionState {
 		RequestModel:    requestModel,
 		ReasoningEffort: stats.ReasoningEffort,
 		ReadOnly:        s.core.IsReadOnly(),
+		SafetyMode:      s.core.SafetyMode(),
+		SandboxRuntime:  s.core.SandboxRuntime(),
 		Busy:            busy,
 		Closed:          closed,
 		ActiveTurnID:    activeTurnID,
@@ -554,7 +614,7 @@ func (s *Session) IsClosed() bool {
 }
 
 // Messages returns a concurrency-safe deep clone of the active canonical message tail.
-func (s *Session) Messages() []hydrion.SequencedMessage {
+func (s *Session) Messages() []hyperion.SequencedMessage {
 	if s == nil || s.core == nil {
 		return nil
 	}
@@ -562,9 +622,9 @@ func (s *Session) Messages() []hydrion.SequencedMessage {
 }
 
 // PromptSnapshot returns the session's static prompt, tool schemas, runtime helpers, and SDK declarations.
-func (s *Session) PromptSnapshot() hydrion.PromptSnapshot {
+func (s *Session) PromptSnapshot() hyperion.PromptSnapshot {
 	if s == nil || s.core == nil {
-		return hydrion.PromptSnapshot{}
+		return hyperion.PromptSnapshot{}
 	}
 	return s.core.PromptSnapshot()
 }
@@ -577,16 +637,131 @@ func (s *Session) EffectiveSessionEnv() string {
 	return s.core.EffectiveSessionEnv()
 }
 
-// Core returns the underlying *hydrion.Session for advanced low-level integrations.
-func (s *Session) Core() *hydrion.Session {
+// MCPServers returns connected logical MCP servers and their mounted tool names for this session.
+func (s *Session) MCPServers() []hyperion.MCPServerInfo {
+	if s == nil || s.bridge == nil {
+		return nil
+	}
+	return s.bridge.MCPServers()
+}
+
+// SetSafetyMode switches the session's SafetyMode (readonly, request, auto, or turbo) while idle,
+// updating OS sandbox enforcement, HostBridge capability filtering/approval, and recording a mode_change trace event.
+func (s *Session) SetSafetyMode(ctx context.Context, mode hyperion.SafetyMode) error {
+	parsed, err := hyperion.ParseSafetyMode(string(mode))
+	if err != nil {
+		return err
+	}
+	return s.SetSandboxConfig(ctx, parsed, "")
+}
+
+// SetSandboxRuntime switches the session's SandboxRuntime (bun or quickjs) while idle
+// and records a mode_change trace event.
+func (s *Session) SetSandboxRuntime(ctx context.Context, rt hyperion.SandboxRuntime) error {
+	parsed, err := hyperion.ParseSandboxRuntime(string(rt))
+	if err != nil {
+		return err
+	}
+	return s.SetSandboxConfig(ctx, "", parsed)
+}
+
+// SetSandboxConfig atomically updates SafetyMode and/or SandboxRuntime while idle.
+func (s *Session) SetSandboxConfig(ctx context.Context, mode hyperion.SafetyMode, rt hyperion.SandboxRuntime) error {
+	if s == nil || s.core == nil {
+		return hyperion.ErrSessionClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.checkIdleForMutation(); err != nil {
+		return err
+	}
+
+	prevMode := s.core.SafetyMode()
+	if prevMode == "" {
+		if s.core.IsReadOnly() {
+			prevMode = hyperion.SafetyModeReadOnly
+		} else {
+			prevMode = hyperion.SafetyModeAuto
+		}
+	}
+	prevRuntime := s.core.SandboxRuntime()
+	if prevRuntime == "" {
+		prevRuntime = hyperion.SandboxRuntimeBun
+	}
+
+	nextMode := mode
+	if nextMode == "" {
+		nextMode = prevMode
+	} else {
+		parsed, err := hyperion.ParseSafetyMode(string(nextMode))
+		if err != nil {
+			return err
+		}
+		nextMode = parsed
+	}
+	nextRuntime := rt
+	if nextRuntime == "" {
+		nextRuntime = prevRuntime
+	} else {
+		parsed, err := hyperion.ParseSandboxRuntime(string(nextRuntime))
+		if err != nil {
+			return err
+		}
+		nextRuntime = parsed
+	}
+
+	var nextBridge *hyperion.HostBridge
+	if s.bridge != nil {
+		var err error
+		nextBridge, err = s.bridge.ApplySafetyMode(nextMode)
+		if err != nil {
+			return err
+		}
+	}
+
+	buildOpts := Options{
+		BunBin:         s.sbCfg.bunBin,
+		Sandbox:        s.sbCfg.customSandbox,
+		SandboxFactory: s.sbCfg.sandboxFactory,
+	}
+	// When explicitly switching runtime (e.g. bun -> quickjs), bypass a single-instance customSandbox if not set.
+	nextSB, ownsNew, err := resolveSessionSandbox(buildOpts, nextMode, nextRuntime, s.sbCfg.workDir, s.sbCfg.osSandbox, nextBridge)
+	if err != nil {
+		if s.bridge != nil {
+			_, _ = s.bridge.ApplySafetyMode(prevMode)
+		}
+		return err
+	}
+
+	oldSB, err := s.core.ApplySandboxTransition(nextMode, nextRuntime, nextSB, nextBridge, "")
+	if err != nil {
+		if ownsNew && nextSB != nil {
+			_ = nextSB.Close(ctx)
+		}
+		if s.bridge != nil {
+			_, _ = s.bridge.ApplySafetyMode(prevMode)
+		}
+		return err
+	}
+
+	if oldSB != nil && s.sbCfg.ownsSandbox {
+		_ = oldSB.Close(ctx)
+	}
+	s.sbCfg.ownsSandbox = ownsNew
+	return nil
+}
+
+// Core returns the underlying *hyperion.Session for advanced low-level integrations.
+func (s *Session) Core() *hyperion.Session {
 	if s == nil {
 		return nil
 	}
 	return s.core
 }
 
-// Close idempotently releases the core hydrion.Session, HostBridge, and MCPClients in LIFO order.
-// Returns hydrion.ErrSessionBusy if a turn or compaction is currently running.
+// Close idempotently releases the core hyperion.Session, HostBridge, and MCPClients in LIFO order.
+// Returns hyperion.ErrSessionBusy if a turn or compaction is currently running.
 func (s *Session) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
@@ -603,7 +778,7 @@ func (s *Session) Close(ctx context.Context) error {
 	}
 	if s.active || s.closing || (s.core != nil && s.core.IsBusy()) {
 		s.opMu.Unlock()
-		return hydrion.ErrSessionBusy
+		return hyperion.ErrSessionBusy
 	}
 	s.closing = true
 	s.opMu.Unlock()
@@ -636,10 +811,10 @@ func (s *Session) checkIdleForMutation() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if s.closed || s.closing || s.core.IsClosed() {
-		return hydrion.ErrSessionClosed
+		return hyperion.ErrSessionClosed
 	}
 	if s.active || s.core.IsBusy() {
-		return hydrion.ErrSessionBusy
+		return hyperion.ErrSessionBusy
 	}
 	return nil
 }
@@ -660,7 +835,7 @@ func (s *Session) finishActiveOp(cancel context.CancelFunc, idleCh chan struct{}
 	close(idleCh)
 }
 
-func (s *Session) dispatchEvent(ev hydrion.Event) {
+func (s *Session) dispatchEvent(ev hyperion.Event) {
 	s.subMu.RLock()
 	subs := slices.Clone(s.subs)
 	s.subMu.RUnlock()
@@ -678,16 +853,16 @@ func normalizeStreamingBehavior(b StreamingBehavior) (StreamingBehavior, error) 
 	case StreamingFollowUp:
 		return StreamingFollowUp, nil
 	default:
-		return "", fmt.Errorf("hydrion/sdk: unsupported streaming behavior %q", b)
+		return "", fmt.Errorf("hyperion/sdk: unsupported streaming behavior %q", b)
 	}
 }
 
-func classifySDKTurnOutcome(ctx context.Context, err error) hydrion.TurnOutcome {
+func classifySDKTurnOutcome(ctx context.Context, err error) hyperion.TurnOutcome {
 	if err == nil {
-		return hydrion.TurnCompleted
+		return hyperion.TurnCompleted
 	}
 	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
-		return hydrion.TurnCanceled
+		return hyperion.TurnCanceled
 	}
-	return hydrion.TurnFailed
+	return hyperion.TurnFailed
 }

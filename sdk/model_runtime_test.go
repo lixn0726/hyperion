@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func emptyEnvLookup(string) string { return "" }

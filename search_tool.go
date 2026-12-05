@@ -1,7 +1,7 @@
 // search_tool.go implements the built-in search_history retrieval tool:
 //   - Visibility filter strictly excludes TierP1 compartments and active Live Tail messages (seq > CoveredThroughSeq).
 //   - BM25 + phrase ranker, adaptive snippet budget, cross-source deduplication, confined ref read-through, and trace index cache.
-package hydrion
+package hyperion
 
 import (
 	"bytes"
@@ -15,8 +15,8 @@ import (
 	"strings"
 	"sync"
 
-	"hydrion/internal/scrub"
-	"hydrion/model"
+	"hyperion/internal/scrub"
+	"hyperion/model"
 )
 
 const (
@@ -25,7 +25,7 @@ const (
 	maxHistoryHitLimit            = 20
 	maxHistorySnippetBytes        = 800
 	maxHistorySnippetBytesCompact = 1600
-	maxStepOutputSearchBytes      = 256 * 1024
+	maxStepOutputSearchBytes      = 1024 * 1024
 	snippetContextLines           = 2
 	bm25K1                        = 1.2
 	bm25B                         = 0.75
@@ -37,15 +37,18 @@ const (
 // SearchHistoryToolDef returns the static schema definition for the session history search tool.
 func SearchHistoryToolDef() model.ToolDef {
 	props := map[string]any{
-		"query":      map[string]any{"type": "string", "description": "Keywords, symbol name, or phrase to locate in compacted session history."},
-		"limit":      map[string]any{"type": "integer", "description": "Maximum number of ranked matches to return (1-20; default 5). Limits <= 3 raise per-hit snippet budget to 1,600 bytes.", "minimum": 1, "maximum": maxHistoryHitLimit, "default": defaultHistoryHitLimit},
-		"ref":        map[string]any{"type": "string", "description": "Optional archived ref from an earlier search_history hit (e.g. 'steps/018_foo.out.txt', 'steps/018_foo.out.txt:L199-L220', or 'C1') to read a specific line range."},
-		"start_line": map[string]any{"type": "integer", "description": "Optional 1-based start line when inspecting a specific ref.", "minimum": 1},
-		"end_line":   map[string]any{"type": "integer", "description": "Optional 1-based inclusive end line when inspecting a specific ref.", "minimum": 1},
+		"query":                   map[string]any{"type": "string", "description": "Keywords, symbol name, or phrase to locate in compacted session history."},
+		"limit":                   map[string]any{"type": "integer", "description": "Maximum number of ranked matches to return (1-20; default 5). Limits <= 3 raise per-hit snippet budget to 1,600 bytes.", "minimum": 1, "maximum": maxHistoryHitLimit, "default": defaultHistoryHitLimit},
+		"ref":                     map[string]any{"type": "string", "description": "Optional archived ref (e.g. 'steps/018_foo.out.txt', 'C1', 'C1:raw', 'index', or 'seq:14') to inspect."},
+		"start_line":              map[string]any{"type": "integer", "description": "Optional 1-based start line when inspecting a specific ref.", "minimum": 1},
+		"end_line":                map[string]any{"type": "integer", "description": "Optional 1-based inclusive end line when inspecting a specific ref.", "minimum": 1},
+		"session_scope":           map[string]any{"type": "string", "enum": []string{"current", "workspace"}, "default": "current", "description": "Search only this session or all persisted sessions in this workspace."},
+		"session_id":              map[string]any{"type": "string", "description": "Exact or unique prefix session ID within this workspace for query or ref inspection."},
+		"list_workspace_sessions": map[string]any{"type": "boolean", "description": "List recent persisted sessions in this workspace with summary metadata."},
 	}
 	return model.ToolDef{
 		Name:        searchHistoryToolName,
-		Description: "Search compacted session history segments, archived earlier messages, and saved step outputs (steps/*.out.txt), or pass ref (with optional start_line/end_line) to inspect numbered lines from an archived compartment or hidden step output. Automatically excludes items already visible in the active conversation tail.",
+		Description: "Search compacted session history, archived messages, saved step outputs, or persisted sessions in this workspace. Pass ref (with optional start_line/end_line) to inspect archived compartments, verbatim sequence ranges, or step outputs. Automatically excludes current-session items already visible in the active conversation tail.",
 		Parameters: map[string]any{
 			"type":                 "object",
 			"properties":           props,
@@ -55,20 +58,26 @@ func SearchHistoryToolDef() model.ToolDef {
 }
 
 type searchHistoryArgs struct {
-	Query     string `json:"query,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
-	Ref       string `json:"ref,omitempty"`
-	StartLine int    `json:"start_line,omitempty"`
-	EndLine   int    `json:"end_line,omitempty"`
+	Intent                string `json:"intent,omitempty"`
+	Query                 string `json:"query,omitempty"`
+	Limit                 int    `json:"limit,omitempty"`
+	Ref                   string `json:"ref,omitempty"`
+	StartLine             int    `json:"start_line,omitempty"`
+	EndLine               int    `json:"end_line,omitempty"`
+	SessionScope          string `json:"session_scope,omitempty"`
+	SessionID             string `json:"session_id,omitempty"`
+	ListWorkspaceSessions bool   `json:"list_workspace_sessions,omitempty"`
 }
 
 // HistorySearchSourceKind classifies where a retrieved session history hit originated.
 type HistorySearchSourceKind string
 
 const (
-	SearchSourceCompartment     HistorySearchSourceKind = "compartment"
-	SearchSourceArchivedMessage HistorySearchSourceKind = "archived_message"
-	SearchSourceStepOutput      HistorySearchSourceKind = "step_output"
+	SearchSourceCompartment      HistorySearchSourceKind = "compartment"
+	SearchSourceArchivedMessage  HistorySearchSourceKind = "archived_message"
+	SearchSourceStepOutput       HistorySearchSourceKind = "step_output"
+	SearchSourceTraceEvent       HistorySearchSourceKind = "trace_event"
+	SearchSourceWorkspaceSession HistorySearchSourceKind = "workspace_session"
 )
 
 // HistorySearchHit represents one ranked, scrubbed snippet retrieved from non-visible session history.
@@ -81,23 +90,30 @@ type HistorySearchHit struct {
 
 // HistorySearchInput supplies query or ref parameters, visibility cutoffs, and session storage locations.
 type HistorySearchInput struct {
-	Query             string
-	Limit             int
-	Ref               string
-	StartLine         int
-	EndLine           int
-	Compartments      []Compartment
-	ActiveM0Tiers     map[int]DecayTier  // Compartment.ID -> rendered DecayTier in m[0]; m[1] segments are TierP1
-	CoveredThroughSeq int                // Highest sequence ID folded into m[0]/m[1]
-	ArchivedMessages  []SequencedMessage // Used when TraceFile == "" (in-memory sessions)
-	TraceFile         string             // Path to session trace.jsonl
-	TraceDir          string             // Session trace dir containing steps/*.out.txt
-	HiddenStepFiles   map[string]bool    // Relative step output paths that are compacted, frozen, or truncated
-	TraceCache        *TraceSearchCache  // Optional concurrency-safe cached trace.jsonl archive index
+	Query                 string
+	Limit                 int
+	Ref                   string
+	StartLine             int
+	EndLine               int
+	Compartments          []Compartment
+	ActiveM0Tiers         map[int]DecayTier  // Compartment.ID -> rendered DecayTier in m[0]; m[1] segments are TierP1
+	CoveredThroughSeq     int                // Highest sequence ID folded into m[0]/m[1]
+	ArchivedMessages      []SequencedMessage // Used when TraceFile == "" (in-memory sessions)
+	TraceFile             string             // Path to session trace.jsonl
+	TraceDir              string             // Session trace dir containing steps/*.out.txt
+	HiddenStepFiles       map[string]bool    // Relative step output paths that are compacted, frozen, or truncated
+	TraceCache            *TraceSearchCache  // Optional concurrency-safe cached trace.jsonl archive index
+	SessionScope          string
+	TargetSessionID       string
+	ListWorkspaceSessions bool
+	WorkspaceTraceRoot    string
+	WorkspaceDir          string
+	CurrentSessionID      string
 }
 
 type searchCandidate struct {
 	source, ref, stepRelOut, body string
+	sessionID                     string
 	scoreBoost                    float64
 	termFreq                      map[string]int
 	docLen                        int
@@ -150,6 +166,17 @@ func (c *TraceSearchCache) Stats() (hits, scans int64) {
 // SearchSessionHistory searches non-visible compartments, archived messages, and hidden step outputs,
 // or reads a confined line span when input.Ref is specified.
 func SearchSessionHistory(input HistorySearchInput) ([]HistorySearchHit, error) {
+	workspaceRef := strings.HasPrefix(strings.ToLower(strings.TrimSpace(input.Ref)), "session:")
+	if input.ListWorkspaceSessions || strings.TrimSpace(input.TargetSessionID) != "" || strings.EqualFold(strings.TrimSpace(input.SessionScope), "workspace") || workspaceRef || hasWorkspaceSessionRef(input.Ref) {
+		return searchWorkspaceHistory(input)
+	}
+	if err := validateSessionScope(input.SessionScope); err != nil {
+		return nil, err
+	}
+	return searchCurrentSessionHistory(input)
+}
+
+func searchCurrentSessionHistory(input HistorySearchInput) ([]HistorySearchHit, error) {
 	if strings.TrimSpace(input.Ref) != "" {
 		return inspectArchivedRef(input)
 	}
@@ -373,6 +400,9 @@ func rankSearchCandidates(candidates []searchCandidate, queryTerms []string, low
 		ref := cand.ref
 		if HistorySearchSourceKind(cand.source) == SearchSourceStepOutput {
 			ref = fmt.Sprintf("%s:L%d-L%d", cand.stepRelOut, startLine, endLine)
+		}
+		if cand.sessionID != "" {
+			ref = prefixWorkspaceRef(cand.sessionID, ref)
 		}
 		scrubbedSnippet, _ := truncateUTF8(scrub.ScrubText(snippet), snippetBudget)
 		rawHits = append(rawHits, HistorySearchHit{

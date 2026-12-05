@@ -1,12 +1,12 @@
 // scrub.go exports secret-redaction and child-environment sanitization helpers
-// backed by internal/scrub so external packages (such as hydrion/sdk and hydrion/rpc)
-// share the exact same scrubbing registry without creating an import cycle with hydrion/model.
-package hydrion
+// backed by internal/scrub so external packages (such as hyperion/sdk and hyperion/rpc)
+// share the exact same scrubbing registry without creating an import cycle with hyperion/model.
+package hyperion
 
 import (
 	"regexp"
 
-	"hydrion/internal/scrub"
+	"hyperion/internal/scrub"
 )
 
 // RegisterScrubPattern registers an additional secret-redaction pattern applied by

@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 type blockingModel struct {
@@ -107,10 +107,10 @@ func (e *kernelTestExtension) ExecuteTool(ctx context.Context, call model.Block)
 
 func TestScrubExports(t *testing.T) {
 	RegisterScrubPattern(nil, "[IGNORED]")
-	RegisterScrubPattern(regexp.MustCompile(`hydrion_custom_secret_[0-9a-zA-Z]{6,}`), "[CUSTOM_REDACTED]")
+	RegisterScrubPattern(regexp.MustCompile(`hyperion_custom_secret_[0-9a-zA-Z]{6,}`), "[CUSTOM_REDACTED]")
 
-	got := ScrubText("auth=Bearer secret_token_123 key=sk-ant-abcdef123456 custom=hydrion_custom_secret_xyz987")
-	for _, leaked := range []string{"secret_token_123", "sk-ant-abcdef123456", "hydrion_custom_secret_xyz987"} {
+	got := ScrubText("auth=Bearer secret_token_123 key=sk-ant-abcdef123456 custom=hyperion_custom_secret_xyz987")
+	for _, leaked := range []string{"secret_token_123", "sk-ant-abcdef123456", "hyperion_custom_secret_xyz987"} {
 		if strings.Contains(got, leaked) {
 			t.Fatalf("ScrubText leaked %q in %q", leaked, got)
 		}
@@ -127,10 +127,10 @@ func TestScrubExports(t *testing.T) {
 			"AWS_SECRET_ACCESS_KEY=aws-secret",
 			"MY_CUSTOM_TOKEN=tok-123",
 		},
-		[]string{"PATH=/custom/bin", "HYDRION_BRIDGE_ADDR=http://127.0.0.1:9999"},
+		[]string{"PATH=/custom/bin", "HYPERION_BRIDGE_ADDR=http://127.0.0.1:9999"},
 	)
 	joined := strings.Join(env, "\n")
-	if !strings.Contains(joined, "PATH=/custom/bin") || !strings.Contains(joined, "HOME=/tmp/home") || !strings.Contains(joined, "HYDRION_BRIDGE_ADDR=http://127.0.0.1:9999") {
+	if !strings.Contains(joined, "PATH=/custom/bin") || !strings.Contains(joined, "HOME=/tmp/home") || !strings.Contains(joined, "HYPERION_BRIDGE_ADDR=http://127.0.0.1:9999") {
 		t.Fatalf("ScrubChildEnv missing expected entries: %v", env)
 	}
 	for _, denied := range []string{"OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "MY_CUSTOM_TOKEN"} {
@@ -467,11 +467,12 @@ func TestTurnAndToolLifecycleEvents(t *testing.T) {
 		Intent: "Run probe with secret",
 		Code:   `console.log("token=` + secretToken + `");`,
 	})
-	editPayload, _ := json.Marshal(editFileArgs{
-		Path:  "target.txt",
-		Edits: []FileTextEdit{{OldText: "hello world", NewText: "hello hydrion"}},
+	editPayload, _ := json.Marshal(map[string]any{
+		"intent": "Edit target file",
+		"path":   "target.txt",
+		"edits":  []FileTextEdit{{OldText: "hello world", NewText: "hello hyperion"}},
 	})
-	searchPayload, _ := json.Marshal(searchHistoryArgs{Query: "hello"})
+	searchPayload, _ := json.Marshal(searchHistoryArgs{Intent: "Search history", Query: "hello"})
 
 	sb := &fakeSandbox{
 		spec: SandboxSpec{Name: "fake-sb", Language: "typescript", Filesystem: FilesystemWorkspaceRW},
@@ -498,7 +499,7 @@ func TestTurnAndToolLifecycleEvents(t *testing.T) {
 							{Kind: model.BlockToolCall, ID: "call_run", Name: runCodeToolName, Input: runCodePayload},
 							{Kind: model.BlockToolCall, ID: "call_edit", Name: editFileToolName, Input: editPayload},
 							{Kind: model.BlockToolCall, ID: "call_search", Name: searchHistoryToolName, Input: searchPayload},
-							{Kind: model.BlockToolCall, ID: "call_ext", Name: "custom_tool", Input: json.RawMessage(`{"secret":"` + secretToken + `"}`)},
+							{Kind: model.BlockToolCall, ID: "call_ext", Name: "custom_tool", Input: json.RawMessage(`{"intent":"Run custom tool","secret":"` + secretToken + `"}`)},
 							{Kind: model.BlockToolCall, ID: "call_short", Name: "custom_tool", Input: json.RawMessage(`{"mode":"cached"}`)},
 							{Kind: model.BlockToolCall, ID: "call_hook_err", Name: "custom_tool", Input: json.RawMessage(`{invalid-json ` + secretToken)},
 						},
@@ -1273,7 +1274,7 @@ func TestForkTraceComprehensive(t *testing.T) {
 				},
 			},
 		}
-		replayRes, err := ReplayTrace(ctx, replaySB, traceRoot, "fork-turn1", 0)
+		replayRes, err := ReplayTraceWithOptions(ctx, replaySB, traceRoot, "fork-turn1", 0, ReplayOptions{AllowWrites: true})
 		if err != nil || len(replayRes) != 1 || replayRes[0].Stdout != "replayed-1\n" {
 			t.Fatalf("ReplayTrace fork-turn1 failed: res=%+v err=%v", replayRes, err)
 		}
@@ -1468,9 +1469,10 @@ func TestMaxStepsOutcomeAndHostCallToolCallID(t *testing.T) {
 	}
 	defer func() { _ = bridge.Close(ctx) }()
 
-	editPayload, _ := json.Marshal(editFileArgs{
-		Path:  "doc.txt",
-		Edits: []FileTextEdit{{OldText: "old line", NewText: "new line"}},
+	editPayload, _ := json.Marshal(map[string]any{
+		"intent": "Edit document",
+		"path":   "doc.txt",
+		"edits":  []FileTextEdit{{OldText: "old line", NewText: "new line"}},
 	})
 	cm := &fakeModel{
 		provider: "openai",

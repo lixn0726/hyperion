@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"fmt"
@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func TestSelectCompartmentTierNewestAlwaysP1(t *testing.T) {

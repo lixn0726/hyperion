@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func TestEditFileRuntimeHelperInRealBunSandbox(t *testing.T) {

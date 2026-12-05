@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"cmp"
@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 // DecayTier selects which resolution of an immutable Compartment renders into m[0].

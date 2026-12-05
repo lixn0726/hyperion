@@ -1,6 +1,6 @@
 // search_snippet.go implements adaptive snippet budgeting, cross-source snippet deduplication,
 // confined ref + start_line/end_line inspection, and O(L) sliding-window snippet extraction.
-package hydrion
+package hyperion
 
 import (
 	"cmp"
@@ -13,7 +13,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"hydrion/internal/scrub"
+	"hyperion/internal/scrub"
 )
 
 const (
@@ -125,10 +125,47 @@ func inspectArchivedRef(input HistorySearchInput) ([]HistorySearchHit, error) {
 	if err != nil {
 		return nil, err
 	}
+	if strings.EqualFold(targetRef, "index") {
+		return inspectCompartmentIndex(input, startLine, endLine)
+	}
+	if startSeq, endSeq, around, ok := parseSeqRef(targetRef); ok {
+		return inspectSeqRange(input, startSeq, endSeq, around, startLine, endLine)
+	}
+	if compID, ok := parseRawCompartmentRef(targetRef); ok {
+		for _, comp := range input.Compartments {
+			if comp.ID == compID {
+				return inspectSeqRange(input, comp.StartSeq, comp.EndSeq, false, startLine, endLine)
+			}
+		}
+		return nil, fmt.Errorf("compartment C%d not found in archived history", compID)
+	}
 	if compID, ok := parseCompartmentRefID(targetRef); ok {
 		return inspectCompartmentRef(input, compID, startLine, endLine)
 	}
 	return inspectHiddenStepRef(input, targetRef, startLine, endLine)
+}
+
+func parseRawCompartmentRef(ref string) (int, bool) {
+	name, suffix, found := strings.Cut(strings.TrimSpace(ref), ":")
+	if !found || !strings.EqualFold(strings.TrimSpace(suffix), "raw") {
+		return 0, false
+	}
+	return parseCompartmentRefID(name)
+}
+
+func inspectCompartmentIndex(input HistorySearchInput, startLine, endLine int) ([]HistorySearchHit, error) {
+	var lines []string
+	for _, comp := range input.Compartments {
+		if comp.ID < 1 {
+			continue
+		}
+		tier := input.ActiveM0Tiers[comp.ID]
+		if tier == 0 {
+			tier = TierP1
+		}
+		lines = append(lines, fmt.Sprintf("C%d · seq %d..%d · tier P%d · %s", comp.ID, comp.StartSeq, comp.EndSeq, tier, scrub.ScrubText(singleLine(comp.P4))))
+	}
+	return formatNumberedRefSpan("index", "index", SearchSourceCompartment, strings.Join(lines, "\n"), startLine, endLine)
 }
 
 func splitRefLineSuffix(rawRef string) (string, int, int) {

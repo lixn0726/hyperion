@@ -131,7 +131,7 @@ func TestScrubChildEnvAllowlistDenylistAndExtraOverride(t *testing.T) {
 		"PATH=/usr/local/bin:/usr/bin",
 	}
 	extra := []string{
-		"HYDRION_BRIDGE_ADDR=http://127.0.0.1:9999/rpc",
+		"HYPERION_BRIDGE_ADDR=http://127.0.0.1:9999/rpc",
 		"HOME=/tmp/sandbox-home",
 	}
 
@@ -141,7 +141,7 @@ func TestScrubChildEnvAllowlistDenylistAndExtraOverride(t *testing.T) {
 		"HOME=/tmp/sandbox-home",
 		"XDG_CONFIG_HOME=/Users/tester/.config",
 		"LC_ALL=en_US.UTF-8",
-		"HYDRION_BRIDGE_ADDR=http://127.0.0.1:9999/rpc",
+		"HYPERION_BRIDGE_ADDR=http://127.0.0.1:9999/rpc",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("ScrubChildEnv len = %d (%v), want %d (%v)", len(got), got, len(want), want)

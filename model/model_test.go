@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -219,10 +220,11 @@ func assertAnthropicCacheBreakpoints(t *testing.T, body map[string]any) {
 	if !ok || len(tools) != 2 {
 		t.Fatalf("expected 2 tools, got %v", body["tools"])
 	}
-	if _, has := tools[0].(map[string]any)["cache_control"]; has {
-		t.Fatal("first tool should not have cache_control")
+	for i := range tools {
+		if _, has := tools[i].(map[string]any)["cache_control"]; has {
+			t.Fatalf("tools[%d] should not have cache_control when a system breakpoint already covers it", i)
+		}
 	}
-	assertHasEphemeralCache(t, tools[1], "tools[1]")
 
 	msgs, ok := body["messages"].([]any)
 	if !ok || len(msgs) != 1 {
@@ -1058,7 +1060,7 @@ func TestUsagePromptTokens(t *testing.T) {
 }
 
 func TestAnthropicExplicitCacheBreakpointsAndCap(t *testing.T) {
-	t.Run("pinned_m0_merged_with_m1_plus_tail_yields_four_breakpoints", func(t *testing.T) {
+	t.Run("pinned_two_block_m0_plus_tail_yields_four_breakpoints", func(t *testing.T) {
 		req := Request{
 			Model:  "claude-sonnet-4-5",
 			System: "You are concise.",
@@ -1068,12 +1070,11 @@ func TestAnthropicExplicitCacheBreakpointsAndCap(t *testing.T) {
 			},
 			Messages: []Message{
 				{
-					Role:   RoleUser,
-					Blocks: []Block{{Kind: BlockText, Text: "<session_env>cwd: /repo</session_env>", CacheBreakpoint: true}},
-				},
-				{
-					Role:   RoleUser,
-					Blocks: []Block{{Kind: BlockText, Text: "inspect repository"}},
+					Role: RoleUser,
+					Blocks: []Block{
+						{Kind: BlockText, Text: "<session_env>cwd: /repo</session_env>", CacheBreakpoint: true},
+						{Kind: BlockText, Text: "<context_checkpoint>folded history</context_checkpoint>", CacheBreakpoint: true},
+					},
 				},
 				{
 					Role:   RoleAssistant,
@@ -1095,24 +1096,23 @@ func TestAnthropicExplicitCacheBreakpointsAndCap(t *testing.T) {
 		assertHasEphemeralCache(t, sysList[0], "system[0]")
 
 		tools := body["tools"].([]any)
-		if _, has := tools[0].(map[string]any)["cache_control"]; has {
-			t.Fatal("tools[0] should not have cache_control")
+		for i := range tools {
+			if _, has := tools[i].(map[string]any)["cache_control"]; has {
+				t.Fatalf("tools[%d] should not have cache_control when a system breakpoint already covers it", i)
+			}
 		}
-		assertHasEphemeralCache(t, tools[1], "tools[1]")
 
 		msgs := body["messages"].([]any)
 		if len(msgs) != 3 {
-			t.Fatalf("expected 3 merged alternating messages, got %d: %s", len(msgs), raw)
+			t.Fatalf("expected 3 alternating messages, got %d: %s", len(msgs), raw)
 		}
 
 		firstContent := msgs[0].(map[string]any)["content"].([]any)
 		if len(firstContent) != 2 {
-			t.Fatalf("expected m[0] and m[1] merged into messages[0].content, got %d blocks", len(firstContent))
+			t.Fatalf("expected two m[0] blocks in messages[0].content, got %d blocks", len(firstContent))
 		}
-		assertHasEphemeralCache(t, firstContent[0], "messages[0].content[0] (m[0])")
-		if _, has := firstContent[1].(map[string]any)["cache_control"]; has {
-			t.Fatal("messages[0].content[1] (m[1]) should not have cache_control")
-		}
+		assertHasEphemeralCache(t, firstContent[0], "messages[0].content[0] (session_env)")
+		assertHasEphemeralCache(t, firstContent[1], "messages[0].content[1] (context_checkpoint)")
 
 		secondContent := msgs[1].(map[string]any)["content"].([]any)
 		if _, has := secondContent[0].(map[string]any)["cache_control"]; has {
@@ -1146,15 +1146,14 @@ func TestAnthropicExplicitCacheBreakpointsAndCap(t *testing.T) {
 		}
 
 		msgsWithPrefix := bodyWithPrefix["messages"].([]any)
-		if _, has := msgsWithPrefix[0].(map[string]any)["content"].([]any)[0].(map[string]any)["cache_control"]; has {
-			t.Fatal("messages[0] should have cache_control cleared (latest-first keeps the longer prefix)")
-		}
-		for idx := 1; idx <= 2; idx++ {
+		// system breakpoint (1) + two latest explicit message pins + rolling tail = 4.
+		for idx := 0; idx <= 1; idx++ {
 			midBlock := msgsWithPrefix[idx].(map[string]any)["content"].([]any)[0].(map[string]any)
 			if _, has := midBlock["cache_control"]; has {
 				t.Fatalf("messages[%d] should have cache_control cleared due to 4-breakpoint cap", idx)
 			}
 		}
+		assertHasEphemeralCache(t, msgsWithPrefix[2].(map[string]any)["content"].([]any)[0], "messages[2] (latest explicit)")
 		assertHasEphemeralCache(t, msgsWithPrefix[3].(map[string]any)["content"].([]any)[0], "messages[3] (latest explicit)")
 		assertHasEphemeralCache(t, msgsWithPrefix[4].(map[string]any)["content"].([]any)[0], "messages[4] (rolling tail)")
 
@@ -1184,8 +1183,8 @@ func TestAnthropicExplicitCacheBreakpointsAndCap(t *testing.T) {
 				{Role: RoleUser, Blocks: []Block{{Kind: BlockText, Text: "only block", CacheBreakpoint: true}}},
 			},
 		})
-		if count := countCacheControlMarkers(body); count != 3 {
-			t.Fatalf("expected 3 cache_control markers (system, tool, single message block), got %d in %s", count, raw)
+		if count := countCacheControlMarkers(body); count != 2 {
+			t.Fatalf("expected 2 cache_control markers (system + single message block), got %d in %s", count, raw)
 		}
 	})
 }
@@ -1381,4 +1380,47 @@ func TestImageBlockSerialization(t *testing.T) {
 			t.Fatalf("expected image-only responses item without empty input_text, got %v", c1)
 		}
 	})
+}
+
+func TestToolSchemaIntentIsSerializedFirst(t *testing.T) {
+	schema := map[string]any{
+		"required":             []any{"intent", "code"},
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties": map[string]any{
+			"code":   map[string]any{"type": "string"},
+			"intent": map[string]any{"type": "string"},
+		},
+	}
+	tool := ToolDef{Name: "run_code", Description: "run code", Parameters: schema}
+	assertIntentBefore := func(t *testing.T, raw []byte, key string) {
+		t.Helper()
+		needle := `"properties":{"intent":`
+		if !bytes.Contains(raw, []byte(needle)) {
+			t.Fatalf("%s schema did not place intent first: %s", key, raw)
+		}
+	}
+
+	raw, err := json.Marshal(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIntentBefore(t, raw, "tool")
+
+	for name, raw := range map[string][]byte{
+		"anthropic": mustMarshal(t, buildAnthropicRequest(Request{Tools: []ToolDef{tool}})),
+		"openai":    mustMarshal(t, buildOpenAIRequest(Request{Tools: []ToolDef{tool}})),
+		"responses": mustMarshal(t, buildOpenAIResponsesRequest(Request{Tools: []ToolDef{tool}})),
+	} {
+		assertIntentBefore(t, raw, name)
+	}
+}
+
+func mustMarshal(t *testing.T, value any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }

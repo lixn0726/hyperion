@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"bufio"
@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 const (
@@ -51,36 +51,38 @@ type LLMCallSnapshot struct {
 // InspectedEvent is a unified, timeline-ordered view of one event in trace.jsonl,
 // enriched with referenced step scripts, outputs, and LLM request payloads.
 type InspectedEvent struct {
-	Type            string             `json:"type"`
-	TS              string             `json:"ts"`
-	Seq             int                `json:"seq,omitempty"`
-	Turn            int                `json:"turn,omitempty"`
-	Step            int                `json:"step,omitempty"`
-	Model           string             `json:"model,omitempty"`
-	ReasoningEffort string             `json:"reasoning_effort,omitempty"`
-	Text            string             `json:"text,omitempty"`
-	WireText        string             `json:"wire_text,omitempty"`
-	Message         *model.Message     `json:"message,omitempty"`
-	Intent          string             `json:"intent,omitempty"`
-	Script          string             `json:"script,omitempty"`
-	ScriptContent   string             `json:"script_content,omitempty"`
-	OutFile         string             `json:"out_file,omitempty"`
-	OutputContent   string             `json:"output_content,omitempty"`
-	ExitCode        int                `json:"exit_code,omitempty"`
-	DurationMS      int64              `json:"duration_ms,omitempty"`
-	TimedOut        bool               `json:"timed_out,omitempty"`
-	Truncated       bool               `json:"truncated,omitempty"`
-	ChangedFiles    []string           `json:"changed_files,omitempty"`
-	Blocks          []model.Block      `json:"blocks,omitempty"`
-	Usage           *model.Usage       `json:"usage,omitempty"`
-	StopReason      string             `json:"stop_reason,omitempty"`
-	Error           string             `json:"error,omitempty"`
-	HostCall        *HostCallRecord    `json:"host_call,omitempty"`
-	FileEdit        *FileEditRecord    `json:"file_edit,omitempty"`
-	LLMCall         *LLMCallSnapshot   `json:"llm_call,omitempty"`
-	Compaction      *CompactionRecord  `json:"compaction,omitempty"`
-	Compartment     *Compartment       `json:"compartment,omitempty"`
-	ModelChange     *ModelChangeRecord `json:"model_change,omitempty"`
+	Type                string             `json:"type"`
+	TS                  string             `json:"ts"`
+	Seq                 int                `json:"seq,omitempty"`
+	Turn                int                `json:"turn,omitempty"`
+	Step                int                `json:"step,omitempty"`
+	Model               string             `json:"model,omitempty"`
+	ReasoningEffort     string             `json:"reasoning_effort,omitempty"`
+	Text                string             `json:"text,omitempty"`
+	WireText            string             `json:"wire_text,omitempty"`
+	Message             *model.Message     `json:"message,omitempty"`
+	Intent              string             `json:"intent,omitempty"`
+	Script              string             `json:"script,omitempty"`
+	ScriptContent       string             `json:"script_content,omitempty"`
+	OutFile             string             `json:"out_file,omitempty"`
+	OutputContent       string             `json:"output_content,omitempty"`
+	ExitCode            int                `json:"exit_code,omitempty"`
+	InnerExitCode       *int               `json:"inner_exit_code,omitempty"`
+	InnerExitCodeSource string             `json:"inner_exit_code_source,omitempty"`
+	DurationMS          int64              `json:"duration_ms,omitempty"`
+	TimedOut            bool               `json:"timed_out,omitempty"`
+	Truncated           bool               `json:"truncated,omitempty"`
+	ChangedFiles        []string           `json:"changed_files,omitempty"`
+	Blocks              []model.Block      `json:"blocks,omitempty"`
+	Usage               *model.Usage       `json:"usage,omitempty"`
+	StopReason          string             `json:"stop_reason,omitempty"`
+	Error               string             `json:"error,omitempty"`
+	HostCall            *HostCallRecord    `json:"host_call,omitempty"`
+	FileEdit            *FileEditRecord    `json:"file_edit,omitempty"`
+	LLMCall             *LLMCallSnapshot   `json:"llm_call,omitempty"`
+	Compaction          *CompactionRecord  `json:"compaction,omitempty"`
+	Compartment         *Compartment       `json:"compartment,omitempty"`
+	ModelChange         *ModelChangeRecord `json:"model_change,omitempty"`
 }
 
 // SessionInspection aggregates all persisted trace artifacts for one session.
@@ -371,20 +373,22 @@ func applyInspectCodeStep(dir string, raw []byte, out *SessionInspection) error 
 		return err
 	}
 	out.Events = append(out.Events, InspectedEvent{
-		Type:          ev.Type,
-		TS:            ev.TS,
-		Turn:          ev.Turn,
-		Step:          ev.Step,
-		Intent:        ev.Intent,
-		Script:        ev.Script,
-		ScriptContent: readTraceArtifact(dir, ev.Script),
-		OutFile:       ev.OutFile,
-		OutputContent: readTraceArtifact(dir, ev.OutFile),
-		ExitCode:      ev.ExitCode,
-		DurationMS:    ev.DurationMS,
-		TimedOut:      ev.TimedOut,
-		Truncated:     ev.Truncated,
-		ChangedFiles:  ev.ChangedFiles,
+		Type:                ev.Type,
+		TS:                  ev.TS,
+		Turn:                ev.Turn,
+		Step:                ev.Step,
+		Intent:              ev.Intent,
+		Script:              ev.Script,
+		ScriptContent:       readTraceArtifact(dir, ev.Script),
+		OutFile:             ev.OutFile,
+		OutputContent:       readTraceArtifact(dir, ev.OutFile),
+		ExitCode:            ev.ExitCode,
+		InnerExitCode:       ev.InnerExitCode,
+		InnerExitCodeSource: ev.InnerExitCodeSource,
+		DurationMS:          ev.DurationMS,
+		TimedOut:            ev.TimedOut,
+		Truncated:           ev.Truncated,
+		ChangedFiles:        ev.ChangedFiles,
 	})
 	return nil
 }

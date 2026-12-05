@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"cmp"
@@ -15,14 +15,17 @@ import (
 	"sync"
 	"time"
 
-	"hydrion/model"
+	"hyperion/internal/scrub"
+	"hyperion/model"
 )
 
 const (
-	summaryFileName       = "summary.json"
-	maxBucketStemBytes    = 160
-	truncatedBucketPrefix = 140
-	maxCachedTraceSeeds   = 16
+	summaryFileName        = "summary.json"
+	maxSummaryTouchedFiles = 32
+	maxSummaryStepIntents  = 16
+	maxBucketStemBytes     = 160
+	truncatedBucketPrefix  = 140
+	maxCachedTraceSeeds    = 16
 )
 
 // SessionSummary captures metadata and cumulative usage for a persisted trace session.
@@ -35,6 +38,10 @@ type SessionSummary struct {
 	Turns           int         `json:"turns"`
 	Steps           int         `json:"steps"`
 	FirstPrompt     string      `json:"first_prompt"`
+	GitHead         string      `json:"git_head,omitempty"`
+	LastPrompt      string      `json:"last_prompt,omitempty"`
+	TouchedFiles    []string    `json:"touched_files,omitempty"`
+	StepIntents     []string    `json:"step_intents,omitempty"`
 	TotalUsage      model.Usage `json:"total_usage"`
 	UpdatedAt       time.Time   `json:"updated_at"`
 }
@@ -83,13 +90,16 @@ type persistedSessionSummary struct {
 }
 
 type traceWriterSeed struct {
-	lastSeq     int
-	meta        SessionMeta
-	firstPrompt string
-	turns       int
-	steps       int
-	totalUsage  model.Usage
-	updatedAt   time.Time
+	lastSeq      int
+	meta         SessionMeta
+	firstPrompt  string
+	lastPrompt   string
+	touchedFiles []string
+	stepIntents  []string
+	turns        int
+	steps        int
+	totalUsage   model.Usage
+	updatedAt    time.Time
 }
 
 type traceSeedCacheEntry struct {
@@ -108,6 +118,7 @@ var (
 func seedFromLoadedTrace(loaded *LoadedTrace, firstPrompt string) traceWriterSeed {
 	return traceWriterSeed{
 		lastSeq: loaded.LastSeq, meta: loaded.Meta, firstPrompt: firstPrompt,
+		lastPrompt: loaded.LastPrompt, touchedFiles: slices.Clone(loaded.TouchedFiles), stepIntents: slices.Clone(loaded.StepIntents),
 		turns: loaded.Turns, steps: loaded.Steps, totalUsage: loaded.TotalUsage, updatedAt: loaded.UpdatedAt,
 	}
 }
@@ -278,6 +289,8 @@ func (w *TraceWriter) writeSessionSummaryLocked() error {
 			Provider: w.meta.Provider, Model: w.meta.Model,
 			WorkDir: w.meta.WorkDir, Turns: w.turns, Steps: w.steps,
 			FirstPrompt: w.firstPrompt, TotalUsage: w.totalUsage, UpdatedAt: updatedAt,
+			GitHead: scrub.ScrubText(w.meta.GitHead), LastPrompt: scrub.ScrubText(w.lastPrompt),
+			TouchedFiles: scrubbedMetadataList(w.touchedFiles, maxSummaryTouchedFiles), StepIntents: scrubbedMetadataList(w.stepIntents, maxSummaryStepIntents),
 		},
 		TraceSize: fileStat.Size(),
 	}
@@ -293,11 +306,19 @@ func (w *TraceWriter) writeSessionSummaryLocked() error {
 }
 
 func readSessionSummary(rootDir, sessionID string) (SessionSummary, bool) {
-	dir, _, tracePath, err := validateTraceSession(rootDir, sessionID)
+	dir, _, _, err := validateTraceSession(rootDir, sessionID)
 	if err != nil {
 		return SessionSummary{}, false
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, summaryFileName))
+	tracePath, err := resolveConfinedRegularFile(dir, "trace.jsonl")
+	if err != nil {
+		return SessionSummary{}, false
+	}
+	summaryPath, err := resolveConfinedRegularFile(dir, summaryFileName)
+	if err != nil {
+		return SessionSummary{}, false
+	}
+	raw, err := os.ReadFile(summaryPath)
 	if err != nil {
 		return SessionSummary{}, false
 	}
@@ -309,12 +330,19 @@ func readSessionSummary(rootDir, sessionID string) (SessionSummary, bool) {
 	if err != nil || !traceStat.Mode().IsRegular() || traceStat.Size() <= 0 || parsed.TraceSize != traceStat.Size() {
 		return SessionSummary{}, false
 	}
-	parsed.SessionID = firstNonEmpty(parsed.SessionID, sessionID)
+	if parsed.SessionID != "" && parsed.SessionID != sessionID {
+		return SessionSummary{}, false
+	}
+	parsed.SessionID = sessionID
 	return parsed.SessionSummary, true
 }
 
 func loadSessionSummary(rootDir, sessionID string) (SessionSummary, bool) {
-	_, _, tracePath, err := validateTraceSession(rootDir, sessionID)
+	dir, _, _, err := validateTraceSession(rootDir, sessionID)
+	if err != nil {
+		return SessionSummary{}, false
+	}
+	tracePath, err := resolveConfinedRegularFile(dir, "trace.jsonl")
 	if err != nil {
 		return SessionSummary{}, false
 	}
@@ -333,8 +361,59 @@ func loadSessionSummary(rootDir, sessionID string) (SessionSummary, bool) {
 		SessionID: loaded.Meta.SessionID, ParentSessionID: loaded.Meta.ParentSessionID,
 		Provider: loaded.Meta.Provider, Model: loaded.Meta.Model,
 		WorkDir: loaded.Meta.WorkDir, Turns: loaded.Turns, Steps: loaded.Steps,
-		FirstPrompt: firstPrompt, TotalUsage: loaded.TotalUsage, UpdatedAt: loaded.UpdatedAt,
+		FirstPrompt: scrub.ScrubText(firstPrompt), TotalUsage: loaded.TotalUsage, UpdatedAt: loaded.UpdatedAt,
+		GitHead: scrub.ScrubText(loaded.Meta.GitHead), LastPrompt: scrub.ScrubText(loaded.LastPrompt),
+		TouchedFiles: scrubbedMetadataList(loaded.TouchedFiles, maxSummaryTouchedFiles), StepIntents: scrubbedMetadataList(loaded.StepIntents, maxSummaryStepIntents),
 	}, true
+}
+
+func resolveConfinedRegularFile(dirRoot, fileName string) (string, error) {
+	realRoot, err := filepath.EvalSymlinks(dirRoot)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(realRoot, fileName)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		if err == nil {
+			err = errors.New("not a regular file")
+		}
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || !isStrictlyWithinDir(realRoot, resolved) {
+		if err == nil {
+			err = errors.New("file escapes session directory")
+		}
+		return "", err
+	}
+	return filepath.Clean(resolved), nil
+}
+
+func scrubbedMetadataList(values []string, limit int) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	clean := make([]string, 0, min(len(values), limit))
+	for _, value := range values {
+		value = scrub.ScrubText(strings.TrimSpace(value))
+		if value == "" || slices.Contains(clean, value) {
+			continue
+		}
+		clean = append(clean, value)
+		if len(clean) == limit {
+			break
+		}
+	}
+	return clean
+}
+
+func appendUniqueMetadata(values []string, value string, limit int) []string {
+	value = scrub.ScrubText(strings.TrimSpace(value))
+	if value == "" || slices.Contains(values, value) || len(values) >= limit {
+		return values
+	}
+	return append(values, value)
 }
 
 // DiscoverTraces scans baseRoot for both workspace-bucketed ("--<cwd>--") and

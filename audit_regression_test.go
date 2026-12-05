@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func TestAuditRegression_SessionCloseGuardAndClosedState(t *testing.T) {
@@ -162,11 +162,11 @@ func TestAuditRegression_SearchExcludesRolledBackFailedTurnAndOrphanToolCall(t *
 	// Turn 1 succeeds (seq 1..2).
 	_ = tw.RecordUserMessage(1, "committed alpha decision", "committed alpha decision")
 	_ = tw.RecordAssistantMessage(1, textMessage(model.RoleAssistant, "alpha acknowledged"))
-	_ = tw.RecordTurnSummary(1, 0, model.Usage{}, "end_turn", "")
+	_ = tw.RecordTurnSummary(1, 0, model.Usage{}, "end_turn", "completed", "")
 
 	// Turn 2 fails before assistant reply (seq 3 rolled back by turn_summary error).
 	_ = tw.RecordUserMessage(2, "abortedphantomprompttoken", "abortedphantomprompttoken")
-	_ = tw.RecordTurnSummary(2, 0, model.Usage{}, "", "502 upstream reset")
+	_ = tw.RecordTurnSummary(2, 0, model.Usage{}, "", "failed", "502 upstream reset")
 
 	// Turn 3 succeeds (seq 4..5), then crashes mid-turn on an unpaired tool_call at EOF (seq 6).
 	_ = tw.RecordUserMessage(3, "committed beta decision", "committed beta decision")

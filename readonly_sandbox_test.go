@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 type readOnlyProbeExtension struct{}
@@ -108,7 +108,7 @@ try {
 }
 
 const child = Bun.spawnSync(["/bin/sh", "-c", "echo pwn > child_created.txt"]);
-const outsideScratch = path.join(os.tmpdir(), "hydrion-ro-outside-" + process.pid + ".txt");
+const outsideScratch = path.join(os.tmpdir(), "hyperion-ro-outside-" + process.pid + ".txt");
 await fs.writeFile(outsideScratch, "scratch-ok");
 await fs.unlink(outsideScratch);
 
@@ -163,7 +163,7 @@ console.log(JSON.stringify({
 		if err := os.WriteFile(guardedPath, []byte("package service\n"), 0o644); err != nil {
 			t.Fatalf("write service.go: %v", err)
 		}
-		inWorkspaceTraceRoot := filepath.Join(workDir, ".hydrion-traces")
+		inWorkspaceTraceRoot := filepath.Join(workDir, ".hyperion-traces")
 
 		sb, err := NewLocalBunSandboxWithOptions(LocalBunOptions{ReadOnly: true})
 		if err != nil {

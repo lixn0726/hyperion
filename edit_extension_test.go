@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"bytes"
@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func TestApplyAtomicFileEdits_MultiHunkDiffLiteralsAndPermissions(t *testing.T) {
@@ -1122,7 +1122,7 @@ func assertNoLeftoverStagingFiles(t *testing.T, dirPath string) {
 		t.Fatalf("readdir %s: %v", dirPath, err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".hydrion-edit-") {
+		if strings.HasPrefix(entry.Name(), ".hyperion-edit-") {
 			t.Fatalf("leftover staging file %q in %s", entry.Name(), dirPath)
 		}
 	}
@@ -1131,8 +1131,9 @@ func assertNoLeftoverStagingFiles(t *testing.T, dirPath string) {
 func mustMarshalEditInput(t *testing.T, relPath string, edits []FileTextEdit) json.RawMessage {
 	t.Helper()
 	raw, err := json.Marshal(map[string]any{
-		"path":  relPath,
-		"edits": edits,
+		"intent": "Edit file",
+		"path":   relPath,
+		"edits":  edits,
 	})
 	if err != nil {
 		t.Fatalf("marshal edit_file input: %v", err)

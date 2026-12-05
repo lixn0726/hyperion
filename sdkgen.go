@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"encoding/json"
@@ -55,15 +55,33 @@ func sortedChildKeys(n *capNode) []string {
 
 // GenerateSDKDecls builds TypeScript ambient declarations for the global host object
 // from the provided capabilities. It returns "" when caps is empty.
+//
+// Non-MCP capabilities (e.g. workspace.*, explicit capabilities) render full TS signatures;
+// MCP capabilities render a compact lazy catalog paired with host.mcp.describe(...) so large
+// MCP toolsets do not bloat the static system prompt.
 func GenerateSDKDecls(caps []Capability) string {
 	if len(caps) == 0 {
 		return ""
 	}
-	root := buildCapTree(caps)
+
+	nonMCP := make([]Capability, 0, len(caps))
+	var mcpCaps []Capability
+	for _, c := range caps {
+		if isMCPCapability(c) {
+			mcpCaps = append(mcpCaps, c)
+		} else {
+			nonMCP = append(nonMCP, c)
+		}
+	}
+
+	root := buildCapTree(nonMCP)
 
 	var b strings.Builder
 	b.WriteString("declare const host: {\n")
 	writeTSNode(&b, root, 1)
+	if len(mcpCaps) > 0 {
+		b.WriteString(formatLazyMCPDecls(mcpCaps, "  "))
+	}
 	b.WriteString("  call(capability: string, args?: Record<string, unknown>): Promise<unknown>;\n")
 	b.WriteString("};")
 	return b.String()
@@ -273,13 +291,13 @@ func GenerateHostPreloadJS(caps []Capability) string {
 
 	var b strings.Builder
 	b.WriteString("(() => {\n")
-	b.WriteString("  const addr = process.env.HYDRION_BRIDGE_ADDR ?? \"\";\n")
-	b.WriteString("  const token = process.env.HYDRION_BRIDGE_AUTH ?? \"\";\n")
-	b.WriteString("  delete process.env.HYDRION_BRIDGE_ADDR;\n")
-	b.WriteString("  delete process.env.HYDRION_BRIDGE_AUTH;\n")
+	b.WriteString("  const addr = process.env.HYPERION_BRIDGE_ADDR ?? \"\";\n")
+	b.WriteString("  const token = process.env.HYPERION_BRIDGE_AUTH ?? \"\";\n")
+	b.WriteString("  delete process.env.HYPERION_BRIDGE_ADDR;\n")
+	b.WriteString("  delete process.env.HYPERION_BRIDGE_AUTH;\n")
 	b.WriteString("  if (typeof Bun !== \"undefined\" && Bun.env) {\n")
-	b.WriteString("    delete Bun.env.HYDRION_BRIDGE_ADDR;\n")
-	b.WriteString("    delete Bun.env.HYDRION_BRIDGE_AUTH;\n")
+	b.WriteString("    delete Bun.env.HYPERION_BRIDGE_ADDR;\n")
+	b.WriteString("    delete Bun.env.HYPERION_BRIDGE_AUTH;\n")
 	b.WriteString("  }\n\n")
 	b.WriteString("  async function invokeHost(capability, args = {}) {\n")
 	b.WriteString("    const res = await fetch(addr, {\n")
@@ -322,6 +340,10 @@ func writeJSNode(b *strings.Builder, node *capNode, depth int) {
 		}
 		if len(child.children) > 0 {
 			fmt.Fprintf(b, "%s%s: {\n", indent, prop)
+			if depth == 2 && key == "mcp" && child.children["describe"] == nil {
+				childIndent := strings.Repeat("  ", depth+1)
+				fmt.Fprintf(b, "%sdescribe: (query) => invokeHost(%q, typeof query === \"string\" ? { query } : (query ?? {})),\n", childIndent, mcpDescribeCapabilityName)
+			}
 			writeJSNode(b, child, depth+1)
 			fmt.Fprintf(b, "%s},\n", indent)
 		}

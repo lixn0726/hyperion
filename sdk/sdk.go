@@ -9,8 +9,8 @@ import (
 	"slices"
 	"strings"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 // CreateSessionResult bundles a newly opened Session with its backing Services,
@@ -45,7 +45,7 @@ func CreateSession(ctx context.Context, opts ...Option) (*CreateSessionResult, e
 // rolling back any MCP clients, HostBridge, or owned Sandbox if construction fails halfway.
 func CreateSessionFromServices(ctx context.Context, svc *Services, opts ...Option) (*CreateSessionResult, error) {
 	if svc == nil {
-		return nil, errors.New("hydrion/sdk: services must not be nil")
+		return nil, errors.New("hyperion/sdk: services must not be nil")
 	}
 	o := applyOptions(opts)
 	return createSessionWithOptions(ctx, svc, o, true, nil)
@@ -65,7 +65,7 @@ func createSessionWithOptions(
 		return nil, err
 	}
 	if svc == nil {
-		return nil, errors.New("hydrion/sdk: services must not be nil")
+		return nil, errors.New("hyperion/sdk: services must not be nil")
 	}
 
 	diags := slices.Clone(svc.Diagnostics)
@@ -75,7 +75,6 @@ func createSessionWithOptions(
 		return nil, err
 	}
 
-	readOnly := resolveBoolSetting(o.ReadOnly, o.readOnlySet, svc.Settings.ReadOnly)
 	dumpLLMRequests := resolveBoolSetting(o.DumpLLMRequests, o.dumpLLMRequestsSet, svc.Settings.DumpLLMRequests)
 	workspaceCaps := resolveBoolSetting(o.WorkspaceCaps, o.workspaceCapsSet, svc.Settings.WorkspaceCaps)
 	maxSteps := cmp.Or(o.MaxSteps, svc.Settings.MaxSteps)
@@ -93,6 +92,20 @@ func createSessionWithOptions(
 	}
 	if target.Mode == SessionModeResume && !o.WorkDirExplicit && strings.TrimSpace(target.WorkDir) != "" {
 		workDir = target.WorkDir
+	}
+
+	safetyMode, err := resolveSessionSafetyMode(o, svc.Settings, target)
+	if err != nil {
+		return nil, err
+	}
+	readOnly := safetyMode == hyperion.SafetyModeReadOnly
+	sandboxRuntime, err := resolveSessionSandboxRuntime(o, svc.Settings, target)
+	if err != nil {
+		return nil, err
+	}
+	osSandboxCfg, err := resolveOSSandboxConfig(o, svc.Settings)
+	if err != nil {
+		return nil, err
 	}
 
 	var modelHint string
@@ -122,7 +135,7 @@ func createSessionWithOptions(
 
 	var (
 		managedBridge *ManagedBridge
-		sb            hydrion.Sandbox
+		sb            hyperion.Sandbox
 		ownsSandbox   bool
 		committed     bool
 	)
@@ -143,6 +156,7 @@ func createSessionWithOptions(
 		WorkDir:                 workDir,
 		WorkspaceCaps:           workspaceCaps,
 		ReadOnly:                readOnly,
+		SafetyMode:              safetyMode,
 		RequireApprovalForEdits: o.RequireApprovalForEdits,
 		Approver:                o.Approver,
 		Capabilities:            o.Capabilities,
@@ -152,46 +166,62 @@ func createSessionWithOptions(
 	if err != nil {
 		return nil, err
 	}
+	diags = append(diags, managedBridge.Diagnostics...)
+	if directTools := managedBridge.DirectLLMTools(); len(directTools) > 0 {
+		extName := nextUniqueExtensionName(extensions, "mcp.direct")
+		extensions = append(extensions, NewToolExtension(extName, directTools...))
+	}
 
-	sb, ownsSandbox, err = resolveSessionSandbox(o, readOnly)
+	sb, ownsSandbox, err = resolveSessionSandbox(o, safetyMode, sandboxRuntime, workDir, osSandboxCfg, managedBridge.HostBridge())
 	if err != nil {
 		return nil, err
 	}
 
-	var onClose []hydrion.CloseHook
+	var onClose []hyperion.CloseHook
 	if managedBridge != nil && (managedBridge.Bridge != nil || len(managedBridge.MCPClients) > 0) {
 		onClose = append(onClose, managedBridge.Close)
 	}
 
-	cfg := hydrion.Config{
-		Model:                requestModel,
-		WorkDir:              workDir,
-		TraceDir:             target.TraceRoot,
-		MaxSteps:             maxSteps,
-		MaxTokens:            maxTokens,
-		ReasoningEffort:      reasoningEffort,
-		DumpLLMRequests:      dumpLLMRequests,
-		ReadOnly:             readOnly,
-		SynthesizeOnMaxSteps: synthesizeOnMaxSteps,
-		Bridge:               managedBridge.HostBridge(),
-		Context:              contextPolicy,
-		Extensions:           extensions,
-		EventSinks:           o.EventSinks,
-		TraceObservers:       o.TraceObservers,
-		OnClose:              onClose,
+	cfg := hyperion.Config{
+		Model:                      requestModel,
+		WorkDir:                    workDir,
+		TraceDir:                   target.TraceRoot,
+		MaxSteps:                   maxSteps,
+		MaxTokens:                  maxTokens,
+		ReasoningEffort:            reasoningEffort,
+		DumpLLMRequests:            dumpLLMRequests,
+		ReadOnly:                   readOnly,
+		SafetyMode:                 safetyMode,
+		SandboxRuntime:             sandboxRuntime,
+		Approver:                   o.Approver,
+		SynthesizeOnMaxSteps:       synthesizeOnMaxSteps,
+		SystemPromptPrefixOverride: combinedRes.SystemPromptPrefixOverride,
+		Bridge:                     managedBridge.HostBridge(),
+		Context:                    contextPolicy,
+		Extensions:                 extensions,
+		EventSinks:                 o.EventSinks,
+		TraceObservers:             o.TraceObservers,
+		OnClose:                    onClose,
 	}
 
-	var coreSess *hydrion.Session
+	var coreSess *hyperion.Session
 	if target.Mode == SessionModeResume {
-		coreSess, err = hydrion.ResumeSession(client, sb, cfg, target.SessionID)
+		coreSess, err = hyperion.ResumeSession(client, sb, cfg, target.SessionID)
 	} else {
-		coreSess, err = hydrion.NewSession(client, sb, cfg)
+		coreSess, err = hyperion.NewSession(client, sb, cfg)
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	sess := newSession(coreSess, managedBridge, modelRT, provider, displayModel, requestModel)
+	sess := newSession(coreSess, managedBridge, modelRT, provider, displayModel, requestModel, sessionSandboxConfig{
+		workDir:        workDir,
+		bunBin:         o.BunBin,
+		osSandbox:      osSandboxCfg,
+		customSandbox:  o.Sandbox,
+		sandboxFactory: o.SandboxFactory,
+		ownsSandbox:    ownsSandbox,
+	})
 	committed = true
 
 	return &CreateSessionResult{
@@ -234,14 +264,14 @@ func resolveSynthesizeOnMaxSteps(optVal, settingVal *bool) bool {
 	return true
 }
 
-func resolveContextPolicy(o Options, fallback hydrion.ContextPolicy) hydrion.ContextPolicy {
+func resolveContextPolicy(o Options, fallback hyperion.ContextPolicy) hyperion.ContextPolicy {
 	if o.contextPolicySet || hasConfiguredContextPolicy(o.ContextPolicy) {
 		return o.ContextPolicy
 	}
 	return fallback
 }
 
-func hasConfiguredContextPolicy(p hydrion.ContextPolicy) bool {
+func hasConfiguredContextPolicy(p hyperion.ContextPolicy) bool {
 	return p.DisableAutoCompact ||
 		p.ContextWindowTokens != 0 ||
 		p.ProtectedTailTokens != 0 ||
@@ -292,7 +322,7 @@ func resolveSessionTarget(svc *Services, o Options, workDir string, explicitTarg
 		}
 		return sm.Create(workDir, explicitTrace), nil
 	default:
-		return SessionTarget{}, fmt.Errorf("hydrion/sdk: unsupported session mode %q", o.SessionMode)
+		return SessionTarget{}, fmt.Errorf("hyperion/sdk: unsupported session mode %q", o.SessionMode)
 	}
 }
 
@@ -322,7 +352,7 @@ func resolveSessionModel(
 	}
 
 	if modelRT == nil {
-		return nil, nil, "", "", "", "", errors.New("hydrion/sdk: model runtime or explicit model client is required")
+		return nil, nil, "", "", "", "", errors.New("hyperion/sdk: model runtime or explicit model client is required")
 	}
 
 	reqProvider := strings.TrimSpace(o.Provider)
@@ -360,16 +390,20 @@ func combineSessionResources(
 	includeOptionResources bool,
 ) (LoadedResources, []Diagnostic, error) {
 	combined := LoadedResources{
-		SystemPromptSections: slices.Clone(base.SystemPromptSections),
-		SessionEnvSections:   slices.Clone(base.SessionEnvSections),
-		Skills:               slices.Clone(base.Skills),
-		Extensions:           slices.Clone(base.Extensions),
-		MCPServers:           make([]hydrion.MCPServerConfig, len(base.MCPServers)),
+		SystemPromptPrefixOverride: strings.TrimSpace(base.SystemPromptPrefixOverride),
+		SystemPromptSections:       slices.Clone(base.SystemPromptSections),
+		SessionEnvSections:         slices.Clone(base.SessionEnvSections),
+		Skills:                     slices.Clone(base.Skills),
+		Extensions:                 slices.Clone(base.Extensions),
+		MCPServers:                 make([]hyperion.MCPServerConfig, len(base.MCPServers)),
 	}
 	for i, cfg := range base.MCPServers {
 		combined.MCPServers[i] = cloneMCPServerConfig(cfg)
 	}
 
+	if o.DisableMCP {
+		combined.MCPServers = nil
+	}
 	if !includeOptionResources {
 		return combined, nil, nil
 	}
@@ -381,15 +415,24 @@ func combineSessionResources(
 		if err != nil {
 			return LoadedResources{}, nil, fmt.Errorf("load session resources: %w", err)
 		}
+		appendExplicitResources(&extra, o)
+		if !o.DisableMCP {
+			explicitMCPs, explicitErr := loadExplicitMCPConfigs(workDir, o.MCPConfigs, o.MCPConfigFile, o.MCPFlagSpecs)
+			if explicitErr != nil {
+				return LoadedResources{}, nil, fmt.Errorf("load session resources: %w", explicitErr)
+			}
+			extra.MCPServers = append(extra.MCPServers, explicitMCPs...)
+		}
 	} else {
 		extraLoader := &DefaultResourceLoader{
-			AppendSystemPrompt: o.AppendPrompt,
-			AppendSessionEnv:   o.AppendSessionEnv,
-			Skills:             o.Skills,
-			Extensions:         o.Extensions,
-			MCPConfigs:         o.MCPConfigs,
-			MCPConfigFile:      o.MCPConfigFile,
-			MCPFlagSpecs:       o.MCPFlagSpecs,
+			SystemPromptPrefixOverride: o.SystemPromptPrefixOverride,
+			AppendSystemPrompt:         o.AppendPrompt,
+			AppendSessionEnv:           o.AppendSessionEnv,
+			Skills:                     o.Skills,
+			Extensions:                 o.Extensions,
+			MCPConfigs:                 o.MCPConfigs,
+			MCPConfigFile:              o.MCPConfigFile,
+			MCPFlagSpecs:               o.MCPFlagSpecs,
 		}
 		extra, err = extraLoader.Load(ctx, workDir)
 		if err != nil {
@@ -397,18 +440,25 @@ func combineSessionResources(
 		}
 	}
 
+	if override := strings.TrimSpace(extra.SystemPromptPrefixOverride); override != "" {
+		combined.SystemPromptPrefixOverride = override
+	}
 	combined.SystemPromptSections = append(combined.SystemPromptSections, extra.SystemPromptSections...)
 	combined.SessionEnvSections = append(combined.SessionEnvSections, extra.SessionEnvSections...)
 	combined.Skills = append(combined.Skills, extra.Skills...)
 	combined.Extensions = append(combined.Extensions, extra.Extensions...)
-	combined.MCPServers = append(combined.MCPServers, extra.MCPServers...)
+	if o.DisableMCP {
+		combined.MCPServers = nil
+	} else {
+		combined.MCPServers = mergeMCPServerConfigs(combined.MCPServers, extra.MCPServers)
+	}
 	return combined, extra.Diagnostics, nil
 }
 
-func assembleSessionExtensions(workDir string, res LoadedResources) []hydrion.Extension {
-	var exts []hydrion.Extension
+func assembleSessionExtensions(workDir string, res LoadedResources) []hyperion.Extension {
+	var exts []hyperion.Extension
 	resExt := NewResourcesExtension(res)
-	if contributor, ok := resExt.(hydrion.PromptContributor); ok {
+	if contributor, ok := resExt.(hyperion.PromptContributor); ok {
 		if strings.TrimSpace(contributor.SystemPromptSection()) != "" ||
 			strings.TrimSpace(contributor.SessionEnvSection(workDir)) != "" {
 			exts = append(exts, resExt)
@@ -422,7 +472,78 @@ func assembleSessionExtensions(workDir string, res LoadedResources) []hydrion.Ex
 	return exts
 }
 
-func resolveSessionSandbox(o Options, readOnly bool) (hydrion.Sandbox, bool, error) {
+func resolveSessionSafetyMode(o Options, settings Settings, target SessionTarget) (hyperion.SafetyMode, error) {
+	if o.safetyModeSet && strings.TrimSpace(string(o.SafetyMode)) != "" {
+		return hyperion.ParseSafetyMode(string(o.SafetyMode))
+	}
+	if o.readOnlySet {
+		if o.ReadOnly {
+			return hyperion.SafetyModeReadOnly, nil
+		}
+		// Explicit WithReadOnly(false) clears readonly back to default/settings non-readonly mode.
+		if settings.SafetyMode != "" && settings.SafetyMode != hyperion.SafetyModeReadOnly {
+			return hyperion.ParseSafetyMode(string(settings.SafetyMode))
+		}
+		return hyperion.SafetyModeAuto, nil
+	}
+	if o.ReadOnly {
+		return hyperion.SafetyModeReadOnly, nil
+	}
+	if strings.TrimSpace(string(o.SafetyMode)) != "" {
+		return hyperion.ParseSafetyMode(string(o.SafetyMode))
+	}
+	if target.Mode == SessionModeResume && target.ResumeMeta != nil {
+		if target.ResumeMeta.SafetyMode != "" {
+			return hyperion.ParseSafetyMode(string(target.ResumeMeta.SafetyMode))
+		}
+		if strings.TrimSpace(target.ResumeMeta.Sandbox.Filesystem) == hyperion.FilesystemWorkspaceRO {
+			return hyperion.SafetyModeReadOnly, nil
+		}
+	}
+	if settings.SafetyMode != "" {
+		return hyperion.ParseSafetyMode(string(settings.SafetyMode))
+	}
+	if settings.ReadOnly {
+		return hyperion.SafetyModeReadOnly, nil
+	}
+	return hyperion.SafetyModeAuto, nil
+}
+
+func resolveSessionSandboxRuntime(o Options, settings Settings, target SessionTarget) (hyperion.SandboxRuntime, error) {
+	if o.sandboxRuntimeSet && strings.TrimSpace(string(o.SandboxRuntime)) != "" {
+		return hyperion.ParseSandboxRuntime(string(o.SandboxRuntime))
+	}
+	if strings.TrimSpace(string(o.SandboxRuntime)) != "" {
+		return hyperion.ParseSandboxRuntime(string(o.SandboxRuntime))
+	}
+	if target.Mode == SessionModeResume && target.ResumeMeta != nil && target.ResumeMeta.SandboxRuntime != "" {
+		return hyperion.ParseSandboxRuntime(string(target.ResumeMeta.SandboxRuntime))
+	}
+	if settings.SandboxRuntime != "" {
+		return hyperion.ParseSandboxRuntime(string(settings.SandboxRuntime))
+	}
+	return hyperion.SandboxRuntimeBun, nil
+}
+
+func resolveOSSandboxConfig(o Options, settings Settings) (hyperion.OSSandboxConfig, error) {
+	if o.osSandboxSet || !o.OSSandbox.IsZero() {
+		return hyperion.NormalizeOSSandboxConfig(o.OSSandbox)
+	}
+	if settings.OSSandbox != nil {
+		return hyperion.NormalizeOSSandboxConfig(*settings.OSSandbox)
+	}
+	return hyperion.DefaultOSSandboxConfig(), nil
+}
+
+func resolveSessionSandbox(
+	o Options,
+	mode hyperion.SafetyMode,
+	rt hyperion.SandboxRuntime,
+	workDir string,
+	osCfg hyperion.OSSandboxConfig,
+	bridge *hyperion.HostBridge,
+) (hyperion.Sandbox, bool, error) {
+	readOnly := mode == hyperion.SafetyModeReadOnly
 	if o.Sandbox != nil {
 		return o.Sandbox, false, nil
 	}
@@ -432,11 +553,17 @@ func resolveSessionSandbox(o Options, readOnly bool) (hydrion.Sandbox, bool, err
 			return nil, false, err
 		}
 		if sb == nil {
-			return nil, false, errors.New("hydrion/sdk: sandbox factory returned nil sandbox")
+			return nil, false, errors.New("hyperion/sdk: sandbox factory returned nil sandbox")
 		}
 		return sb, true, nil
 	}
-	sb, err := hydrion.NewLocalBunSandboxWithOptions(hydrion.LocalBunOptions{ReadOnly: readOnly})
+	sb, err := hyperion.BuildSandbox(rt, hyperion.SandboxBuildOptions{
+		Mode:      mode,
+		WorkDir:   workDir,
+		BunBin:    o.BunBin,
+		OSSandbox: osCfg,
+		Bridge:    bridge,
+	})
 	if err != nil {
 		return nil, false, err
 	}

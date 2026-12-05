@@ -7,13 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"hydrion"
+	"hyperion"
+	"hyperion/model"
 )
 
 // TestSDKMCPHelperProcess runs a minimal stdio JSON-RPC 2.0 MCP server when spawned
@@ -108,7 +111,7 @@ func serveFakeSDKMCPStdio(r io.Reader, w io.Writer) {
 	}
 }
 
-func helperMCPConfig(name, mode, exitMarker string) hydrion.MCPServerConfig {
+func helperMCPConfig(name, mode, exitMarker string) hyperion.MCPServerConfig {
 	env := map[string]string{
 		"GO_WANT_SDK_MCP_HELPER": "1",
 		"SDK_MCP_LABEL":          name,
@@ -119,7 +122,7 @@ func helperMCPConfig(name, mode, exitMarker string) hydrion.MCPServerConfig {
 	if exitMarker != "" {
 		env["SDK_MCP_EXIT_MARKER"] = exitMarker
 	}
-	return hydrion.MCPServerConfig{
+	return hyperion.MCPServerConfig{
 		Name:    name,
 		Command: os.Args[0],
 		Args:    []string{"-test.run=TestSDKMCPHelperProcess"},
@@ -163,9 +166,9 @@ func TestLoadMCPServerConfigs(t *testing.T) {
 
 func TestCollectCapabilitiesWorkspaceAndReadOnlyFiltering(t *testing.T) {
 	workDir := t.TempDir()
-	explicit := []hydrion.Capability{
-		{Namespace: "ext", Name: "read", Risk: hydrion.RiskReadOnly},
-		{Namespace: "ext", Name: "write", Risk: hydrion.RiskMutating},
+	explicit := []hyperion.Capability{
+		{Namespace: "ext", Name: "read", Risk: hyperion.RiskReadOnly},
+		{Namespace: "ext", Name: "write", Risk: hyperion.RiskMutating},
 		{Namespace: "ext", Name: "default_mutating"}, // empty Risk defaults to mutating
 	}
 
@@ -204,14 +207,14 @@ func TestConnectMCPClientsRollbackAndTimeout(t *testing.T) {
 	t.Run("pre-canceled context returns error immediately", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := ConnectMCPClients(ctx, []hydrion.MCPServerConfig{helperMCPConfig("s1", "", "")}, time.Second); !errors.Is(err, context.Canceled) {
+		if _, err := ConnectMCPClients(ctx, []hyperion.MCPServerConfig{helperMCPConfig("s1", "", "")}, time.Second); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 	})
 
 	t.Run("partial connect failure rolls back earlier MCP server", func(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), "first.exited")
-		configs := []hydrion.MCPServerConfig{
+		configs := []hyperion.MCPServerConfig{
 			helperMCPConfig("first", "", marker),
 			helperMCPConfig("hanging", "hang", ""),
 		}
@@ -260,7 +263,7 @@ func TestAssembleManagedBridgeAndIdempotentLIFOTeardown(t *testing.T) {
 		mb, err := AssembleManagedBridge(ctx, BridgeWiringOptions{
 			WorkDir:                 t.TempDir(),
 			RequireApprovalForEdits: true,
-			Approver: func(_ context.Context, req hydrion.ApprovalRequest) (bool, string) {
+			Approver: func(_ context.Context, req hyperion.ApprovalRequest) (bool, string) {
 				sawCap = req.Capability
 				return false, "blocked by edit policy"
 			},
@@ -273,7 +276,7 @@ func TestAssembleManagedBridgeAndIdempotentLIFOTeardown(t *testing.T) {
 		if mb.Bridge == nil || mb.CapCount != 0 {
 			t.Fatalf("expected non-nil 0-cap HostBridge, got bridge=%v caps=%d", mb.Bridge, mb.CapCount)
 		}
-		_, err = mb.Bridge.RunAuthorizedTool(ctx, 1, 1, "workspace.edit_file", hydrion.RiskMutating, json.RawMessage(`{"path":"a.go"}`), func(context.Context) (any, error) {
+		_, err = mb.Bridge.RunAuthorizedTool(ctx, 1, 1, "workspace.edit_file", hyperion.RiskMutating, json.RawMessage(`{"path":"a.go"}`), func(context.Context) (any, error) {
 			return "ok", nil
 		})
 		if err == nil || !strings.Contains(err.Error(), "blocked by edit policy") || sawCap != "workspace.edit_file" {
@@ -303,7 +306,7 @@ func TestAssembleManagedBridgeAndIdempotentLIFOTeardown(t *testing.T) {
 			WorkDir:       t.TempDir(),
 			ReadOnly:      true,
 			WorkspaceCaps: true,
-			MCPConfigs: []hydrion.MCPServerConfig{
+			MCPConfigs: []hyperion.MCPServerConfig{
 				helperMCPConfig("demo1", "", orderLog),
 				helperMCPConfig("demo2", "", orderLog),
 			},
@@ -348,11 +351,11 @@ func TestAssembleManagedBridgeAndIdempotentLIFOTeardown(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), "rollback.exited")
 		_, err := AssembleManagedBridge(ctx, BridgeWiringOptions{
 			WorkDir: t.TempDir(),
-			Capabilities: []hydrion.Capability{
-				{Namespace: "dup", Name: "op", Risk: hydrion.RiskReadOnly},
-				{Namespace: "dup", Name: "op", Risk: hydrion.RiskReadOnly},
+			Capabilities: []hyperion.Capability{
+				{Namespace: "dup", Name: "op", Risk: hyperion.RiskReadOnly},
+				{Namespace: "dup", Name: "op", Risk: hyperion.RiskReadOnly},
 			},
-			MCPConfigs:        []hydrion.MCPServerConfig{helperMCPConfig("demo", "", marker)},
+			MCPConfigs:        []hyperion.MCPServerConfig{helperMCPConfig("demo", "", marker)},
 			MCPConnectTimeout: 5 * time.Second,
 		})
 		if err == nil || !strings.Contains(err.Error(), "duplicate capability") {
@@ -360,4 +363,310 @@ func TestAssembleManagedBridgeAndIdempotentLIFOTeardown(t *testing.T) {
 		}
 		waitForFile(t, marker, 3*time.Second)
 	})
+
+	t.Run("SkipOnConnectError emits warning diagnostic and MCPServers respects ReadOnly", func(t *testing.T) {
+		badCfg := helperMCPConfig("broken", "hang", "")
+		badCfg.SkipOnConnectError = true
+		goodCfg := helperMCPConfig("demo", "", "")
+
+		mb, err := AssembleManagedBridge(ctx, BridgeWiringOptions{
+			WorkDir:           t.TempDir(),
+			ReadOnly:          true,
+			MCPConfigs:        []hyperion.MCPServerConfig{badCfg, goodCfg},
+			MCPConnectTimeout: 150 * time.Millisecond,
+			Approver:          ApproveAll(),
+		})
+		if err != nil {
+			t.Fatalf("AssembleManagedBridge with SkipOnConnectError failed: %v", err)
+		}
+		defer func() { _ = mb.Close(ctx) }()
+
+		if len(mb.Diagnostics) != 1 || mb.Diagnostics[0].Severity != SeverityWarning || !strings.Contains(mb.Diagnostics[0].Message, "broken") {
+			t.Fatalf("expected 1 warning diagnostic for broken MCP, got %+v", mb.Diagnostics)
+		}
+		servers := mb.MCPServers()
+		if len(servers) != 1 || servers[0].Name != "demo" || len(servers[0].Tools) != 1 || servers[0].Tools[0] != "echo" {
+			t.Fatalf("expected only read-only echo tool in MCPServers(), got %+v", servers)
+		}
+	})
 }
+
+func TestDisableMCPOptionAndSessionMCPServers(t *testing.T) {
+	home := t.TempDir()
+	work := t.TempDir()
+	// Place valid auto-discovered mcp.json in workDir pointing at test helper.
+	mcpJSON := `{
+  "mcpServers": {
+    "demo": {
+      "command": ` + mustJSONQuote(os.Args[0]) + `,
+      "args": ["-test.run=TestSDKMCPHelperProcess"],
+      "env": {"GO_WANT_SDK_MCP_HELPER": "1", "SDK_MCP_LABEL": "demo"}
+    }
+  }
+}`
+	writeSDKTestFile(t, filepath.Join(work, ".hyperion", "mcp.json"), mcpJSON)
+
+	ctx := context.Background()
+	sess, _, err := Open(ctx,
+		WithOptions(Options{DisableEnvDiscovery: true}),
+		WithHomeDir(home),
+		WithWorkDir(work),
+		WithInMemory(),
+		WithModelClient(&scriptedClient{provider: APIOpenAI}),
+		WithSandbox(&recordingSandbox{}),
+	)
+	if err != nil {
+		t.Fatalf("Open with auto-discovered mcp.json failed: %v", err)
+	}
+	defer func() { _ = sess.Close(ctx) }()
+
+	servers := sess.MCPServers()
+	if len(servers) != 1 || servers[0].Name != "demo" || len(servers[0].Tools) != 2 {
+		t.Fatalf("expected Session.MCPServers() demo with 2 tools, got %+v", servers)
+	}
+
+	disabledSess, _, err := Open(ctx,
+		WithOptions(Options{DisableEnvDiscovery: true}),
+		WithHomeDir(home),
+		WithWorkDir(work),
+		WithInMemory(),
+		WithDisableMCP(true),
+		WithModelClient(&scriptedClient{provider: APIOpenAI}),
+		WithSandbox(&recordingSandbox{}),
+	)
+	if err != nil {
+		t.Fatalf("Open with WithDisableMCP(true) failed: %v", err)
+	}
+	defer func() { _ = disabledSess.Close(ctx) }()
+
+	if got := disabledSess.MCPServers(); len(got) != 0 {
+		t.Fatalf("expected 0 MCP servers with WithDisableMCP(true), got %+v", got)
+	}
+}
+
+func mustJSONQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestExposeAsLLMToolsDirectWiringReadOnlyAndClose(t *testing.T) {
+	var seenArgs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id,omitempty"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params,omitempty"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"protocolVersion": "2025-03-26"},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "botbowl_status",
+							"description": "Read-only status",
+							"annotations": map[string]any{"readOnlyHint": true},
+						},
+						{
+							"name":        "botbowl_task",
+							"description": "Mutating structured task",
+							"inputSchema": map[string]any{
+								"type":       "object",
+								"properties": map[string]any{"id": map[string]any{"type": "string"}},
+							},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			var p struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			seenArgs = append(seenArgs, string(p.Arguments))
+			if p.Name == "botbowl_status" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"content": []map[string]any{{"type": "text", "text": "healthy"}},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"structuredContent": map[string]any{"ok": true, "task": "t1"},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	exitMarker := filepath.Join(t.TempDir(), "direct-stdio.exited")
+	stdioDirect := helperMCPConfig("stdio_direct", "", exitMarker)
+	stdioDirect.ExposeAsLLMTools = true
+
+	mb, err := AssembleManagedBridge(ctx, BridgeWiringOptions{
+		WorkDir:                 t.TempDir(),
+		ReadOnly:                true,
+		RequireApprovalForEdits: true,
+		MCPConfigs: []hyperion.MCPServerConfig{
+			{
+				Name:             "botbowl",
+				Transport:        "http",
+				URL:              srv.URL,
+				ExposeAsLLMTools: true,
+			},
+			stdioDirect,
+		},
+		MCPConnectTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("AssembleManagedBridge: %v", err)
+	}
+
+	// ExposeAsLLMTools tools must NOT leak into HostBridge capabilities or MCPServers().
+	if mb.CapCount != 0 || mb.Bridge != nil {
+		t.Fatalf("expected 0 bridge capabilities in ReadOnly mode, got caps=%d bridge=%v", mb.CapCount, mb.Bridge)
+	}
+	if servers := mb.MCPServers(); len(servers) != 0 {
+		t.Fatalf("expected 0 bridge MCPServers for ExposeAsLLMTools, got %+v", servers)
+	}
+
+	direct := mb.DirectLLMTools()
+	// botbowl (2 tools: status + mutating task) + stdioDirect (2 tools: echo + mutate) = 4 tools even in ReadOnly!
+	if len(direct) != 4 {
+		t.Fatalf("expected 4 direct LLM tools even in ReadOnly mode, got %d (%+v)", len(direct), direct)
+	}
+	if direct[0].Name != "botbowl_status" || direct[1].Name != "botbowl_task" {
+		t.Fatalf("expected raw unprefixed tool names, got %q, %q", direct[0].Name, direct[1].Name)
+	}
+	if direct[0].Parameters == nil || direct[0].Parameters["type"] != "object" {
+		t.Fatalf("expected default object schema for nil InputSchema, got %+v", direct[0].Parameters)
+	}
+
+	statusOut, err := direct[0].Execute(ctx, nil)
+	if err != nil || statusOut != "healthy" {
+		t.Fatalf("direct[0].Execute(nil) = (%q, %v), want (healthy, nil)", statusOut, err)
+	}
+	taskOut, err := direct[1].Execute(ctx, json.RawMessage(`{"id":"1"}`))
+	if err != nil || !strings.Contains(taskOut, `"task":"t1"`) {
+		t.Fatalf("direct[1].Execute = (%q, %v)", taskOut, err)
+	}
+	if len(seenArgs) != 2 || seenArgs[0] != "{}" || seenArgs[1] != `{"id":"1"}` {
+		t.Fatalf("unexpected normalized args sent to MCP server: %v", seenArgs)
+	}
+
+	if err := mb.Close(ctx); err != nil {
+		t.Fatalf("mb.Close: %v", err)
+	}
+	waitForFile(t, exitMarker, 3*time.Second)
+
+	// Verify session-level wiring in ReadOnly mode mounts direct tools as LLM tools and omits host.mcp.*.
+	toolClient := &scriptedClient{
+		provider: APIOpenAI,
+		handler: func(_ context.Context, callIdx int, req model.Request, _ func(model.StreamEvent)) (model.Response, error) {
+			if callIdx == 0 {
+				return model.Response{
+					Message: model.Message{
+						Role: model.RoleAssistant,
+						Blocks: []model.Block{{
+							Kind:  model.BlockToolCall,
+							ID:    "call_botbowl_1",
+							Name:  "botbowl_task",
+							Input: json.RawMessage(`{"intent":"Run botbowl task","id":"42"}`),
+						}},
+					},
+					StopReason: "tool_use",
+				}, nil
+			}
+			// Second call must contain the tool result from botbowl_task.
+			var toolText string
+			for _, msg := range req.Messages {
+				for _, blk := range msg.Blocks {
+					if blk.Kind == model.BlockToolResult && blk.ToolUseID == "call_botbowl_1" {
+						toolText = blk.Text
+					}
+				}
+			}
+			return model.Response{
+				Message: model.Message{
+					Role:   model.RoleAssistant,
+					Blocks: []model.Block{{Kind: model.BlockText, Text: "got:" + toolText}},
+				},
+				StopReason: "end_turn",
+			}, nil
+		},
+	}
+	sess, _, err := Open(ctx,
+		WithOptions(Options{DisableLocalDiscovery: true, DisableEnvDiscovery: true}),
+		WithWorkDir(t.TempDir()),
+		WithInMemory(),
+		WithReadOnly(true),
+		WithModelClient(toolClient),
+		WithSandbox(&recordingSandbox{}),
+		WithMCPConfigs(hyperion.MCPServerConfig{
+			Name:             "botbowl",
+			Transport:        "http",
+			URL:              srv.URL,
+			ExposeAsLLMTools: true,
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Open with ExposeAsLLMTools failed: %v", err)
+	}
+	defer func() { _ = sess.Close(ctx) }()
+
+	snap := sess.PromptSnapshot()
+	if strings.Contains(snap.RuntimeDecls, "botbowl") {
+		t.Fatalf("ExposeAsLLMTools leaked into sandbox RuntimeDecls:\n%s", snap.RuntimeDecls)
+	}
+	var names []string
+	for _, td := range snap.Tools {
+		names = append(names, td.Name)
+	}
+	joined := strings.Join(names, ",")
+	if !strings.Contains(joined, "botbowl_status") || !strings.Contains(joined, "botbowl_task") {
+		t.Fatalf("expected botbowl_status and botbowl_task in session LLM tools, got %v", names)
+	}
+	turnRes, err := sess.Prompt(ctx, "run botbowl_task", nil)
+	if err != nil {
+		t.Fatalf("sess.Prompt with direct MCP tool failed: %v", err)
+	}
+	if !strings.Contains(turnRes.Reply, `"task":"t1"`) {
+		t.Fatalf("expected botbowl_task result in reply, got %q", turnRes.Reply)
+	}
+
+	// Verify WithBunBin propagates into resolveSessionSandbox.
+	_, _, err = Open(ctx,
+		WithOptions(Options{DisableLocalDiscovery: true, DisableEnvDiscovery: true}),
+		WithWorkDir(t.TempDir()),
+		WithInMemory(),
+		WithModelClient(&scriptedClient{provider: APIOpenAI}),
+		WithBunBin("/nonexistent/custom-bun-bin-xyz"),
+	)
+	if err == nil || !strings.Contains(err.Error(), "custom-bun-bin-xyz") {
+		t.Fatalf("expected WithBunBin path error from LocalBunSandbox, got %v", err)
+	}
+}
+
+var _ model.Client = (*scriptedClient)(nil)

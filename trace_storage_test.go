@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func testTraceSandboxSpec() SandboxSpec {
@@ -136,7 +136,7 @@ func TestLLMCallNoWriteAmplificationByDefault(t *testing.T) {
 			t.Fatalf("NewSession: %v", err)
 		}
 		wantSystem := sess1.SystemPrompt()
-		wantToolsJSON, err := json.Marshal(BuiltInToolDefs())
+		wantToolsJSON, err := json.Marshal(sess1.activeTools())
 		if err != nil {
 			t.Fatalf("marshal wantTools: %v", err)
 		}

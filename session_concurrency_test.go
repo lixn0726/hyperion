@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 const fakeAnthropicSecret = "sk-ant-api03-secret1234567890abcdef"
@@ -90,7 +90,7 @@ func TestCustomExtensionToolExecutorDispatchAndErrors(t *testing.T) {
 								Kind:  model.BlockToolCall,
 								ID:    "call-lookup-1",
 								Name:  "lookup_ticket",
-								Input: json.RawMessage(`{"ticket_id":"INC-42"}`),
+								Input: json.RawMessage(`{"intent":"Lookup ticket INC-42","ticket_id":"INC-42"}`),
 							}},
 						},
 						StopReason: "tool_use",
@@ -170,7 +170,7 @@ func TestCustomExtensionToolExecutorDispatchAndErrors(t *testing.T) {
 								Kind:  model.BlockToolCall,
 								ID:    "call-no-executor",
 								Name:  "inspect_audit",
-								Input: json.RawMessage(`{}`),
+								Input: json.RawMessage(`{"intent":"Inspect audit"}`),
 							}},
 						},
 						StopReason: "tool_use",
@@ -248,7 +248,7 @@ func TestCustomExtensionToolExecutorDispatchAndErrors(t *testing.T) {
 								Kind:  model.BlockToolCall,
 								ID:    "call-live-err",
 								Name:  "lookup_ticket",
-								Input: json.RawMessage(`{"ticket_id":"INC-500"}`),
+								Input: json.RawMessage(`{"intent":"Lookup ticket INC-500","ticket_id":"INC-500"}`),
 							}},
 						},
 						StopReason: "tool_use",
@@ -281,13 +281,13 @@ func TestCustomExtensionToolExecutorDispatchAndErrors(t *testing.T) {
 									Kind:  model.BlockToolCall,
 									ID:    "call-cancel-1",
 									Name:  "lookup_ticket",
-									Input: json.RawMessage(`{"ticket_id":"INC-1"}`),
+									Input: json.RawMessage(`{"intent":"Lookup ticket INC-1","ticket_id":"INC-1"}`),
 								},
 								{
 									Kind:  model.BlockToolCall,
 									ID:    "call-cancel-2",
 									Name:  "lookup_ticket",
-									Input: json.RawMessage(`{"ticket_id":"INC-2"}`),
+									Input: json.RawMessage(`{"intent":"Lookup ticket INC-2","ticket_id":"INC-2"}`),
 								},
 							},
 						},
@@ -387,7 +387,7 @@ func TestCustomExtensionDynamicRegistrationAndClose(t *testing.T) {
 							Kind:  model.BlockToolCall,
 							ID:    "call-dyn-1",
 							Name:  "lookup_ticket",
-							Input: json.RawMessage(`{"ticket_id":"DYN-1"}`),
+							Input: json.RawMessage(`{"intent":"Lookup dynamic ticket DYN-1","ticket_id":"DYN-1"}`),
 						}},
 					},
 					StopReason: "tool_use",

@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"hydrion"
-	"hydrion/model"
-	"hydrion/sdk"
+	"hyperion"
+	"hyperion/model"
+	"hyperion/sdk"
 )
 
 func main() {
@@ -55,7 +55,7 @@ func run() error {
 				return "", err
 			}
 			owners := map[string]string{
-				"hydrion": "agent-runtime-team",
+				"hyperion": "agent-runtime-team",
 				"rpc":     "protocol-platform-team",
 			}
 			if owner, ok := owners[strings.ToLower(strings.TrimSpace(args.Service))]; ok {
@@ -90,7 +90,7 @@ func run() error {
 			AfterToolCall: func(_ context.Context, turn, step int, call model.Block, result *model.Block) {
 				fmt.Fprintf(os.Stderr, "[hook] turn=%d step=%d tool %s completed (is_error=%t)\n", turn, step, call.Name, result.IsError)
 			},
-			AfterTurn: func(_ context.Context, res hydrion.TurnResult, turnErr error) {
+			AfterTurn: func(_ context.Context, res hyperion.TurnResult, turnErr error) {
 				fmt.Fprintf(os.Stderr, "[hook] turn %s finished outcome=%s err=%v\n", res.TurnID, res.Outcome, turnErr)
 			},
 		}),
@@ -109,7 +109,7 @@ func run() error {
 	}
 	defer func() { _ = sess.Close(ctx) }()
 
-	res, err := sess.Prompt(ctx, "Check host_runtime_info and who owns the hydrion service.", nil)
+	res, err := sess.Prompt(ctx, "Check host_runtime_info and who owns the hyperion service.", nil)
 	if err != nil {
 		return err
 	}

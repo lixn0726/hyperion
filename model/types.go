@@ -6,6 +6,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"strings"
 )
 
 // Role identifies who authored a conversation message.
@@ -24,6 +25,7 @@ const (
 	BlockThinking   BlockKind = "thinking"
 	BlockToolCall   BlockKind = "tool_call"
 	BlockToolResult BlockKind = "tool_result"
+	BlockImage      BlockKind = "image"
 )
 
 // Block is one structured part of a Message.
@@ -38,6 +40,25 @@ type Block struct {
 	ToolUseID       string          `json:"tool_use_id,omitempty"`
 	IsError         bool            `json:"is_error,omitempty"`
 	CacheBreakpoint bool            `json:"cache_breakpoint,omitempty"`
+	MediaType       string          `json:"media_type,omitempty"`
+	Data            string          `json:"data,omitempty"`
+}
+
+// ImageBlock constructs a base64-encoded image block with trimmed media type and payload.
+func ImageBlock(mediaType, base64Data string) Block {
+	return Block{
+		Kind:      BlockImage,
+		MediaType: strings.TrimSpace(mediaType),
+		Data:      strings.TrimSpace(base64Data),
+	}
+}
+
+func isValidImageBlock(b Block) bool {
+	return b.Kind == BlockImage && strings.TrimSpace(b.MediaType) != "" && strings.TrimSpace(b.Data) != ""
+}
+
+func imageDataURL(b Block) string {
+	return "data:" + strings.TrimSpace(b.MediaType) + ";base64," + strings.TrimSpace(b.Data)
 }
 
 // Message is one turn entry in the conversation history.
@@ -51,6 +72,20 @@ type ToolDef struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	Parameters  map[string]any `json:"parameters"`
+}
+
+// MarshalJSON keeps tool schemas deterministic and advertises intent first.
+func (t ToolDef) MarshalJSON() ([]byte, error) {
+	type toolDefJSON struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Parameters  any    `json:"parameters"`
+	}
+	return json.Marshal(toolDefJSON{
+		Name:        t.Name,
+		Description: t.Description,
+		Parameters:  OrderedToolParameters(t.Parameters),
+	})
 }
 
 // Request carries everything needed for one streaming model call.

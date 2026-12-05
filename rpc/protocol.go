@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 // Wire error codes returned in Response.Code.
@@ -25,13 +25,14 @@ const (
 	ErrCodeInternal       = "internal"
 )
 
-// Lean RPC command names (18 commands).
+// Lean RPC command names (19 commands).
 const (
 	CmdGetState         = "get_state"
 	CmdGetMessages      = "get_messages"
 	CmdListModels       = "list_models"
 	CmdSetModel         = "set_model"
 	CmdSetThinkingLevel = "set_thinking_level"
+	CmdSetMode          = "set_mode"
 	CmdPrompt           = "prompt"
 	CmdSteer            = "steer"
 	CmdFollowUp         = "follow_up"
@@ -162,12 +163,14 @@ type SetThinkingLevelParams struct {
 
 type PromptParams struct {
 	Message           string            `json:"message"`
+	Blocks            []model.Block     `json:"blocks,omitempty"`
 	StreamingBehavior StreamingBehavior `json:"streaming_behavior,omitempty"`
 }
 
 type SteerParams struct {
-	Message string `json:"message"`
-	Preempt bool   `json:"preempt,omitempty"`
+	Message string        `json:"message"`
+	Blocks  []model.Block `json:"blocks,omitempty"`
+	Preempt bool          `json:"preempt,omitempty"`
 }
 
 type FollowUpParams struct {
@@ -179,8 +182,14 @@ type CompactParams struct {
 }
 
 type SwitchSessionParams struct {
-	SessionID string `json:"session_id"`
-	TraceRoot string `json:"trace_root,omitempty"`
+	SessionID        string                  `json:"session_id"`
+	TraceRoot        string                  `json:"trace_root,omitempty"`
+	Model            string                  `json:"model,omitempty"`
+	ReasoningEffort  string                  `json:"reasoning_effort,omitempty"`
+	ReadOnly         *bool                   `json:"read_only,omitempty"`
+	ApprovalForEdits *bool                   `json:"approval_for_edits,omitempty"`
+	SafetyMode       hyperion.SafetyMode     `json:"safety_mode,omitempty"`
+	SandboxRuntime   hyperion.SandboxRuntime `json:"sandbox_runtime,omitempty"`
 }
 
 type ApprovalResponseParams struct {
@@ -283,6 +292,7 @@ type ToolStartEvent struct {
 	Step     int             `json:"step"`
 	CallID   string          `json:"call_id"`
 	ToolName string          `json:"tool_name"`
+	Intent   string          `json:"intent,omitempty"`
 	Input    json.RawMessage `json:"input,omitempty"`
 }
 
@@ -323,23 +333,23 @@ type StepChunkEvent struct {
 }
 
 type StepEndEvent struct {
-	Type   string              `json:"type"`
-	TS     string              `json:"ts"`
-	TurnID string              `json:"turn_id"`
-	Turn   int                 `json:"turn"`
-	Step   int                 `json:"step"`
-	CallID string              `json:"call_id,omitempty"`
-	Result *hydrion.ExecResult `json:"result,omitempty"`
+	Type   string               `json:"type"`
+	TS     string               `json:"ts"`
+	TurnID string               `json:"turn_id"`
+	Turn   int                  `json:"turn"`
+	Step   int                  `json:"step"`
+	CallID string               `json:"call_id,omitempty"`
+	Result *hyperion.ExecResult `json:"result,omitempty"`
 }
 
 type HostCallEvent struct {
-	Type     string                  `json:"type"`
-	TS       string                  `json:"ts"`
-	TurnID   string                  `json:"turn_id"`
-	Turn     int                     `json:"turn"`
-	Step     int                     `json:"step"`
-	CallID   string                  `json:"call_id,omitempty"`
-	HostCall *hydrion.HostCallRecord `json:"host_call,omitempty"`
+	Type     string                   `json:"type"`
+	TS       string                   `json:"ts"`
+	TurnID   string                   `json:"turn_id"`
+	Turn     int                      `json:"turn"`
+	Step     int                      `json:"step"`
+	CallID   string                   `json:"call_id,omitempty"`
+	HostCall *hyperion.HostCallRecord `json:"host_call,omitempty"`
 }
 
 type SteeringEvent struct {
@@ -367,25 +377,27 @@ type CompactionEvent struct {
 }
 
 type UsageEvent struct {
-	Type       string      `json:"type"`
-	TS         string      `json:"ts"`
-	TurnID     string      `json:"turn_id"`
-	Turn       int         `json:"turn"`
-	TurnUsage  model.Usage `json:"turn_usage"`
-	TotalUsage model.Usage `json:"total_usage"`
+	Type          string      `json:"type"`
+	TS            string      `json:"ts"`
+	TurnID        string      `json:"turn_id"`
+	Turn          int         `json:"turn"`
+	CallUsage     model.Usage `json:"call_usage,omitempty"`
+	TurnUsage     model.Usage `json:"turn_usage"`
+	TotalUsage    model.Usage `json:"total_usage"`
+	ContextWindow int64       `json:"context_window,omitempty"`
 }
 
 type TurnEndEvent struct {
-	Type       string              `json:"type"`
-	TS         string              `json:"ts"`
-	TurnID     string              `json:"turn_id"`
-	Turn       int                 `json:"turn"`
-	Outcome    hydrion.TurnOutcome `json:"outcome"`
-	StopReason string              `json:"stop_reason,omitempty"`
-	Steps      int                 `json:"steps"`
-	Reply      string              `json:"reply,omitempty"`
-	Error      string              `json:"error,omitempty"`
-	Usage      model.Usage         `json:"usage"`
+	Type       string               `json:"type"`
+	TS         string               `json:"ts"`
+	TurnID     string               `json:"turn_id"`
+	Turn       int                  `json:"turn"`
+	Outcome    hyperion.TurnOutcome `json:"outcome"`
+	StopReason string               `json:"stop_reason,omitempty"`
+	Steps      int                  `json:"steps"`
+	Reply      string               `json:"reply,omitempty"`
+	Error      string               `json:"error,omitempty"`
+	Usage      model.Usage          `json:"usage"`
 }
 
 type SessionChangedEvent struct {
@@ -400,16 +412,16 @@ type SessionChangedEvent struct {
 }
 
 type ApprovalRequestEvent struct {
-	Type       string            `json:"type"`
-	TS         string            `json:"ts"`
-	RequestID  string            `json:"request_id"`
-	TurnID     string            `json:"turn_id,omitempty"`
-	Turn       int               `json:"turn"`
-	Step       int               `json:"step"`
-	Capability string            `json:"capability"`
-	Risk       hydrion.RiskLevel `json:"risk"`
-	Args       json.RawMessage   `json:"args,omitempty"`
-	TimeoutMS  int64             `json:"timeout_ms,omitempty"`
+	Type       string             `json:"type"`
+	TS         string             `json:"ts"`
+	RequestID  string             `json:"request_id"`
+	TurnID     string             `json:"turn_id,omitempty"`
+	Turn       int                `json:"turn"`
+	Step       int                `json:"step"`
+	Capability string             `json:"capability"`
+	Risk       hyperion.RiskLevel `json:"risk"`
+	Args       json.RawMessage    `json:"args,omitempty"`
+	TimeoutMS  int64              `json:"timeout_ms,omitempty"`
 }
 
 type ApprovalResolvedEvent struct {
@@ -557,9 +569,9 @@ func decodeEnvelopeAs[T any](e EventEnvelope, wantType string) (T, bool) {
 	return out, true
 }
 
-// EncodeHydrionEvent maps a root hydrion.Event into its canonical RPC wire event struct.
+// EncodeHyperionEvent maps a root hyperion.Event into its canonical RPC wire event struct.
 // Returns (nil, false) for unrecognized event kinds.
-func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
+func EncodeHyperionEvent(ev hyperion.Event, ts time.Time) (any, bool) {
 	stamp := formatTimestamp(ts)
 	turnID := ev.TurnID
 	if turnID == "" && ev.Turn > 0 {
@@ -567,7 +579,7 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 	}
 
 	switch ev.Kind {
-	case hydrion.EventTurnStart:
+	case hyperion.EventTurnStart:
 		return TurnStartEvent{
 			Type:   EventTypeTurnStart,
 			TS:     stamp,
@@ -575,7 +587,7 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			Turn:   ev.Turn,
 			Prompt: ev.Prompt,
 		}, true
-	case hydrion.EventTextDelta:
+	case hyperion.EventTextDelta:
 		return TextDeltaEvent{
 			Type:   EventTypeTextDelta,
 			TS:     stamp,
@@ -583,7 +595,7 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			Turn:   ev.Turn,
 			Delta:  ev.Text,
 		}, true
-	case hydrion.EventThinkingDelta:
+	case hyperion.EventThinkingDelta:
 		return ThinkingDeltaEvent{
 			Type:   EventTypeThinkingDelta,
 			TS:     stamp,
@@ -591,7 +603,7 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			Turn:   ev.Turn,
 			Delta:  ev.Text,
 		}, true
-	case hydrion.EventToolStart:
+	case hyperion.EventToolStart:
 		return ToolStartEvent{
 			Type:     EventTypeToolStart,
 			TS:       stamp,
@@ -600,9 +612,10 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			Step:     ev.Step,
 			CallID:   ev.ToolCallID,
 			ToolName: ev.ToolName,
+			Intent:   ev.Intent,
 			Input:    safeRawJSON(ev.ToolInput),
 		}, true
-	case hydrion.EventToolEnd:
+	case hyperion.EventToolEnd:
 		return ToolEndEvent{
 			Type:          EventTypeToolEnd,
 			TS:            stamp,
@@ -615,7 +628,7 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			OutputPreview: ev.ToolOutput,
 			DurationMS:    ev.DurationMS,
 		}, true
-	case hydrion.EventStepStart:
+	case hyperion.EventStepStart:
 		return StepStartEvent{
 			Type:       EventTypeStepStart,
 			TS:         stamp,
@@ -627,7 +640,7 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			Code:       ev.Code,
 			ScriptPath: ev.ScriptPath,
 		}, true
-	case hydrion.EventStepChunk:
+	case hyperion.EventStepChunk:
 		return StepChunkEvent{
 			Type:   EventTypeStepChunk,
 			TS:     stamp,
@@ -638,7 +651,7 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			Stream: ev.Stream,
 			Delta:  ev.Text,
 		}, true
-	case hydrion.EventStepEnd:
+	case hyperion.EventStepEnd:
 		return StepEndEvent{
 			Type:   EventTypeStepEnd,
 			TS:     stamp,
@@ -648,7 +661,7 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			CallID: ev.ToolCallID,
 			Result: ev.Result,
 		}, true
-	case hydrion.EventHostCall:
+	case hyperion.EventHostCall:
 		return HostCallEvent{
 			Type:     EventTypeHostCall,
 			TS:       stamp,
@@ -658,7 +671,7 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			CallID:   ev.ToolCallID,
 			HostCall: ev.HostCall,
 		}, true
-	case hydrion.EventSteering:
+	case hyperion.EventSteering:
 		return SteeringEvent{
 			Type:   EventTypeSteering,
 			TS:     stamp,
@@ -666,7 +679,7 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			Turn:   ev.Turn,
 			Text:   ev.Text,
 		}, true
-	case hydrion.EventFollowUp:
+	case hyperion.EventFollowUp:
 		return FollowUpEvent{
 			Type:   EventTypeFollowUp,
 			TS:     stamp,
@@ -674,7 +687,7 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			Turn:   ev.Turn,
 			Text:   ev.Text,
 		}, true
-	case hydrion.EventCompaction:
+	case hyperion.EventCompaction:
 		var comp *CompactionData
 		if ev.Compaction != nil {
 			converted := CompactionDataFromResult(*ev.Compaction)
@@ -687,16 +700,17 @@ func EncodeHydrionEvent(ev hydrion.Event, ts time.Time) (any, bool) {
 			Turn:       ev.Turn,
 			Compaction: comp,
 		}, true
-	case hydrion.EventUsage:
+	case hyperion.EventUsage:
 		return UsageEvent{
 			Type:       EventTypeUsage,
 			TS:         stamp,
 			TurnID:     turnID,
 			Turn:       ev.Turn,
+			CallUsage:  ev.CallUsage,
 			TurnUsage:  ev.TurnUsage,
 			TotalUsage: ev.TotalUsage,
 		}, true
-	case hydrion.EventTurnEnd:
+	case hyperion.EventTurnEnd:
 		return TurnEndEvent{
 			Type:       EventTypeTurnEnd,
 			TS:         stamp,

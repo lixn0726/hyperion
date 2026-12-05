@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"hydrion/internal/scrub"
+	"hyperion/internal/scrub"
 )
 
 const defaultOpenAIBaseURL = "https://api.openai.com/v1"
@@ -72,9 +72,9 @@ type openAIStreamOptions struct {
 }
 
 type openAIToolFunction struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description,omitempty"`
-	Parameters  map[string]any `json:"parameters,omitempty"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Parameters  any    `json:"parameters,omitempty"`
 }
 
 type openAITool struct {
@@ -93,9 +93,19 @@ type openAIToolCall struct {
 	Function openAIToolCallFunc `json:"function"`
 }
 
+type openAIImageURL struct {
+	URL string `json:"url"`
+}
+
+type openAIContentPart struct {
+	Type     string          `json:"type"`
+	Text     string          `json:"text,omitempty"`
+	ImageURL *openAIImageURL `json:"image_url,omitempty"`
+}
+
 type openAIMessage struct {
 	Role             string           `json:"role"`
-	Content          string           `json:"content,omitempty"`
+	Content          any              `json:"content,omitempty"`
 	ReasoningContent string           `json:"reasoning_content,omitempty"`
 	ToolCallID       string           `json:"tool_call_id,omitempty"`
 	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
@@ -124,16 +134,12 @@ func buildOpenAIRequest(req Request) openAIRequest {
 	if len(req.Tools) > 0 {
 		out.Tools = make([]openAITool, len(req.Tools))
 		for i, t := range req.Tools {
-			params := t.Parameters
-			if params == nil {
-				params = map[string]any{}
-			}
 			out.Tools[i] = openAITool{
 				Type: "function",
 				Function: openAIToolFunction{
 					Name:        t.Name,
 					Description: t.Description,
-					Parameters:  params,
+					Parameters:  OrderedToolParameters(t.Parameters),
 				},
 			}
 		}
@@ -159,36 +165,75 @@ func convertOpenAIMessages(system string, msgs []Message) []openAIMessage {
 
 func convertOpenAIUser(blocks []Block) []openAIMessage {
 	var out []openAIMessage
-	var text strings.Builder
-	hasTextBlock := false
+	var seg []Block
 
-	flushText := func() {
-		if !hasTextBlock {
+	flushSeg := func() {
+		if len(seg) == 0 {
 			return
 		}
-		out = append(out, openAIMessage{Role: "user", Content: text.String()})
-		text.Reset()
-		hasTextBlock = false
+		if msg, ok := buildOpenAIUserSegment(seg); ok {
+			out = append(out, msg)
+		}
+		seg = nil
 	}
 
 	for _, b := range blocks {
 		switch b.Kind {
 		case BlockToolResult:
-			flushText()
+			flushSeg()
 			out = append(out, openAIMessage{
 				Role:       "tool",
 				ToolCallID: b.ToolUseID,
-				Content:    b.Text,
+				Content:    optionalString(b.Text),
 			})
 		case BlockThinking:
 			continue
+		case BlockImage:
+			if isValidImageBlock(b) {
+				seg = append(seg, b)
+			}
 		default:
-			text.WriteString(b.Text)
-			hasTextBlock = true
+			seg = append(seg, b)
 		}
 	}
-	flushText()
+	flushSeg()
 	return out
+}
+
+func buildOpenAIUserSegment(blocks []Block) (openAIMessage, bool) {
+	if !slices.ContainsFunc(blocks, isValidImageBlock) {
+		var text strings.Builder
+		for _, b := range blocks {
+			text.WriteString(b.Text)
+		}
+		return openAIMessage{Role: "user", Content: optionalString(text.String())}, true
+	}
+
+	parts := make([]openAIContentPart, 0, len(blocks))
+	var text strings.Builder
+	flushTextPart := func() {
+		if text.Len() == 0 {
+			return
+		}
+		parts = append(parts, openAIContentPart{Type: "text", Text: text.String()})
+		text.Reset()
+	}
+	for _, b := range blocks {
+		if isValidImageBlock(b) {
+			flushTextPart()
+			parts = append(parts, openAIContentPart{
+				Type:     "image_url",
+				ImageURL: &openAIImageURL{URL: imageDataURL(b)},
+			})
+			continue
+		}
+		text.WriteString(b.Text)
+	}
+	flushTextPart()
+	if len(parts) == 0 {
+		return openAIMessage{}, false
+	}
+	return openAIMessage{Role: "user", Content: parts}, true
 }
 
 func convertOpenAIAssistant(blocks []Block) openAIMessage {
@@ -216,10 +261,17 @@ func convertOpenAIAssistant(blocks []Block) openAIMessage {
 	}
 	return openAIMessage{
 		Role:             "assistant",
-		Content:          text.String(),
+		Content:          optionalString(text.String()),
 		ReasoningContent: strings.Join(thinkingParts, "\n"),
 		ToolCalls:        toolCalls,
 	}
+}
+
+func optionalString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 type openAIPendingToolCall struct {

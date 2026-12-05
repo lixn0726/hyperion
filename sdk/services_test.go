@@ -2,9 +2,15 @@ package sdk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
+
+	"hyperion"
+	"hyperion/model"
 )
 
 func TestCreateServicesDiscoverySettingsAndDiagnostics(t *testing.T) {
@@ -13,8 +19,8 @@ func TestCreateServicesDiscoverySettingsAndDiagnostics(t *testing.T) {
 
 	// Malformed pi models.json + malformed workspace settings.json + valid global settings.json.
 	writeSDKTestFile(t, filepath.Join(home, ".pi", "agent", "models.json"), `{invalid`)
-	writeSDKTestFile(t, filepath.Join(home, ".hydrion", "settings.json"), `{"default_model":"gpt-4o","max_steps":33,"trace_dir":"`+filepath.ToSlash(filepath.Join(home, "custom-traces"))+`"}`)
-	writeSDKTestFile(t, filepath.Join(work, ".hydrion", "settings.json"), `{corrupt-work-settings`)
+	writeSDKTestFile(t, filepath.Join(home, ".hyperion", "settings.json"), `{"default_model":"gpt-4o","max_steps":33,"trace_dir":"`+filepath.ToSlash(filepath.Join(home, "custom-traces"))+`"}`)
+	writeSDKTestFile(t, filepath.Join(work, ".hyperion", "settings.json"), `{corrupt-work-settings`)
 
 	svc, err := CreateServices(context.Background(),
 		WithHomeDir(home),
@@ -71,5 +77,67 @@ func TestCreateServicesDIOverridesAndCanceledContext(t *testing.T) {
 	}
 	if len(svc.Diagnostics) != 0 {
 		t.Fatalf("expected 0 diagnostics, got %+v", svc.Diagnostics)
+	}
+}
+
+type stubResourceLoader struct {
+	res LoadedResources
+}
+
+func (l stubResourceLoader) Load(context.Context, string) (LoadedResources, error) {
+	return l.res, nil
+}
+
+func TestCreateServicesPreservesExplicitResourcesWithCustomLoader(t *testing.T) {
+	loader := stubResourceLoader{
+		res: LoadedResources{
+			SystemPromptSections: []string{"From loader."},
+			MCPServers: []hyperion.MCPServerConfig{{
+				Name:      "loader-mcp",
+				Transport: "http",
+				URL:       "http://127.0.0.1:9999/mcp",
+			}},
+		},
+	}
+
+	svc, err := CreateServices(context.Background(),
+		WithOptions(Options{DisableLocalDiscovery: true, DisableEnvDiscovery: true}),
+		WithWorkDir(t.TempDir()),
+		WithModelRuntime(NewInMemoryModelRuntime(ModelSpec{ID: "p/m", API: APIOpenAI, APIKey: "sk-1"})),
+		WithSettingsStore(NewInMemorySettingsStore(Settings{})),
+		WithResourceLoader(loader),
+		WithAppendSystemPrompt("From option."),
+		WithAppendSessionEnv("Env note."),
+		WithSkills(SkillDoc{Name: "opt-skill", Content: "Follow option skill."}),
+		WithHooks("opt.hooks", Hooks{
+			AfterModelCall: func(context.Context, model.Response, time.Time) error { return nil },
+		}),
+		WithTools(ToolSpec{
+			Name:        "opt_tool",
+			Description: "Option tool",
+			Parameters:  map[string]any{"type": "object"},
+			Execute: func(context.Context, json.RawMessage) (string, error) {
+				return "ok", nil
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("CreateServices with custom ResourceLoader failed: %v", err)
+	}
+
+	if !slices.Equal(svc.Resources.SystemPromptSections, []string{"From loader.", "From option."}) {
+		t.Fatalf("unexpected SystemPromptSections: %+v", svc.Resources.SystemPromptSections)
+	}
+	if !slices.Equal(svc.Resources.SessionEnvSections, []string{"Env note."}) {
+		t.Fatalf("unexpected SessionEnvSections: %+v", svc.Resources.SessionEnvSections)
+	}
+	if len(svc.Resources.Skills) != 1 || svc.Resources.Skills[0].Name != "opt-skill" {
+		t.Fatalf("unexpected Skills: %+v", svc.Resources.Skills)
+	}
+	if len(svc.Resources.Extensions) != 2 {
+		t.Fatalf("expected 2 explicit extensions (hooks + tools), got %d", len(svc.Resources.Extensions))
+	}
+	if len(svc.Resources.MCPServers) != 1 || svc.Resources.MCPServers[0].Name != "loader-mcp" {
+		t.Fatalf("unexpected MCPServers: %+v", svc.Resources.MCPServers)
 	}
 }

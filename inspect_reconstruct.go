@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"encoding/json"
@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"hydrion/internal/scrub"
-	"hydrion/model"
+	"hyperion/internal/scrub"
+	"hyperion/model"
 )
 
 // SavePromptSnapshot scrubs sensitive prompt strings and persists <dir>/prompt.json

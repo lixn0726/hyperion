@@ -9,9 +9,9 @@ import (
 	"os"
 	"time"
 
-	"hydrion"
-	"hydrion/model"
-	"hydrion/sdk"
+	"hyperion"
+	"hyperion/model"
+	"hyperion/sdk"
 )
 
 func main() {
@@ -24,7 +24,7 @@ func main() {
 func run() error {
 	ctx := context.Background()
 	workDir := sdk.DefaultWorkDir()
-	traceDir, err := os.MkdirTemp("", "hydrion-sdk-runtime-*")
+	traceDir, err := os.MkdirTemp("", "hyperion-sdk-runtime-*")
 	if err != nil {
 		return err
 	}
@@ -90,11 +90,11 @@ func run() error {
 	defer func() { _ = rt.Close(ctx) }()
 
 	// Runtime.Subscribe persists automatically across NewSession, SwitchSession, and Fork.
-	unsubEvents := rt.Subscribe(func(ev hydrion.Event) {
+	unsubEvents := rt.Subscribe(func(ev hyperion.Event) {
 		switch ev.Kind {
-		case hydrion.EventTurnStart:
+		case hyperion.EventTurnStart:
 			fmt.Fprintf(os.Stderr, "[event] turn %s started\n", ev.TurnID)
-		case hydrion.EventTurnEnd:
+		case hyperion.EventTurnEnd:
 			fmt.Fprintf(os.Stderr, "[event] turn %s ended (%s)\n", ev.TurnID, ev.Outcome)
 		}
 	})

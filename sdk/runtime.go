@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"hydrion"
+	"hyperion"
 )
 
 // SessionChangedEvent is delivered to Runtime.OnSessionChanged listeners whenever
@@ -23,7 +23,7 @@ type SessionChangedEvent struct {
 
 type runtimeEventSub struct {
 	id uint64
-	fn func(hydrion.Event)
+	fn func(hyperion.Event)
 }
 
 type runtimeChangeSub struct {
@@ -66,7 +66,7 @@ func NewRuntime(ctx context.Context, opts ...Option) (*Runtime, error) {
 // NewRuntimeFromServices opens the initial Session under a managed Runtime using pre-built Services.
 func NewRuntimeFromServices(ctx context.Context, svc *Services, opts ...Option) (*Runtime, error) {
 	if svc == nil {
-		return nil, errors.New("hydrion/sdk: services must not be nil")
+		return nil, errors.New("hyperion/sdk: services must not be nil")
 	}
 	baseOpts := applyOptions(opts)
 	return newRuntimeWithServices(ctx, svc, baseOpts, true)
@@ -116,9 +116,9 @@ func (r *Runtime) Diagnostics() []Diagnostic {
 	return slices.Clone(r.diagnostics)
 }
 
-// Subscribe registers fn for live hydrion.Event notifications across the active session
+// Subscribe registers fn for live hyperion.Event notifications across the active session
 // AND automatically persists across NewSession, SwitchSession, and Fork transitions.
-func (r *Runtime) Subscribe(fn func(hydrion.Event)) func() {
+func (r *Runtime) Subscribe(fn func(hyperion.Event)) func() {
 	if r == nil || fn == nil {
 		return func() {}
 	}
@@ -167,7 +167,7 @@ func (r *Runtime) OnSessionChanged(fn func(SessionChangedEvent)) func() {
 // SandboxFactory, and ReadOnly), closes the previous idle session, and emits SessionChangedEvent("new").
 func (r *Runtime) NewSession(ctx context.Context, opts ...Option) (*Session, error) {
 	if r == nil {
-		return nil, hydrion.ErrSessionClosed
+		return nil, hyperion.ErrSessionClosed
 	}
 	r.opMu.Lock()
 	defer r.opMu.Unlock()
@@ -195,7 +195,7 @@ func (r *Runtime) NewSession(ctx context.Context, opts ...Option) (*Session, err
 // and emits SessionChangedEvent("switch"). If query fails, the active session stays intact.
 func (r *Runtime) SwitchSession(ctx context.Context, query string, opts ...Option) (*Session, error) {
 	if r == nil {
-		return nil, hydrion.ErrSessionClosed
+		return nil, hyperion.ErrSessionClosed
 	}
 	r.opMu.Lock()
 	defer r.opMu.Unlock()
@@ -224,7 +224,7 @@ func (r *Runtime) SwitchSession(ctx context.Context, query string, opts ...Optio
 // switches to the forked session, closes the previous idle session, and emits SessionChangedEvent("fork").
 func (r *Runtime) Fork(ctx context.Context, forkOpts ForkOptions, sessionOpts ...Option) (*Session, error) {
 	if r == nil {
-		return nil, hydrion.ErrSessionClosed
+		return nil, hyperion.ErrSessionClosed
 	}
 	r.opMu.Lock()
 	defer r.opMu.Unlock()
@@ -239,7 +239,7 @@ func (r *Runtime) Fork(ctx context.Context, forkOpts ForkOptions, sessionOpts ..
 
 	st := oldSess.State()
 	if strings.TrimSpace(st.TraceDir) == "" || strings.TrimSpace(st.TraceFile) == "" {
-		return nil, errors.New("hydrion/sdk: cannot fork an in-memory session without a persisted trace")
+		return nil, errors.New("hyperion/sdk: cannot fork an in-memory session without a persisted trace")
 	}
 	if _, statErr := os.Stat(st.TraceFile); statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
@@ -286,9 +286,9 @@ func (r *Runtime) ListModels() []ModelSpec {
 }
 
 // ListSessions lists saved sessions scoped to the active session's WorkDir (or across all workspaces).
-func (r *Runtime) ListSessions(includeAll bool) ([]hydrion.TracedSessionLocation, error) {
+func (r *Runtime) ListSessions(includeAll bool) ([]hyperion.TracedSessionLocation, error) {
 	if r == nil || r.services == nil || r.services.SessionManager == nil {
-		return nil, errors.New("hydrion/sdk: session manager is not configured")
+		return nil, errors.New("hyperion/sdk: session manager is not configured")
 	}
 	workDir := r.services.WorkDir
 	if sess := r.Session(); sess != nil {
@@ -351,10 +351,10 @@ func (r *Runtime) requireIdleActiveSession() (*Session, error) {
 	r.mu.RUnlock()
 
 	if closed {
-		return nil, hydrion.ErrSessionClosed
+		return nil, hyperion.ErrSessionClosed
 	}
 	if cur != nil && cur.State().Busy {
-		return nil, hydrion.ErrSessionBusy
+		return nil, hyperion.ErrSessionBusy
 	}
 	return cur, nil
 }
@@ -363,7 +363,9 @@ func (r *Runtime) mergeTransitionOptions(perCall []Option, adjust func(*Options)
 	merged := cloneOptions(r.baseOpts)
 	if !r.includeBaseOptRes {
 		// Base resource options are already loaded into r.services.Resources; clear them
-		// before applying per-call overrides so extensions/MCP configs are never duplicated.
+		// before applying per-call overrides so extensions/MCP configs are never duplicated
+		// and a per-call ResourceLoader override is not clobbered by base options.
+		merged.SystemPromptPrefixOverride = ""
 		merged.AppendPrompt = nil
 		merged.AppendSessionEnv = nil
 		merged.Skills = nil
@@ -425,7 +427,7 @@ func (r *Runtime) adoptSessionLocked(sess *Session) {
 	}
 }
 
-func (r *Runtime) dispatchEvent(ev hydrion.Event) {
+func (r *Runtime) dispatchEvent(ev hyperion.Event) {
 	r.subMu.RLock()
 	subs := slices.Clone(r.eventSubs)
 	r.subMu.RUnlock()

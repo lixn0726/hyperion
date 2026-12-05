@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"hyperion"
 )
 
 // Services bundles shared, session-independent SDK infrastructure: workspace/home paths,
@@ -95,20 +97,37 @@ func CreateServices(ctx context.Context, opts ...Option) (*Services, error) {
 	loader := o.ResourceLoader
 	if loader == nil {
 		loader = &DefaultResourceLoader{
-			AppendSystemPrompt: o.AppendPrompt,
-			AppendSessionEnv:   o.AppendSessionEnv,
-			Skills:             o.Skills,
-			Extensions:         o.Extensions,
-			MCPConfigs:         o.MCPConfigs,
-			MCPConfigFile:      o.MCPConfigFile,
-			MCPFlagSpecs:       o.MCPFlagSpecs,
+			SystemPromptPrefixOverride: o.SystemPromptPrefixOverride,
+			AppendSystemPrompt:         o.AppendPrompt,
+			AppendSessionEnv:           o.AppendSessionEnv,
+			Skills:                     o.Skills,
+			Extensions:                 o.Extensions,
 		}
 	}
 	resources, err := loader.Load(ctx, workDir)
 	if err != nil {
 		return nil, fmt.Errorf("load resources: %w", err)
 	}
+	if o.ResourceLoader != nil {
+		appendExplicitResources(&resources, o)
+	}
 	diags = append(diags, resources.Diagnostics...)
+
+	if o.DisableMCP {
+		resources.MCPServers = nil
+	} else {
+		var localMCPs []hyperion.MCPServerConfig
+		if !o.DisableLocalDiscovery {
+			var mcpDiags []Diagnostic
+			localMCPs, mcpDiags = DiscoverLocalMCPConfigs(homeDir, workDir)
+			diags = append(diags, mcpDiags...)
+		}
+		explicitMCPs, explicitErr := loadExplicitMCPConfigs(workDir, o.MCPConfigs, o.MCPConfigFile, o.MCPFlagSpecs)
+		if explicitErr != nil {
+			return nil, fmt.Errorf("load resources: %w", explicitErr)
+		}
+		resources.MCPServers = mergeMCPServerConfigs(resources.MCPServers, localMCPs, explicitMCPs)
+	}
 
 	return &Services{
 		WorkDir:        workDir,
@@ -119,4 +138,25 @@ func CreateServices(ctx context.Context, opts ...Option) (*Services, error) {
 		Resources:      resources,
 		Diagnostics:    diags,
 	}, nil
+}
+
+func appendExplicitResources(dst *LoadedResources, o Options) {
+	if dst == nil {
+		return
+	}
+	if override := strings.TrimSpace(o.SystemPromptPrefixOverride); override != "" {
+		dst.SystemPromptPrefixOverride = override
+	}
+	dst.SystemPromptSections = append(dst.SystemPromptSections, filterNonEmptySections(o.AppendPrompt)...)
+	dst.SessionEnvSections = append(dst.SessionEnvSections, filterNonEmptySections(o.AppendSessionEnv)...)
+	for _, skill := range o.Skills {
+		if normalized, ok := normalizeSkillDoc(skill); ok {
+			dst.Skills = append(dst.Skills, normalized)
+		}
+	}
+	for _, ext := range o.Extensions {
+		if ext != nil {
+			dst.Extensions = append(dst.Extensions, ext)
+		}
+	}
 }

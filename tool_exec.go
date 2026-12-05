@@ -2,7 +2,7 @@
 //   - executeToolBatch: runs steering/ctx checks, dispatches ToolCallInterceptor middleware, and forward-completes 1:1 tool_results.
 //   - executeRunCodeCall: write-before-run trace scripts, per-step HostBridge token lifecycle, and step artifact registration.
 //   - executeEditFileCall / executeSearchHistoryCall / extension tools: workspace-confined edits, archived history search, and custom extensions.
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"hydrion/internal/scrub"
-	"hydrion/model"
+	"hyperion/internal/scrub"
+	"hyperion/model"
 )
 
 const (
@@ -40,6 +40,7 @@ func RunCodeToolDef() model.ToolDef {
 			"properties": map[string]any{
 				"intent": map[string]any{
 					"type":        "string",
+					"minLength":   2,
 					"description": "Sharp one-sentence statement of why this step runs and what it expects to observe or change.",
 				},
 				"code": map[string]any{
@@ -104,6 +105,7 @@ func (s *Session) executeInterceptedToolCall(
 	candidateStep := s.StepCount() + 1
 	startedAt := s.now()
 	turnID := formatTurnID(turn)
+	toolIntent := extractToolIntent(call.Input)
 
 	s.emitEvent(onEvent, Event{
 		Kind:       EventToolStart,
@@ -112,6 +114,7 @@ func (s *Session) executeInterceptedToolCall(
 		Step:       candidateStep,
 		ToolCallID: origID,
 		ToolName:   toolName,
+		Intent:     scrub.ScrubText(toolIntent),
 		ToolInput:  scrubToolInputJSON(call.Input),
 	})
 
@@ -177,8 +180,20 @@ func (s *Session) executeToolCall(ctx context.Context, turn int, call model.Bloc
 	case runCodeToolName:
 		return s.executeRunCodeCall(ctx, turn, call, onEvent)
 	case editFileToolName:
+		// Preserve the read-only and no-filesystem guards before requiring intent.
+		if s.isReadOnly() || isNoFilesystemSpec(s.effectiveSpec()) {
+			return s.executeEditFileCall(ctx, turn, call, onEvent)
+		}
+		if _, err := validateToolIntent(call.Input); err != nil {
+			return toolErrBlock(call.ID, err.Error()), nil
+		}
+		call.Input = stripToolIntent(call.Input)
 		return s.executeEditFileCall(ctx, turn, call, onEvent)
 	case searchHistoryToolName:
+		if _, err := validateToolIntent(call.Input); err != nil {
+			return toolErrBlock(call.ID, err.Error()), nil
+		}
+		call.Input = stripToolIntent(call.Input)
 		return s.executeSearchHistoryCall(ctx, call)
 	default:
 		return s.executeExtensionOrUnknownTool(ctx, call)
@@ -187,6 +202,12 @@ func (s *Session) executeToolCall(ctx context.Context, turn int, call model.Bloc
 
 func (s *Session) executeExtensionOrUnknownTool(ctx context.Context, call model.Block) (model.Block, error) {
 	if s.extensions != nil {
+		if extensionHasTool(s.extensions, call.Name) {
+			if _, err := validateToolIntent(call.Input); err != nil {
+				return toolErrBlock(call.ID, err.Error()), nil
+			}
+			call.Input = stripToolIntent(call.Input)
+		}
 		blk, matched, err := s.extensions.ExecuteTool(ctx, call)
 		if matched {
 			return s.finalizeExtensionToolResult(ctx, call.ID, blk, err)
@@ -212,14 +233,22 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 	if err := json.Unmarshal(call.Input, &args); err != nil {
 		return toolErrBlock(call.ID, fmt.Sprintf("invalid %s JSON arguments: %v", runCodeToolName, err)), nil
 	}
-	if strings.TrimSpace(args.Intent) == "" {
-		return toolErrBlock(call.ID, "missing required argument: intent"), nil
+	if err := validateIntentValue(args.Intent); err != nil {
+		return toolErrBlock(call.ID, err.Error()), nil
 	}
 	if strings.TrimSpace(args.Code) == "" {
 		return toolErrBlock(call.ID, "missing required argument: code"), nil
 	}
 
 	step := s.incrementStep()
+	if s.SafetyMode() == SafetyModeRequest {
+		if authErr := s.authorizeRequestAction(ctx, turn, step, call.ID, "sandbox.run_code", call.Input, onEvent); authErr != nil {
+			if ctx.Err() != nil {
+				return model.Block{}, ctx.Err()
+			}
+			return toolErrBlock(call.ID, scrub.ScrubText(authErr.Error())), nil
+		}
+	}
 	timeout := resolveStepTimeout(args.TimeoutSec)
 
 	// Persist steps/NNN_<slug>.ts before running so timeouts or crashes still leave an auditable script.
@@ -260,7 +289,7 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 	}
 
 	var beforeSnap workspaceSnapshot
-	if !s.isReadOnly() {
+	if !s.isReadOnly() && !isNoFilesystemSpec(s.effectiveSpec()) {
 		beforeSnap = captureWorkspaceSnapshot(ctx, s.cfg.WorkDir)
 	}
 
@@ -321,6 +350,9 @@ func (s *Session) executeEditFileCall(ctx context.Context, turn int, call model.
 	if s.isReadOnly() {
 		return toolErrBlock(call.ID, "edit_file is disabled in read-only session mode"), nil
 	}
+	if isNoFilesystemSpec(s.effectiveSpec()) {
+		return toolErrBlock(call.ID, "edit_file is disabled in isolated sandbox without local filesystem"), nil
+	}
 	var args editFileArgs
 	if err := json.Unmarshal(call.Input, &args); err != nil {
 		return toolErrBlock(call.ID, fmt.Sprintf("invalid %s JSON arguments: %v", editFileToolName, err)), nil
@@ -347,6 +379,12 @@ func (s *Session) executeEditFileCall(ctx context.Context, turn int, call model.
 		execErr = authErr
 		if authErr == nil {
 			applied, _ = rawResult.(AppliedFileEdit)
+		}
+	} else if s.SafetyMode() == SafetyModeRequest {
+		if authErr := s.authorizeRequestAction(ctx, turn, step, call.ID, "workspace.edit_file", call.Input, onEvent); authErr != nil {
+			execErr = authErr
+		} else {
+			applied, execErr = ApplyAtomicFileEdits(s.cfg.WorkDir, args.Path, args.Edits)
 		}
 	} else {
 		applied, execErr = ApplyAtomicFileEdits(s.cfg.WorkDir, args.Path, args.Edits)
@@ -381,7 +419,7 @@ func (s *Session) executeSearchHistoryCall(ctx context.Context, call model.Block
 	if err := json.Unmarshal(call.Input, &args); err != nil {
 		return toolErrBlock(call.ID, fmt.Sprintf("invalid %s JSON arguments: %v", searchHistoryToolName, err)), nil
 	}
-	if strings.TrimSpace(args.Query) == "" && strings.TrimSpace(args.Ref) == "" {
+	if strings.TrimSpace(args.Query) == "" && strings.TrimSpace(args.Ref) == "" && !args.ListWorkspaceSessions {
 		return toolErrBlock(call.ID, "missing required argument: query or ref"), nil
 	}
 
@@ -405,6 +443,12 @@ func (s *Session) executeSearchHistoryCall(ctx context.Context, call model.Block
 		}
 	}
 	input.Ref, input.StartLine, input.EndLine = args.Ref, args.StartLine, args.EndLine
+	input.SessionScope = args.SessionScope
+	input.TargetSessionID = args.SessionID
+	input.ListWorkspaceSessions = args.ListWorkspaceSessions
+	input.WorkspaceTraceRoot = s.cfg.TraceDir
+	input.WorkspaceDir = s.cfg.WorkDir
+	input.CurrentSessionID = s.cfg.SessionID
 
 	hits, err := SearchSessionHistory(input)
 	if err != nil {
@@ -416,6 +460,9 @@ func (s *Session) executeSearchHistoryCall(ctx context.Context, call model.Block
 	label := args.Query
 	if strings.TrimSpace(label) == "" {
 		label = args.Ref
+	}
+	if args.ListWorkspaceSessions {
+		label = "workspace sessions"
 	}
 	return model.Block{
 		Kind:      model.BlockToolResult,
@@ -540,6 +587,45 @@ func normalizeToolResultBlock(toolUseID string, blk model.Block) model.Block {
 	blk.ToolUseID = toolUseID
 	blk.Text = scrub.ScrubText(blk.Text)
 	return blk
+}
+
+func (s *Session) authorizeRequestAction(
+	ctx context.Context,
+	turn, step int,
+	toolCallID, capability string,
+	rawArgs json.RawMessage,
+	onEvent func(Event),
+) error {
+	s.metaMu.RLock()
+	bridge := s.bridge
+	approver := s.cfg.Approver
+	s.metaMu.RUnlock()
+
+	if bridge != nil {
+		unbind := s.bindBridgeStepCallbacks(turn, step, toolCallID, onEvent)
+		defer unbind()
+		_, err := bridge.RunAuthorizedTool(ctx, turn, step, capability, RiskMutating, rawArgs, func(context.Context) (any, error) {
+			return map[string]any{"authorized": true}, nil
+		})
+		return err
+	}
+	if approver == nil {
+		return fmt.Errorf("tool %s denied: no approver configured", capability)
+	}
+	allowed, reason := approver(ctx, ApprovalRequest{
+		Turn:       turn,
+		Step:       step,
+		Capability: capability,
+		Risk:       RiskMutating,
+		Args:       rawArgs,
+	})
+	if allowed {
+		return nil
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "denied"
+	}
+	return fmt.Errorf("tool %s denied: %s", capability, scrub.ScrubText(reason))
 }
 
 func toolErrBlock(toolUseID, msg string) model.Block {

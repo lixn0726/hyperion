@@ -75,7 +75,7 @@ func TestFileSettingsStoreLayeringDiagnosticsAndSave(t *testing.T) {
 		home := t.TempDir()
 		work := t.TempDir()
 
-		writeSDKTestFile(t, filepath.Join(home, ".hydrion", "settings.json"), `{
+		writeSDKTestFile(t, filepath.Join(home, ".hyperion", "settings.json"), `{
   "default_provider": "anthropic",
   "default_model": "claude-sonnet-4-5",
   "reasoning_effort": "medium",
@@ -87,7 +87,7 @@ func TestFileSettingsStoreLayeringDiagnosticsAndSave(t *testing.T) {
   "workspace_caps": true,
   "trace_dir": "/tmp/global-traces"
 }`)
-		writeSDKTestFile(t, filepath.Join(work, ".hydrion", "settings.json"), `{
+		writeSDKTestFile(t, filepath.Join(work, ".hyperion", "settings.json"), `{
   "default_model": "codex/gpt-6.2-sol",
   "read_only": false,
   "synthesize_on_max_steps": false,
@@ -117,8 +117,8 @@ func TestFileSettingsStoreLayeringDiagnosticsAndSave(t *testing.T) {
 		home := t.TempDir()
 		work := t.TempDir()
 
-		writeSDKTestFile(t, filepath.Join(home, ".hydrion", "settings.json"), `{"default_model":"from-global","max_steps":40}`)
-		writeSDKTestFile(t, filepath.Join(work, ".hydrion", "settings.json"), `{"default_model":"partial", invalid`)
+		writeSDKTestFile(t, filepath.Join(home, ".hyperion", "settings.json"), `{"default_model":"from-global","max_steps":40}`)
+		writeSDKTestFile(t, filepath.Join(work, ".hyperion", "settings.json"), `{"default_model":"partial", invalid`)
 
 		store := NewFileSettingsStore(home, work)
 		got, diags, err := store.Load()
@@ -136,8 +136,8 @@ func TestFileSettingsStoreLayeringDiagnosticsAndSave(t *testing.T) {
 		// Also verify invalid global JSON still allows valid workspace layer.
 		home2 := t.TempDir()
 		work2 := t.TempDir()
-		writeSDKTestFile(t, filepath.Join(home2, ".hydrion", "settings.json"), `{bad`)
-		writeSDKTestFile(t, filepath.Join(work2, ".hydrion", "settings.json"), `{"default_model":"from-work","workspace_caps":true}`)
+		writeSDKTestFile(t, filepath.Join(home2, ".hyperion", "settings.json"), `{bad`)
+		writeSDKTestFile(t, filepath.Join(work2, ".hyperion", "settings.json"), `{"default_model":"from-work","workspace_caps":true}`)
 		got2, diags2, err2 := NewFileSettingsStore(home2, work2).Load()
 		if err2 != nil || len(diags2) != 1 || got2.DefaultModel != "from-work" || !got2.WorkspaceCaps {
 			t.Fatalf("unexpected load with bad global layer: got=%+v diags=%+v err=%v", got2, diags2, err2)
@@ -146,7 +146,7 @@ func TestFileSettingsStoreLayeringDiagnosticsAndSave(t *testing.T) {
 
 	t.Run("same homeDir and workDir deduplicates layer", func(t *testing.T) {
 		dir := t.TempDir()
-		writeSDKTestFile(t, filepath.Join(dir, ".hydrion", "settings.json"), `{bad-json`)
+		writeSDKTestFile(t, filepath.Join(dir, ".hyperion", "settings.json"), `{bad-json`)
 		_, diags, err := NewFileSettingsStore(dir, dir).Load()
 		if err != nil || len(diags) != 1 {
 			t.Fatalf("expected deduplicated single diagnostic, got len=%d err=%v", len(diags), err)
@@ -169,7 +169,7 @@ func TestFileSettingsStoreLayeringDiagnosticsAndSave(t *testing.T) {
 			t.Fatalf("Save failed: %v", err)
 		}
 
-		target := filepath.Join(work, ".hydrion", "settings.json")
+		target := filepath.Join(work, ".hyperion", "settings.json")
 		if _, err := os.Stat(target); err != nil {
 			t.Fatalf("expected settings file at %s: %v", target, err)
 		}

@@ -156,7 +156,7 @@ func TestOpenAIThinkingStreamingAndMultiTurnRoundTrip(t *testing.T) {
 				{Role: RoleUser, Blocks: []Block{{Kind: BlockText, Text: "check go.mod"}}},
 				resp1.Message,
 				{Role: RoleUser, Blocks: []Block{
-					{Kind: BlockToolResult, ToolUseID: "call_1", Text: "module hydrion"},
+					{Kind: BlockToolResult, ToolUseID: "call_1", Text: "module hyperion"},
 					{Kind: BlockThinking, Text: "stray user thinking must be ignored"},
 					{Kind: BlockText, Text: "continue"},
 				}},
@@ -436,8 +436,15 @@ func TestAnthropicThinkingStreamingRoundTripAndCacheBreakpoints(t *testing.T) {
 			},
 		})
 
-		if count := countCacheControlMarkers(body); count != 4 {
-			t.Fatalf("expected 4 cache_control markers (system, tool, pinned text, last non-thinking tail), got %d in %s", count, raw)
+		if count := countCacheControlMarkers(body); count != 3 {
+			t.Fatalf("expected 3 cache_control markers (system, pinned text, last non-thinking tail), got %d in %s", count, raw)
+		}
+
+		tools := body["tools"].([]any)
+		for i := range tools {
+			if _, has := tools[i].(map[string]any)["cache_control"]; has {
+				t.Fatalf("tools[%d] should not have cache_control when a system breakpoint already covers it", i)
+			}
 		}
 
 		msgs := body["messages"].([]any)

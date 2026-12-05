@@ -4,7 +4,7 @@
 //   - RuntimePreludeContributor: language-matched in-sandbox helper code and ambient declarations.
 //   - TurnLifecycleHook: pre-turn prompt rewrite/validation and post-turn outcome observation.
 //   - ToolCallInterceptor: unified before/after middleware across built-in and extension tool calls.
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 // PromptContributor is an optional interface implemented by Extensions that append
@@ -21,6 +21,13 @@ import (
 type PromptContributor interface {
 	SystemPromptSection() string
 	SessionEnvSection(workDir string) string
+}
+
+// PromptGuidelineContributor is an optional interface implemented by Extensions that
+// contribute concise, tool- or capability-scoped bullet guidelines into section 1
+// of the default system prompt.
+type PromptGuidelineContributor interface {
+	SystemPromptGuidelines() []string
 }
 
 // RuntimePreludeContributor is an optional interface implemented by Extensions that
@@ -57,6 +64,24 @@ func (r *ExtensionRegistry) SystemPromptSections() []string {
 		}
 	}
 	return sections
+}
+
+// SystemPromptGuidelines collects non-empty static prompt guidelines from registered
+// PromptGuidelineContributor extensions in deterministic registration order.
+func (r *ExtensionRegistry) SystemPromptGuidelines() []string {
+	var guidelines []string
+	for _, ext := range r.snapshot() {
+		contributor, ok := ext.(PromptGuidelineContributor)
+		if !ok {
+			continue
+		}
+		for _, raw := range contributor.SystemPromptGuidelines() {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				guidelines = append(guidelines, trimmed)
+			}
+		}
+	}
+	return guidelines
 }
 
 // SessionEnvSections collects non-empty per-workspace <session_env> sections from registered
@@ -104,7 +129,7 @@ func collectRuntimePreludes(language string, extensions []Extension) ([]string, 
 // in-place prompt expansion or early rejection before user message recording.
 func (r *ExtensionRegistry) BeforeTurn(ctx context.Context, turn int, prompt *string) error {
 	if prompt == nil {
-		return errors.New("hydrion: turn prompt pointer is nil")
+		return errors.New("hyperion: turn prompt pointer is nil")
 	}
 	for _, ext := range r.snapshot() {
 		hook, ok := ext.(TurnLifecycleHook)

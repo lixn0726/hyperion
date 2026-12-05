@@ -40,6 +40,7 @@ type piModelEntry struct {
 	BaseURL       string            `json:"baseUrl"`
 	APIKey        string            `json:"apiKey"`
 	Headers       map[string]string `json:"headers"`
+	Reasoning     bool              `json:"reasoning,omitempty"`
 	ContextWindow int64             `json:"contextWindow,omitempty"`
 }
 
@@ -99,17 +100,22 @@ func discoverPiModelsWithDiagnostics(homeDir string) ([]ModelSpec, string, []Dia
 			if !strings.HasPrefix(modelID, providerName+"/") {
 				modelID = providerName + "/" + rawID
 			}
+			var thinkingLevels []string
+			if m.Reasoning {
+				thinkingLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+			}
 			specs = append(specs, ModelSpec{
-				ID:            modelID,
-				RequestModel:  rawID,
-				Provider:      providerName,
-				DisplayName:   strings.TrimSpace(m.Name),
-				API:           firstNonEmpty(m.API, prov.API),
-				BaseURL:       firstNonEmpty(m.BaseURL, prov.BaseURL),
-				APIKey:        firstNonEmpty(m.APIKey, prov.APIKey),
-				Headers:       mergeHeaders(prov.Headers, m.Headers),
-				Source:        sourcePiModels,
-				ContextWindow: m.ContextWindow,
+				ID:             modelID,
+				RequestModel:   rawID,
+				Provider:       providerName,
+				DisplayName:    strings.TrimSpace(m.Name),
+				API:            firstNonEmpty(m.API, prov.API),
+				BaseURL:        firstNonEmpty(m.BaseURL, prov.BaseURL),
+				APIKey:         firstNonEmpty(m.APIKey, prov.APIKey),
+				Headers:        mergeHeaders(prov.Headers, m.Headers),
+				Source:         sourcePiModels,
+				ThinkingLevels: thinkingLevels,
+				ContextWindow:  m.ContextWindow,
 			})
 		}
 	}

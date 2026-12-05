@@ -2,15 +2,15 @@ package sdk
 
 import "errors"
 
-// Sentinel errors returned by the Hydrion SDK for predictable error classification
+// Sentinel errors returned by the Hyperion SDK for predictable error classification
 // across CLI, RPC, and programmatic Go callers.
 var (
-	ErrModelNotFound    = errors.New("hydrion/sdk: model not found")
-	ErrModelAmbiguous   = errors.New("hydrion/sdk: model query is ambiguous")
-	ErrAuthRequired     = errors.New("hydrion/sdk: provider credentials required")
-	ErrProviderInvalid  = errors.New("hydrion/sdk: unsupported provider")
-	ErrSessionNotFound  = errors.New("hydrion/sdk: session not found")
-	ErrSessionAmbiguous = errors.New("hydrion/sdk: session query is ambiguous")
+	ErrModelNotFound    = errors.New("hyperion/sdk: model not found")
+	ErrModelAmbiguous   = errors.New("hyperion/sdk: model query is ambiguous")
+	ErrAuthRequired     = errors.New("hyperion/sdk: provider credentials required")
+	ErrProviderInvalid  = errors.New("hyperion/sdk: unsupported provider")
+	ErrSessionNotFound  = errors.New("hyperion/sdk: session not found")
+	ErrSessionAmbiguous = errors.New("hyperion/sdk: session query is ambiguous")
 )
 
 // DiagnosticSeverity classifies a non-fatal SDK discovery or configuration issue.

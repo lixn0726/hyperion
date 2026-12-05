@@ -3,7 +3,7 @@
 //   - Extensions inspect or rewrite only the per-step OutboundCall projection before model streaming.
 //   - Optional capability interfaces (PromptContributor, RuntimePreludeContributor, TurnLifecycleHook,
 //     and ToolCallInterceptor) live in extension_hooks.go.
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 // SequencedMessage pairs a conversation message with its immutable 1-based trace sequence ID.
@@ -76,10 +76,7 @@ func cloneMessage(msg model.Message) model.Message {
 	}
 	blocks := make([]model.Block, len(msg.Blocks))
 	for i, blk := range msg.Blocks {
-		if blk.Input != nil {
-			blk.Input = slices.Clone(blk.Input)
-		}
-		blocks[i] = blk
+		blocks[i] = cloneBlock(blk)
 	}
 	return model.Message{
 		Role:   msg.Role,

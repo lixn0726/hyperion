@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func buildSyntheticCompartment(id, startSeq, endSeq, importance int, tag string) Compartment {
@@ -729,7 +729,7 @@ func TestCompartmentLegacyAndSoftDeltaResumeFidelity(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("RecordAssistantMessage 1: %v", err)
 		}
-		if err := tw.RecordTurnSummary(1, 0, model.Usage{InputTokens: 40, OutputTokens: 15}, "end_turn", ""); err != nil {
+		if err := tw.RecordTurnSummary(1, 0, model.Usage{InputTokens: 40, OutputTokens: 15}, "end_turn", "completed", ""); err != nil {
 			t.Fatalf("RecordTurnSummary 1: %v", err)
 		}
 		if err := tw.RecordUserMessage(2, "kept post-checkpoint prompt", ""); err != nil {
@@ -741,7 +741,7 @@ func TestCompartmentLegacyAndSoftDeltaResumeFidelity(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("RecordAssistantMessage 2: %v", err)
 		}
-		if err := tw.RecordTurnSummary(2, 0, model.Usage{InputTokens: 30, OutputTokens: 10}, "end_turn", ""); err != nil {
+		if err := tw.RecordTurnSummary(2, 0, model.Usage{InputTokens: 30, OutputTokens: 10}, "end_turn", "completed", ""); err != nil {
 			t.Fatalf("RecordTurnSummary 2: %v", err)
 		}
 		if err := tw.RecordCompaction(CompactionRecord{

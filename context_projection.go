@@ -1,6 +1,6 @@
 // context_projection.go contains pure context policy normalization, watermark classification,
 // token estimation, search tokenization, and trace archive event projection.
-package hydrion
+package hyperion
 
 import (
 	"bufio"
@@ -10,15 +10,20 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"strings"
 	"time"
 	"unicode"
 
-	"hydrion/internal/scrub"
-	"hydrion/model"
+	"hyperion/internal/scrub"
+	"hyperion/model"
 )
 
-const maxSafeTokenEstimate int64 = math.MaxInt64 / 4
+const (
+	maxSafeTokenEstimate    int64 = math.MaxInt64 / 4
+	imageBlockTokenEstimate int64 = 1600
+	imageBlockByteEstimate  int   = int(imageBlockTokenEstimate) * 4
+)
 
 func normalizeContextPolicy(p ContextPolicy, modelName string) resolvedContextPolicy {
 	if p.ContextWindowTokens <= 0 {
@@ -134,6 +139,8 @@ func estimateBlockBytes(blk model.Block, frozen map[string]string) int {
 		return len(blk.Text)
 	case model.BlockToolResult:
 		return len(projectedBlockText(blk, frozen))
+	case model.BlockImage:
+		return imageBlockByteEstimate
 	default:
 		return len(blk.Text) + len(blk.Input)
 	}
@@ -148,6 +155,8 @@ func estimateBlockTokens(blk model.Block, frozen map[string]string, estimator fu
 		return estimateTokensWith(blk.Text, estimator)
 	case model.BlockToolResult:
 		return estimateTokensWith(projectedBlockText(blk, frozen), estimator)
+	case model.BlockImage:
+		return imageBlockTokenEstimate
 	default:
 		tokens := estimateTokensWith(blk.Text, estimator)
 		if len(blk.Input) > 0 {
@@ -188,6 +197,8 @@ func buildArchivedMessageCandidate(seq, turn int, msg model.Message) (searchCand
 			}
 		case model.BlockToolCall:
 			parts = append(parts, fmt.Sprintf("tool_call(%s): %s", blk.Name, string(blk.Input)))
+		case model.BlockImage:
+			parts = append(parts, fmt.Sprintf("[image: %s]", cmp.Or(blk.MediaType, "image")))
 		default:
 			if trimmed := strings.TrimSpace(blk.Text); trimmed != "" {
 				parts = append(parts, trimmed)
@@ -285,14 +296,73 @@ func emitIdentifierTokens(dst []string, rawCompound string) []string {
 type traceArchiveScanner struct {
 	entries         []indexedTraceCandidate
 	autoSeq         int
+	lastSeq         int
 	unansweredCut   int
 	unansweredSeq   int
 	lastToolCallCut int
 	lineCount       int
+	metaWorkDir     string
+	compartments    []Compartment
+	collectEntries  bool
 }
 
 func newTraceArchiveScanner() traceArchiveScanner {
-	return traceArchiveScanner{unansweredCut: -1, lastToolCallCut: -1}
+	return traceArchiveScanner{unansweredCut: -1, lastToolCallCut: -1, collectEntries: true}
+}
+
+type persistedSessionTraceScan struct {
+	metaWorkDir  string
+	compartments []Compartment
+	lastSeq      int
+	candidates   []searchCandidate
+}
+
+func scanPersistedSessionTrace(traceFile string, collectCandidates bool) (persistedSessionTraceScan, error) {
+	file, err := os.Open(traceFile)
+	if err != nil {
+		return persistedSessionTraceScan{}, fmt.Errorf("open persisted trace: %w", err)
+	}
+	defer file.Close()
+
+	scanner := newTraceArchiveScanner()
+	scanner.collectEntries = collectCandidates
+	if _, err := scanner.scanReader(file); err != nil {
+		return persistedSessionTraceScan{}, err
+	}
+	return persistedSessionTraceScan{
+		metaWorkDir:  scanner.metaWorkDir,
+		compartments: scanner.compartments,
+		lastSeq:      scanner.lastSeq,
+		candidates:   appendAllCommittedTraceEntries(nil, scanner),
+	}, nil
+}
+
+func readPersistedSessionWorkDir(traceFile string) (string, error) {
+	file, err := os.Open(traceFile)
+	if err != nil {
+		return "", fmt.Errorf("open persisted trace: %w", err)
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, traceScanInitBytes), traceScanMaxBytes)
+	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return "", fmt.Errorf("read persisted trace header: %w", err)
+		}
+		return "", nil
+	}
+	var header struct {
+		Type    string `json:"type"`
+		WorkDir string `json:"work_dir"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(scanner.Bytes()), &header); err != nil {
+		return "", fmt.Errorf("parse persisted trace header: %w", err)
+	}
+	if header.Type != "session_start" {
+		return "", nil
+	}
+	return header.WorkDir, nil
 }
 
 func (s *traceArchiveScanner) resolveSeq(seq int) int {
@@ -300,6 +370,7 @@ func (s *traceArchiveScanner) resolveSeq(seq int) int {
 		seq = s.autoSeq + 1
 	}
 	s.autoSeq = max(s.autoSeq, seq)
+	s.lastSeq = max(s.lastSeq, seq)
 	return seq
 }
 
@@ -325,6 +396,7 @@ func (s *traceArchiveScanner) scanReader(reader io.Reader) (bool, error) {
 			pendingErr = fmt.Errorf("parse trace line %d: %w", s.lineCount, parseErr)
 			continue
 		}
+		s.lastSeq = max(s.lastSeq, header.Seq)
 		pendingErr = s.consumeLine(rawLine, s.lineCount, header.Type, header.Seq)
 	}
 	if scanErr := scanner.Err(); scanErr != nil {
@@ -343,6 +415,12 @@ func decodeTraceEvent[T any](rawLine []byte, lineNum int) (T, error) {
 
 func (s *traceArchiveScanner) consumeLine(rawLine []byte, lineNum int, evType string, rawSeq int) error {
 	switch evType {
+	case "session_start":
+		ev, err := decodeTraceEvent[sessionStartEvent](rawLine, lineNum)
+		if err != nil {
+			return err
+		}
+		s.metaWorkDir = ev.WorkDir
 	case "user_message":
 		ev, err := decodeTraceEvent[userMessageEvent](rawLine, lineNum)
 		if err != nil {
@@ -353,7 +431,14 @@ func (s *traceArchiveScanner) consumeLine(rawLine []byte, lineNum int, evType st
 			s.unansweredCut, s.unansweredSeq = len(s.entries), seq
 		}
 		s.lastToolCallCut = -1
-		s.appendIndexedMessage(seq, ev.Turn, model.Message{Role: model.RoleUser, Blocks: []model.Block{{Kind: model.BlockText, Text: cmp.Or(ev.Text, ev.WireText)}}})
+		blocks := make([]model.Block, 0, 1+len(ev.Attachments))
+		if text := cmp.Or(ev.Text, ev.WireText); text != "" || len(ev.Attachments) == 0 {
+			blocks = append(blocks, model.Block{Kind: model.BlockText, Text: text})
+		}
+		for _, att := range ev.Attachments {
+			blocks = append(blocks, model.Block{Kind: model.BlockImage, MediaType: att.MediaType})
+		}
+		s.appendIndexedMessage(seq, ev.Turn, model.Message{Role: model.RoleUser, Blocks: blocks})
 	case "assistant_message":
 		ev, err := decodeTraceEvent[assistantMessageEvent](rawLine, lineNum)
 		if err != nil {
@@ -384,6 +469,12 @@ func (s *traceArchiveScanner) consumeLine(rawLine []byte, lineNum int, evType st
 			s.unansweredCut = -1
 		}
 		s.lastToolCallCut = -1
+	case "compartment":
+		ev, err := decodeTraceEvent[compartmentEvent](rawLine, lineNum)
+		if err != nil {
+			return err
+		}
+		s.compartments = append(s.compartments, ev.Compartment)
 	case "turn_summary":
 		ev, err := decodeTraceEvent[turnSummaryEvent](rawLine, lineNum)
 		if err != nil {
@@ -393,23 +484,89 @@ func (s *traceArchiveScanner) consumeLine(rawLine []byte, lineNum int, evType st
 			s.entries = s.entries[:s.unansweredCut]
 			s.unansweredCut = -1
 		}
+	case "code_step":
+		ev, err := decodeTraceEvent[codeStepEvent](rawLine, lineNum)
+		if err != nil {
+			return err
+		}
+		seq := max(1, s.autoSeq)
+		body := fmt.Sprintf(
+			"intent: %s\nscript: %s\nout_file: %s\nexit_code: %d\ntimed_out: %t\nchanged_files: %s",
+			ev.Intent,
+			ev.Script,
+			ev.OutFile,
+			ev.ExitCode,
+			ev.TimedOut,
+			strings.Join(ev.ChangedFiles, "\n"),
+		)
+		ref := fmt.Sprintf("step #%d (turn %d, seq #%d, exit=%d)", ev.Step, ev.Turn, seq, ev.ExitCode)
+		s.appendIndexedEvent(seq, ref, scrub.ScrubText(body))
+	case "file_edit":
+		ev, err := decodeTraceEvent[fileEditEvent](rawLine, lineNum)
+		if err != nil {
+			return err
+		}
+		seq := max(1, s.autoSeq)
+		path := scrub.ScrubText(ev.Path)
+		body := fmt.Sprintf("path: %s\nedits_applied: %d\nbytes_written: %d", path, ev.EditsApplied, ev.BytesWritten)
+		ref := fmt.Sprintf("file_edit %s (turn %d, step %d, seq #%d)", path, ev.Turn, ev.Step, seq)
+		s.appendIndexedEvent(seq, ref, scrub.ScrubText(body))
 	}
 	return nil
 }
 
 func (s *traceArchiveScanner) appendIndexedMessage(seq, turn int, msg model.Message) {
+	if !s.collectEntries {
+		return
+	}
 	if cand, ok := buildArchivedMessageCandidate(seq, turn, msg); ok {
 		s.entries = append(s.entries, indexedTraceCandidate{seq: seq, candidate: cand})
 	}
 }
 
+func (s *traceArchiveScanner) appendIndexedEvent(seq int, ref, body string) {
+	if !s.collectEntries {
+		return
+	}
+	freqs, docLen := countTermFreqs(body)
+	if docLen == 0 {
+		return
+	}
+	candidate := searchCandidate{
+		source:   string(SearchSourceTraceEvent),
+		ref:      scrub.ScrubText(ref),
+		body:     body,
+		termFreq: freqs,
+		docLen:   docLen,
+	}
+	s.entries = append(s.entries, indexedTraceCandidate{seq: seq, candidate: candidate})
+}
+
 func appendCommittedTraceEntries(dst []searchCandidate, state traceArchiveScanner, coveredThroughSeq int) []searchCandidate {
+	if coveredThroughSeq < 0 {
+		return appendAllCommittedTraceEntries(dst, state)
+	}
 	committed := state.entries
 	if state.lastToolCallCut >= 0 && state.lastToolCallCut <= len(committed) {
 		committed = committed[:state.lastToolCallCut]
 	}
 	for _, item := range committed {
-		if item.seq > 0 && item.seq <= coveredThroughSeq {
+		if coveredThroughSeq > 0 && item.seq > 0 && item.seq <= coveredThroughSeq {
+			dst = append(dst, item.candidate)
+		}
+	}
+	return dst
+}
+
+// appendAllCommittedTraceEntries returns every committed trace candidate. It is
+// used for persisted past sessions, whose entire trace is historical.
+func appendAllCommittedTraceEntries(dst []searchCandidate, state traceArchiveScanner) []searchCandidate {
+	committed := state.entries
+	if state.lastToolCallCut >= 0 && state.lastToolCallCut <= len(committed) {
+		committed = committed[:state.lastToolCallCut]
+	}
+	for _, item := range committed {
+		if item.seq > 0 {
 			dst = append(dst, item.candidate)
 		}
 	}

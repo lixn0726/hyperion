@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 type scriptedThinkingTurn struct {
@@ -394,13 +394,13 @@ func TestFileEditTraceEventRecordedLoadedObservedAndInspected(t *testing.T) {
 								Kind:  model.BlockToolCall,
 								ID:    "edit_ok_1",
 								Name:  "edit_file",
-								Input: json.RawMessage(`{"path":"pkg/sample.txt","edits":[{"old_text":"alpha","new_text":"ALPHA"},{"old_text":"gamma","new_text":"GAMMA"}]}`),
+								Input: json.RawMessage(`{"intent":"Update sample file","path":"pkg/sample.txt","edits":[{"old_text":"alpha","new_text":"ALPHA"},{"old_text":"gamma","new_text":"GAMMA"}]}`),
 							},
 							{
 								Kind:  model.BlockToolCall,
 								ID:    "edit_fail_2",
 								Name:  "edit_file",
-								Input: json.RawMessage(`{"path":"pkg/sample.txt","edits":[{"old_text":"does-not-exist","new_text":"x"}]}`),
+								Input: json.RawMessage(`{"intent":"Try missing edit","path":"pkg/sample.txt","edits":[{"old_text":"does-not-exist","new_text":"x"}]}`),
 							},
 						},
 					},

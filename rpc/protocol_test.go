@@ -5,23 +5,23 @@ import (
 	"testing"
 	"time"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
-func TestEncodeHydrionEventAllKinds(t *testing.T) {
+func TestEncodeHyperionEventAllKinds(t *testing.T) {
 	ts := time.Date(2026, 11, 29, 13, 15, 0, 123000000, time.UTC)
 
 	cases := []struct {
 		name      string
-		ev        hydrion.Event
+		ev        hyperion.Event
 		wantType  string
 		checkJSON func(t *testing.T, m map[string]any)
 	}{
 		{
 			name: "turn_start",
-			ev: hydrion.Event{
-				Kind:   hydrion.EventTurnStart,
+			ev: hyperion.Event{
+				Kind:   hyperion.EventTurnStart,
 				Turn:   1,
 				TurnID: "t1",
 				Prompt: "hello world",
@@ -34,8 +34,8 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "text_delta",
-			ev: hydrion.Event{
-				Kind: hydrion.EventTextDelta,
+			ev: hyperion.Event{
+				Kind: hyperion.EventTextDelta,
 				Turn: 1,
 				Text: "chunk",
 			},
@@ -47,8 +47,8 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "thinking_delta",
-			ev: hydrion.Event{
-				Kind:   hydrion.EventThinkingDelta,
+			ev: hyperion.Event{
+				Kind:   hyperion.EventThinkingDelta,
 				Turn:   1,
 				TurnID: "t1",
 				Text:   "hmm",
@@ -60,19 +60,21 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "tool_start",
-			ev: hydrion.Event{
-				Kind:       hydrion.EventToolStart,
+			ev: hyperion.Event{
+				Kind:       hyperion.EventToolStart,
 				Turn:       1,
 				TurnID:     "t1",
 				Step:       2,
 				ToolCallID: "call_1",
 				ToolName:   "edit_file",
+				Intent:     "更新配置",
 				ToolInput:  json.RawMessage(`{"path":"a.go"}`),
 			},
 			wantType: EventTypeToolStart,
 			checkJSON: func(t *testing.T, m map[string]any) {
 				assertField(t, m, "call_id", "call_1")
 				assertField(t, m, "tool_name", "edit_file")
+				assertField(t, m, "intent", "更新配置")
 				in, ok := m["input"].(map[string]any)
 				if !ok || in["path"] != "a.go" {
 					t.Fatalf("unexpected input: %#v", m["input"])
@@ -81,8 +83,8 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "tool_end",
-			ev: hydrion.Event{
-				Kind:       hydrion.EventToolEnd,
+			ev: hyperion.Event{
+				Kind:       hyperion.EventToolEnd,
 				Turn:       1,
 				TurnID:     "t1",
 				Step:       2,
@@ -103,8 +105,8 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "step_start",
-			ev: hydrion.Event{
-				Kind:       hydrion.EventStepStart,
+			ev: hyperion.Event{
+				Kind:       hyperion.EventStepStart,
 				Turn:       1,
 				TurnID:     "t1",
 				Step:       1,
@@ -123,8 +125,8 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "step_chunk",
-			ev: hydrion.Event{
-				Kind:       hydrion.EventStepChunk,
+			ev: hyperion.Event{
+				Kind:       hyperion.EventStepChunk,
 				Turn:       1,
 				TurnID:     "t1",
 				Step:       1,
@@ -140,13 +142,13 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "step_end",
-			ev: hydrion.Event{
-				Kind:       hydrion.EventStepEnd,
+			ev: hyperion.Event{
+				Kind:       hyperion.EventStepEnd,
 				Turn:       1,
 				TurnID:     "t1",
 				Step:       1,
 				ToolCallID: "call_rc",
-				Result:     &hydrion.ExecResult{Stdout: "done", ExitCode: 0},
+				Result:     &hyperion.ExecResult{Stdout: "done", ExitCode: 0},
 			},
 			wantType: EventTypeStepEnd,
 			checkJSON: func(t *testing.T, m map[string]any) {
@@ -158,13 +160,13 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "host_call",
-			ev: hydrion.Event{
-				Kind:       hydrion.EventHostCall,
+			ev: hyperion.Event{
+				Kind:       hyperion.EventHostCall,
 				Turn:       1,
 				TurnID:     "t1",
 				Step:       1,
 				ToolCallID: "call_rc",
-				HostCall: &hydrion.HostCallRecord{
+				HostCall: &hyperion.HostCallRecord{
 					Capability: "mcp.github.create_issue",
 					Approval:   "approved",
 					OK:         true,
@@ -180,8 +182,8 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "steering",
-			ev: hydrion.Event{
-				Kind:   hydrion.EventSteering,
+			ev: hyperion.Event{
+				Kind:   hyperion.EventSteering,
 				Turn:   1,
 				TurnID: "t1",
 				Text:   "change direction",
@@ -193,8 +195,8 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "follow_up",
-			ev: hydrion.Event{
-				Kind:   hydrion.EventFollowUp,
+			ev: hyperion.Event{
+				Kind:   hyperion.EventFollowUp,
 				Turn:   1,
 				TurnID: "t1",
 				Text:   "and run tests",
@@ -206,13 +208,13 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "compaction",
-			ev: hydrion.Event{
-				Kind:   hydrion.EventCompaction,
+			ev: hyperion.Event{
+				Kind:   hyperion.EventCompaction,
 				Turn:   1,
 				TurnID: "t1",
-				Compaction: &hydrion.CompactionResult{
+				Compaction: &hyperion.CompactionResult{
 					Performed:     true,
-					Kind:          hydrion.PassHardFold,
+					Kind:          hyperion.PassHardFold,
 					FirstKeptSeq:  5,
 					CompartmentID: 2,
 					Summary:       "compacted",
@@ -228,17 +230,22 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "usage",
-			ev: hydrion.Event{
-				Kind:       hydrion.EventUsage,
+			ev: hyperion.Event{
+				Kind:       hyperion.EventUsage,
 				Turn:       1,
 				TurnID:     "t1",
+				CallUsage:  model.Usage{InputTokens: 40, OutputTokens: 15, CacheReadTokens: 10},
 				TurnUsage:  model.Usage{InputTokens: 100, OutputTokens: 50},
 				TotalUsage: model.Usage{InputTokens: 200, OutputTokens: 90},
 			},
 			wantType: EventTypeUsage,
 			checkJSON: func(t *testing.T, m map[string]any) {
+				cu := m["call_usage"].(map[string]any)
 				tu := m["turn_usage"].(map[string]any)
 				tot := m["total_usage"].(map[string]any)
+				if cu["input_tokens"] != float64(40) || cu["output_tokens"] != float64(15) || cu["cache_read_tokens"] != float64(10) {
+					t.Fatalf("unexpected call_usage: %#v", cu)
+				}
 				if tu["input_tokens"] != float64(100) || tot["output_tokens"] != float64(90) {
 					t.Fatalf("unexpected usage: %#v / %#v", tu, tot)
 				}
@@ -246,12 +253,12 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		},
 		{
 			name: "turn_end",
-			ev: hydrion.Event{
-				Kind:       hydrion.EventTurnEnd,
+			ev: hyperion.Event{
+				Kind:       hyperion.EventTurnEnd,
 				Turn:       1,
 				TurnID:     "t1",
 				Step:       3,
-				Outcome:    hydrion.TurnFailed,
+				Outcome:    hyperion.TurnFailed,
 				StopReason: "max_steps",
 				Reply:      "partial",
 				Error:      "hit step budget",
@@ -275,9 +282,9 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			wire, ok := EncodeHydrionEvent(tc.ev, ts)
+			wire, ok := EncodeHyperionEvent(tc.ev, ts)
 			if !ok {
-				t.Fatalf("EncodeHydrionEvent returned ok=false for %q", tc.ev.Kind)
+				t.Fatalf("EncodeHyperionEvent returned ok=false for %q", tc.ev.Kind)
 			}
 			raw, err := json.Marshal(wire)
 			if err != nil {
@@ -301,14 +308,14 @@ func TestEncodeHydrionEventAllKinds(t *testing.T) {
 		})
 	}
 
-	if _, ok := EncodeHydrionEvent(hydrion.Event{Kind: "unknown_kind"}, ts); ok {
+	if _, ok := EncodeHyperionEvent(hyperion.Event{Kind: "unknown_kind"}, ts); ok {
 		t.Fatal("expected unknown event kind to return ok=false")
 	}
 }
 
-func TestEncodeHydrionEventMalformedToolInput(t *testing.T) {
-	wire, ok := EncodeHydrionEvent(hydrion.Event{
-		Kind:       hydrion.EventToolStart,
+func TestEncodeHyperionEventMalformedToolInput(t *testing.T) {
+	wire, ok := EncodeHyperionEvent(hyperion.Event{
+		Kind:       hyperion.EventToolStart,
 		Turn:       1,
 		TurnID:     "t1",
 		Step:       1,
@@ -321,6 +328,33 @@ func TestEncodeHydrionEventMalformedToolInput(t *testing.T) {
 	}
 	if _, err := json.Marshal(wire); err != nil {
 		t.Fatalf("malformed ToolInput must still serialize cleanly: %v", err)
+	}
+}
+
+func TestUsageEventContextWindowRoundTrip(t *testing.T) {
+	raw, err := json.Marshal(UsageEvent{
+		Type:          EventTypeUsage,
+		TS:            "2026-12-02T12:00:00Z",
+		TurnID:        "t2",
+		Turn:          2,
+		CallUsage:     model.Usage{InputTokens: 11, OutputTokens: 7},
+		TurnUsage:     model.Usage{InputTokens: 22, OutputTokens: 14},
+		TotalUsage:    model.Usage{InputTokens: 55, OutputTokens: 30},
+		ContextWindow: 200000,
+	})
+	if err != nil {
+		t.Fatalf("marshal UsageEvent: %v", err)
+	}
+	env, err := ParseEventEnvelope(raw)
+	if err != nil {
+		t.Fatalf("ParseEventEnvelope: %v", err)
+	}
+	ev, ok := env.AsUsage()
+	if !ok {
+		t.Fatal("AsUsage returned false")
+	}
+	if ev.ContextWindow != 200000 || ev.CallUsage.InputTokens != 11 || ev.CallUsage.OutputTokens != 7 {
+		t.Fatalf("unexpected decoded UsageEvent: %+v", ev)
 	}
 }
 

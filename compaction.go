@@ -2,7 +2,7 @@
 //   - Two-slot wire projection: decayed m[0] Compartment baseline (CacheBreakpoint) + volatile m[1] P1 deltas + live raw tail.
 //   - Three pass modes: PassSteadyHit (zero byte drift), PassSoftDelta (append P1 Compartment to m[1] + ride-archive stale outputs),
 //     and PassHardFold (zero-LLM or single-slice fold into m[0] on force watermark, CacheTTL expiry, model switch, or /compact).
-package hydrion
+package hyperion
 
 import (
 	"cmp"
@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 // PassKind classifies how an outbound pass interacts with the provider's prompt cache.
@@ -472,7 +472,7 @@ type summaryCallResult struct {
 
 func (cm *ContextManager) summarizeCompartment(ctx context.Context, id, turn int, slice []SequencedMessage, instructions string) (Compartment, model.Usage, error) {
 	if len(slice) == 0 {
-		return Compartment{}, model.Usage{}, errors.New("hydrion: cannot summarize empty conversation slice")
+		return Compartment{}, model.Usage{}, errors.New("hyperion: cannot summarize empty conversation slice")
 	}
 	prompt := "<evicted_conversation>\n" + formatSliceTranscript(slice, cm.frozenArchiveText) + "\n</evicted_conversation>"
 	if ref := formatPriorSegmentsRef(cm.m0Compartments, cm.m1Compartments); ref != "" {
@@ -497,7 +497,7 @@ func (cm *ContextManager) summarizeCompartment(ctx context.Context, id, turn int
 
 func (cm *ContextManager) resolveSummaryTarget() (model.Client, string, string, error) {
 	if cm.policy.SummaryClient == nil && cm.resolveClient == nil {
-		return nil, "", "", errors.New("hydrion: summary client resolver is required")
+		return nil, "", "", errors.New("hyperion: summary client resolver is required")
 	}
 	var baseClient model.Client
 	var baseModel, baseEffort string
@@ -509,7 +509,7 @@ func (cm *ContextManager) resolveSummaryTarget() (model.Client, string, string, 
 		client = baseClient
 	}
 	if client == nil {
-		return nil, "", "", errors.New("hydrion: summary model client is required")
+		return nil, "", "", errors.New("hyperion: summary model client is required")
 	}
 	summaryModel := strings.TrimSpace(cm.policy.SummaryModel)
 	resolvedModel := cmp.Or(summaryModel, baseModel)
@@ -560,5 +560,5 @@ func (cm *ContextManager) requestSummary(ctx context.Context, systemPrompt, user
 		out.text = summary
 		return out, nil
 	}
-	return out, errors.New("hydrion: summarizer returned empty checkpoint")
+	return out, errors.New("hyperion: summarizer returned empty checkpoint")
 }

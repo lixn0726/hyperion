@@ -5,10 +5,11 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 type scriptedClient struct {
@@ -81,9 +82,9 @@ func TestSessionSubmitPromptRaceFreeAbortAndStreamingBehavior(t *testing.T) {
 
 		var (
 			evMu   sync.Mutex
-			events []hydrion.Event
+			events []hyperion.Event
 		)
-		unsub := sess.Subscribe(func(ev hydrion.Event) {
+		unsub := sess.Subscribe(func(ev hyperion.Event) {
 			evMu.Lock()
 			events = append(events, ev)
 			evMu.Unlock()
@@ -105,12 +106,12 @@ func TestSessionSubmitPromptRaceFreeAbortAndStreamingBehavior(t *testing.T) {
 		}
 
 		// Close while busy must return ErrSessionBusy without poisoning later Close.
-		if err := sess.Close(ctx); !errors.Is(err, hydrion.ErrSessionBusy) {
+		if err := sess.Close(ctx); !errors.Is(err, hyperion.ErrSessionBusy) {
 			t.Fatalf("expected ErrSessionBusy on Close while running, got %v", err)
 		}
 
 		// Concurrent SubmitPrompt with StreamingReject returns ErrSessionBusy.
-		if _, err := sess.SubmitPrompt(ctx, "second", StreamingReject, nil); !errors.Is(err, hydrion.ErrSessionBusy) {
+		if _, err := sess.SubmitPrompt(ctx, "second", StreamingReject, nil); !errors.Is(err, hyperion.ErrSessionBusy) {
 			t.Fatalf("expected ErrSessionBusy for StreamingReject, got %v", err)
 		}
 
@@ -136,7 +137,7 @@ func TestSessionSubmitPromptRaceFreeAbortAndStreamingBehavior(t *testing.T) {
 		}
 
 		outcome := <-sub.Done
-		if !errors.Is(outcome.Err, context.Canceled) || outcome.Result.Outcome != hydrion.TurnCanceled || outcome.Result.TurnID != "t1" {
+		if !errors.Is(outcome.Err, context.Canceled) || outcome.Result.Outcome != hyperion.TurnCanceled || outcome.Result.TurnID != "t1" {
 			t.Fatalf("unexpected canceled outcome: %+v", outcome)
 		}
 		if err := sess.WaitForIdle(ctx); err != nil {
@@ -151,9 +152,9 @@ func TestSessionSubmitPromptRaceFreeAbortAndStreamingBehavior(t *testing.T) {
 		evMu.Lock()
 		turnEnds := 0
 		for _, ev := range events {
-			if ev.Kind == hydrion.EventTurnEnd {
+			if ev.Kind == hyperion.EventTurnEnd {
 				turnEnds++
-				if ev.TurnID != "t1" || ev.Outcome != hydrion.TurnCanceled {
+				if ev.TurnID != "t1" || ev.Outcome != hyperion.TurnCanceled {
 					t.Fatalf("unexpected EventTurnEnd: %+v", ev)
 				}
 			}
@@ -189,18 +190,18 @@ func TestSessionSubmitPromptRaceFreeAbortAndStreamingBehavior(t *testing.T) {
 		}
 		defer func() { _ = sess.Close(ctx) }()
 
-		var subEnds, cbEnds []hydrion.Event
+		var subEnds, cbEnds []hyperion.Event
 		var mu sync.Mutex
-		sess.Subscribe(func(ev hydrion.Event) {
-			if ev.Kind == hydrion.EventTurnEnd {
+		sess.Subscribe(func(ev hyperion.Event) {
+			if ev.Kind == hyperion.EventTurnEnd {
 				mu.Lock()
 				subEnds = append(subEnds, ev)
 				mu.Unlock()
 			}
 		})
 
-		sub, err := sess.SubmitPrompt(ctx, "blocked", StreamingReject, func(ev hydrion.Event) {
-			if ev.Kind == hydrion.EventTurnEnd {
+		sub, err := sess.SubmitPrompt(ctx, "blocked", StreamingReject, func(ev hyperion.Event) {
+			if ev.Kind == hyperion.EventTurnEnd {
 				mu.Lock()
 				cbEnds = append(cbEnds, ev)
 				mu.Unlock()
@@ -210,13 +211,13 @@ func TestSessionSubmitPromptRaceFreeAbortAndStreamingBehavior(t *testing.T) {
 			t.Fatalf("SubmitPrompt failed: %v", err)
 		}
 		out := <-sub.Done
-		if out.Err == nil || !strings.Contains(out.Err.Error(), "policy rejected prompt") || out.Result.Outcome != hydrion.TurnFailed {
+		if out.Err == nil || !strings.Contains(out.Err.Error(), "policy rejected prompt") || out.Result.Outcome != hyperion.TurnFailed {
 			t.Fatalf("unexpected BeforeTurn failure outcome: %+v", out)
 		}
 
 		mu.Lock()
 		defer mu.Unlock()
-		if len(subEnds) != 1 || len(cbEnds) != 1 || subEnds[0].TurnID != "t1" || subEnds[0].Outcome != hydrion.TurnFailed {
+		if len(subEnds) != 1 || len(cbEnds) != 1 || subEnds[0].TurnID != "t1" || subEnds[0].Outcome != hyperion.TurnFailed {
 			t.Fatalf("expected single EventTurnEnd on both sub and callback: sub=%+v cb=%+v", subEnds, cbEnds)
 		}
 	})
@@ -284,7 +285,7 @@ func TestSessionSetModelCompactAndObservers(t *testing.T) {
 		WithModel("gw/model-a"),
 		WithReasoningEffort("low"),
 		WithSandbox(&recordingSandbox{}),
-		WithTraceObservers(func(obs hydrion.TraceObservation) {
+		WithTraceObservers(func(obs hyperion.TraceObservation) {
 			obsMu.Lock()
 			observedTraceTypes = append(observedTraceTypes, obs.EventType)
 			obsMu.Unlock()
@@ -379,5 +380,82 @@ func TestSessionSetModelCompactAndObservers(t *testing.T) {
 	obsMu.Unlock()
 	if sawObs == 0 {
 		t.Fatal("expected TraceObserver to receive trace events")
+	}
+}
+
+func TestSessionMultimodalBlocks(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	traceDir := t.TempDir()
+
+	inFlight := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var callNum atomic.Int32
+	client := &scriptedClient{
+		provider: APIAnthropic,
+		handler: func(_ context.Context, _ int, req model.Request, _ func(model.StreamEvent)) (model.Response, error) {
+			n := callNum.Add(1)
+			if n == 1 {
+				close(inFlight)
+				<-releaseFirst
+			}
+			return model.Response{
+				Message:    model.Message{Role: model.RoleAssistant, Blocks: []model.Block{{Kind: model.BlockText, Text: "saw-blocks"}}},
+				StopReason: "end_turn",
+			}, nil
+		},
+	}
+
+	mr := NewInMemoryModelRuntime(ModelSpec{ID: "gw/mm", RequestModel: "mm", Provider: "gw", API: APIAnthropic, APIKey: "sk-mm"})
+	mr.SetClientFactory(APIAnthropic, func(ResolvedModel) (model.Client, error) { return client, nil })
+
+	sess, _, err := Open(ctx,
+		WithOptions(Options{DisableLocalDiscovery: true, DisableEnvDiscovery: true}),
+		WithWorkDir(workDir),
+		WithTraceDir(traceDir),
+		WithModelRuntime(mr),
+		WithModel("gw/mm"),
+		WithSandbox(&recordingSandbox{}),
+	)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = sess.Close(ctx) }()
+
+	img := model.ImageBlock("image/png", "iVBORw0KGgo=")
+	if _, err := sess.SubmitPromptWithBlocks(ctx, "", nil, StreamingReject, nil); err == nil {
+		t.Fatal("expected empty text with nil blocks to fail")
+	}
+
+	sub, err := sess.SubmitPromptWithBlocks(ctx, "", []model.Block{img}, StreamingReject, nil)
+	if err != nil {
+		t.Fatalf("SubmitPromptWithBlocks failed: %v", err)
+	}
+	<-inFlight
+
+	// Queue image-only steer and follow-up via SubmitPromptWithBlocks & direct helpers while busy.
+	qSub, err := sess.SubmitPromptWithBlocks(ctx, "", []model.Block{model.ImageBlock("image/jpeg", "/9j/4AAQ")}, StreamingSteer, nil)
+	if err != nil || qSub.Disposition != DispositionQueued {
+		t.Fatalf("SubmitPromptWithBlocks steer = %+v, err=%v", qSub, err)
+	}
+	if err := sess.FollowUpWithBlocks("after", []model.Block{model.ImageBlock("image/webp", "UklGRg==")}); err != nil {
+		t.Fatalf("FollowUpWithBlocks failed: %v", err)
+	}
+	if st := sess.State(); st.PendingSteering != 1 || st.PendingFollowUp != 1 {
+		t.Fatalf("unexpected pending counts: %+v", st)
+	}
+	close(releaseFirst)
+
+	out := <-sub.Done
+	if out.Err != nil || out.Result.Outcome != hyperion.TurnCompleted {
+		t.Fatalf("SubmitPromptWithBlocks outcome = %+v", out)
+	}
+
+	calls := client.recordedCalls()
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 model calls (initial + steer + follow-up), got %d", len(calls))
+	}
+	if _, err := sess.PromptWithBlocks(ctx, "second", []model.Block{img}, nil); err != nil {
+		t.Fatalf("PromptWithBlocks failed: %v", err)
 	}
 }

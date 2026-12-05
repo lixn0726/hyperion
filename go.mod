@@ -1,3 +1,3 @@
-module hydrion
+module hyperion
 
 go 1.26.3

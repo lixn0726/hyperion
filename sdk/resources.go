@@ -11,14 +11,18 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/internal/frontmatter"
+	"hyperion/model"
 )
 
 const (
-	resourcesExtensionName = "sdk.resources"
-	maxSkillDocBytes       = 256 * 1024
+	resourcesExtensionName  = "sdk.resources"
+	maxSkillDocBytes        = 256 * 1024
+	maxSkillFrontmatterRead = 64 * 1024
+	maxSkillDescRunes       = 160
 )
 
 // SkillDoc represents a static markdown skill document loaded from inline config or disk.
@@ -27,17 +31,22 @@ type SkillDoc struct {
 	Description string
 	Path        string
 	Content     string
+	// InlineInSystemPrompt explicitly opts a file-backed skill into inlining its full Content
+	// into the system prompt. When false (default), file-backed skills render as a compact
+	// <available_skills> index for progressive on-demand loading.
+	InlineInSystemPrompt bool
 }
 
-// LoadedResources aggregates prompt sections, skills, extensions, MCP server configs,
+// LoadedResources aggregates prompt overrides/sections, skills, extensions, MCP server configs,
 // and non-fatal diagnostics gathered by a ResourceLoader before session creation.
 type LoadedResources struct {
-	SystemPromptSections []string
-	SessionEnvSections   []string
-	Skills               []SkillDoc
-	Extensions           []hydrion.Extension
-	MCPServers           []hydrion.MCPServerConfig
-	Diagnostics          []Diagnostic
+	SystemPromptPrefixOverride string
+	SystemPromptSections       []string
+	SessionEnvSections         []string
+	Skills                     []SkillDoc
+	Extensions                 []hyperion.Extension
+	MCPServers                 []hyperion.MCPServerConfig
+	Diagnostics                []Diagnostic
 }
 
 // ResourceLoader discovers and prepares session resources for a workspace.
@@ -45,17 +54,19 @@ type ResourceLoader interface {
 	Load(ctx context.Context, workDir string) (LoadedResources, error)
 }
 
-// DefaultResourceLoader loads inline prompt sections, skills, skill markdown files/dirs,
-// extensions, and MCP server configurations from config files and flag specs.
+// DefaultResourceLoader loads prompt prefix overrides, inline prompt sections, skills,
+// skill markdown files/dirs, extensions, and MCP server configurations from config files and flag specs.
 type DefaultResourceLoader struct {
-	AppendSystemPrompt []string
-	AppendSessionEnv   []string
-	Skills             []SkillDoc
-	SkillPaths         []string // Optional markdown files or directories to load
-	Extensions         []hydrion.Extension
-	MCPConfigs         []hydrion.MCPServerConfig
-	MCPConfigFile      string
-	MCPFlagSpecs       []string
+	SystemPromptPrefixOverride string
+	AppendSystemPrompt         []string
+	AppendSessionEnv           []string
+	Skills                     []SkillDoc
+	SkillPaths                 []string // Optional markdown files or directories to load
+	InlineSkillsInSystemPrompt bool     // Opt-in: read & inline full SkillPaths bodies into system prompt
+	Extensions                 []hyperion.Extension
+	MCPConfigs                 []hyperion.MCPServerConfig
+	MCPConfigFile              string
+	MCPFlagSpecs               []string
 }
 
 var _ ResourceLoader = (*DefaultResourceLoader)(nil)
@@ -73,6 +84,7 @@ func (l *DefaultResourceLoader) Load(ctx context.Context, workDir string) (Loade
 	}
 
 	var res LoadedResources
+	res.SystemPromptPrefixOverride = strings.TrimSpace(l.SystemPromptPrefixOverride)
 	res.SystemPromptSections = filterNonEmptySections(l.AppendSystemPrompt)
 	res.SessionEnvSections = filterNonEmptySections(l.AppendSessionEnv)
 
@@ -92,8 +104,8 @@ func (l *DefaultResourceLoader) Load(ctx context.Context, workDir string) (Loade
 		if trimmed == "" {
 			continue
 		}
-		resolvedPath := resolveResourcePath(workDir, trimmed)
-		loadedSkills, diags := loadSkillsFromPath(resolvedPath)
+		resolvedPath := canonicalSkillPath(resolveResourcePath(workDir, trimmed))
+		loadedSkills, diags := loadSkillsFromPath(resolvedPath, l.InlineSkillsInSystemPrompt)
 		res.Skills = append(res.Skills, loadedSkills...)
 		res.Diagnostics = append(res.Diagnostics, diags...)
 	}
@@ -104,18 +116,27 @@ func (l *DefaultResourceLoader) Load(ctx context.Context, workDir string) (Loade
 		}
 	}
 
-	for _, cfg := range l.MCPConfigs {
-		res.MCPServers = append(res.MCPServers, cloneMCPServerConfig(cfg))
-	}
-
-	mcpConfigFile := resolveExistingResourcePath(workDir, strings.TrimSpace(l.MCPConfigFile))
-	loadedMCP, err := LoadMCPServerConfigs(mcpConfigFile, l.MCPFlagSpecs)
+	explicitMCPs, err := loadExplicitMCPConfigs(workDir, l.MCPConfigs, l.MCPConfigFile, l.MCPFlagSpecs)
 	if err != nil {
 		return LoadedResources{}, err
 	}
-	res.MCPServers = append(res.MCPServers, loadedMCP...)
+	res.MCPServers = append(res.MCPServers, explicitMCPs...)
 
 	return res, nil
+}
+
+func loadExplicitMCPConfigs(workDir string, inline []hyperion.MCPServerConfig, configFile string, flagSpecs []string) ([]hyperion.MCPServerConfig, error) {
+	out := make([]hyperion.MCPServerConfig, 0, len(inline)+len(flagSpecs))
+	for _, cfg := range inline {
+		out = append(out, cloneMCPServerConfig(cfg))
+	}
+	resolvedFile := resolveExistingResourcePath(workDir, strings.TrimSpace(configFile))
+	loadedMCP, err := LoadMCPServerConfigs(resolvedFile, flagSpecs)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, loadedMCP...)
+	return out, nil
 }
 
 type resourcesExtension struct {
@@ -124,13 +145,13 @@ type resourcesExtension struct {
 }
 
 var (
-	_ hydrion.Extension         = (*resourcesExtension)(nil)
-	_ hydrion.PromptContributor = (*resourcesExtension)(nil)
+	_ hyperion.Extension         = (*resourcesExtension)(nil)
+	_ hyperion.PromptContributor = (*resourcesExtension)(nil)
 )
 
 // NewResourcesExtension adapts LoadedResources into a cache-safe PromptContributor
 // Extension whose prompt sections are frozen at construction time.
-func NewResourcesExtension(res LoadedResources) hydrion.Extension {
+func NewResourcesExtension(res LoadedResources) hyperion.Extension {
 	return &resourcesExtension{
 		systemSection:     buildResourcesSystemSection(res.SystemPromptSections, res.Skills),
 		sessionEnvSection: strings.Join(filterNonEmptySections(res.SessionEnvSections), "\n\n"),
@@ -139,7 +160,7 @@ func NewResourcesExtension(res LoadedResources) hydrion.Extension {
 
 func (e *resourcesExtension) Name() string           { return resourcesExtensionName }
 func (e *resourcesExtension) Tools() []model.ToolDef { return nil }
-func (e *resourcesExtension) BeforeModelCall(context.Context, *hydrion.OutboundCall) error {
+func (e *resourcesExtension) BeforeModelCall(context.Context, *hyperion.OutboundCall) error {
 	return nil
 }
 func (e *resourcesExtension) AfterModelCall(context.Context, model.Response, time.Time) error {
@@ -157,20 +178,69 @@ func buildResourcesSystemSection(sections []string, skills []SkillDoc) string {
 	return strings.Join(parts, "\n\n")
 }
 
-func formatSkillsSection(skills []SkillDoc) string {
-	var normalized []SkillDoc
+// FormatAvailableSkillsIndex formats normalized file-backed skills into a compact
+// <available_skills> index for progressive on-demand loading via readSpan.
+func FormatAvailableSkillsIndex(skills []SkillDoc) string {
+	var entries []SkillDoc
 	for _, skill := range skills {
-		if doc, ok := normalizeSkillDoc(skill); ok {
-			normalized = append(normalized, doc)
+		doc, ok := normalizeSkillDoc(skill)
+		if !ok || doc.Path == "" {
+			continue
+		}
+		entries = append(entries, doc)
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("<available_skills>\n")
+	b.WriteString("When a task matches a skill below, read its SKILL.md with readSpan before proceeding.\n")
+	for _, skill := range entries {
+		desc := compactSkillDescription(skill.Description, maxSkillDescRunes)
+		if desc != "" {
+			fmt.Fprintf(&b, "- %s: %s (path: %s)\n", skill.Name, desc, skill.Path)
+		} else {
+			fmt.Fprintf(&b, "- %s (path: %s)\n", skill.Name, skill.Path)
 		}
 	}
-	if len(normalized) == 0 {
+	b.WriteString("</available_skills>")
+	return b.String()
+}
+
+func formatSkillsSection(skills []SkillDoc) string {
+	var indexed []SkillDoc
+	var inlined []SkillDoc
+	for _, skill := range skills {
+		doc, ok := normalizeSkillDoc(skill)
+		if !ok {
+			continue
+		}
+		if doc.Path != "" && !doc.InlineInSystemPrompt {
+			indexed = append(indexed, doc)
+		} else {
+			inlined = append(inlined, doc)
+		}
+	}
+
+	var parts []string
+	if indexBlock := FormatAvailableSkillsIndex(indexed); indexBlock != "" {
+		parts = append(parts, indexBlock)
+	}
+	if inlinedBlock := formatInlinedSkillsBlock(inlined); inlinedBlock != "" {
+		parts = append(parts, inlinedBlock)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func formatInlinedSkillsBlock(skills []SkillDoc) string {
+	if len(skills) == 0 {
 		return ""
 	}
 
 	var b strings.Builder
 	b.WriteString("## Loaded Skills\n")
-	for _, skill := range normalized {
+	for _, skill := range skills {
 		fmt.Fprintf(&b, "\n<skill name=%q", skill.Name)
 		if skill.Description != "" {
 			fmt.Fprintf(&b, " description=%q", skill.Description)
@@ -185,7 +255,29 @@ func formatSkillsSection(skills []SkillDoc) string {
 	return strings.TrimSpace(b.String())
 }
 
-func loadSkillsFromPath(path string) ([]SkillDoc, []Diagnostic) {
+func compactSkillDescription(desc string, maxRunes int) string {
+	singleLine := strings.Join(strings.Fields(desc), " ")
+	if singleLine == "" || maxRunes <= 0 {
+		return singleLine
+	}
+	runes := []rune(singleLine)
+	if len(runes) <= maxRunes {
+		return singleLine
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return strings.TrimSpace(string(runes[:maxRunes-3])) + "..."
+}
+
+func canonicalSkillPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return filepath.Clean(path)
+}
+
+func loadSkillsFromPath(path string, inlineContent bool) ([]SkillDoc, []Diagnostic) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, []Diagnostic{{
@@ -203,7 +295,7 @@ func loadSkillsFromPath(path string) ([]SkillDoc, []Diagnostic) {
 				Message:  "skill path is not a regular file",
 			}}
 		}
-		doc, diags := readSkillFile(path)
+		doc, diags := readSkillFile(path, inlineContent)
 		if doc == nil {
 			return nil, diags
 		}
@@ -233,7 +325,7 @@ func loadSkillsFromPath(path string) ([]SkillDoc, []Diagnostic) {
 			if statErr != nil || !nestedInfo.Mode().IsRegular() {
 				continue
 			}
-			doc, fileDiags := readSkillFile(nestedSkill)
+			doc, fileDiags := readSkillFile(nestedSkill, inlineContent)
 			diags = append(diags, fileDiags...)
 			if doc != nil {
 				docs = append(docs, *doc)
@@ -243,7 +335,7 @@ func loadSkillsFromPath(path string) ([]SkillDoc, []Diagnostic) {
 		if !strings.EqualFold(filepath.Ext(entry.Name()), ".md") {
 			continue
 		}
-		doc, fileDiags := readSkillFile(entryPath)
+		doc, fileDiags := readSkillFile(entryPath, inlineContent)
 		diags = append(diags, fileDiags...)
 		if doc != nil {
 			docs = append(docs, *doc)
@@ -252,7 +344,7 @@ func loadSkillsFromPath(path string) ([]SkillDoc, []Diagnostic) {
 	return docs, diags
 }
 
-func readSkillFile(path string) (*SkillDoc, []Diagnostic) {
+func readSkillFile(path string, inlineContent bool) (*SkillDoc, []Diagnostic) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, []Diagnostic{{
@@ -263,6 +355,31 @@ func readSkillFile(path string) (*SkillDoc, []Diagnostic) {
 		}}
 	}
 	defer f.Close()
+
+	if !inlineContent {
+		raw, readErr := io.ReadAll(io.LimitReader(f, maxSkillFrontmatterRead))
+		if readErr != nil {
+			return nil, []Diagnostic{{
+				Severity: SeverityWarning,
+				Source:   path,
+				Message:  fmt.Sprintf("failed to read skill file: %v", readErr),
+				Err:      readErr,
+			}}
+		}
+		name, desc, _ := frontmatter.ParseSkill(string(raw))
+		doc := SkillDoc{
+			Name:                 name,
+			Description:          desc,
+			Path:                 path,
+			Content:              "",
+			InlineInSystemPrompt: false,
+		}
+		normalized, ok := normalizeSkillDoc(doc)
+		if !ok {
+			return nil, nil
+		}
+		return &normalized, nil
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxSkillDocBytes+1))
 	if err != nil {
@@ -276,7 +393,7 @@ func readSkillFile(path string) (*SkillDoc, []Diagnostic) {
 
 	var diags []Diagnostic
 	if len(raw) > maxSkillDocBytes {
-		raw = raw[:maxSkillDocBytes]
+		raw = trimUTF8Bytes(raw, maxSkillDocBytes)
 		diags = append(diags, Diagnostic{
 			Severity: SeverityWarning,
 			Source:   path,
@@ -285,6 +402,7 @@ func readSkillFile(path string) (*SkillDoc, []Diagnostic) {
 	}
 
 	doc := parseSkillMarkdown(path, string(raw))
+	doc.InlineInSystemPrompt = true
 	normalized, ok := normalizeSkillDoc(doc)
 	if !ok {
 		return nil, diags
@@ -292,8 +410,22 @@ func readSkillFile(path string) (*SkillDoc, []Diagnostic) {
 	return &normalized, diags
 }
 
+func trimUTF8Bytes(raw []byte, maxBytes int) []byte {
+	if maxBytes <= 0 {
+		return nil
+	}
+	if len(raw) <= maxBytes {
+		return raw
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(raw[cut]) {
+		cut--
+	}
+	return raw[:cut]
+}
+
 func parseSkillMarkdown(path, raw string) SkillDoc {
-	name, desc, body := parseSkillFrontmatter(raw)
+	name, desc, body := frontmatter.ParseSkill(raw)
 	if name == "" {
 		name = deriveSkillNameFromPath(path)
 	}
@@ -303,42 +435,6 @@ func parseSkillMarkdown(path, raw string) SkillDoc {
 		Path:        path,
 		Content:     strings.TrimSpace(body),
 	}
-}
-
-func parseSkillFrontmatter(raw string) (name, description, body string) {
-	trimmedRaw := strings.TrimPrefix(raw, "\ufeff")
-	normalized := strings.ReplaceAll(trimmedRaw, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
-	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
-		return "", "", trimmedRaw
-	}
-	endIdx := -1
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "---" {
-			endIdx = i
-			break
-		}
-	}
-	if endIdx < 0 {
-		return "", "", trimmedRaw
-	}
-
-	for _, line := range lines[1:endIdx] {
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(k))
-		val := unquoteTOMLValue(strings.TrimSpace(v))
-		switch key {
-		case "name":
-			name = strings.TrimSpace(val)
-		case "description":
-			description = strings.TrimSpace(val)
-		}
-	}
-	body = strings.Join(lines[endIdx+1:], "\n")
-	return name, description, body
 }
 
 func deriveSkillNameFromPath(path string) string {
@@ -362,7 +458,8 @@ func normalizeSkillDoc(skill SkillDoc) (SkillDoc, bool) {
 	skill.Description = strings.TrimSpace(skill.Description)
 	skill.Path = strings.TrimSpace(skill.Path)
 	skill.Name = strings.TrimSpace(skill.Name)
-	if skill.Content == "" {
+	indexOnly := skill.Path != "" && !skill.InlineInSystemPrompt
+	if !indexOnly && skill.Content == "" {
 		return SkillDoc{}, false
 	}
 	if skill.Name == "" {
@@ -403,10 +500,89 @@ func resolveExistingResourcePath(workDir, rawPath string) string {
 	return rawPath
 }
 
-func cloneMCPServerConfig(cfg hydrion.MCPServerConfig) hydrion.MCPServerConfig {
+// DiscoverLocalMCPConfigs discovers optional MCP server configs from
+// <homeDir>/.hyperion/mcp.json and <workDir>/.hyperion/mcp.json (workspace overrides global).
+// Missing files are skipped; read/parse errors emit warning Diagnostics instead of failing.
+func DiscoverLocalMCPConfigs(homeDir, workDir string) ([]hyperion.MCPServerConfig, []Diagnostic) {
+	var paths []string
+	var globalClean string
+	if h := strings.TrimSpace(homeDir); h != "" {
+		gp := filepath.Join(h, ".hyperion", "mcp.json")
+		globalClean = filepath.Clean(gp)
+		paths = append(paths, gp)
+	}
+	if w := strings.TrimSpace(workDir); w != "" {
+		wp := filepath.Join(w, ".hyperion", "mcp.json")
+		if filepath.Clean(wp) != globalClean {
+			paths = append(paths, wp)
+		}
+	}
+
+	var layers [][]hyperion.MCPServerConfig
+	var diags []Diagnostic
+	for _, path := range paths {
+		if _, statErr := os.Stat(path); statErr != nil {
+			if os.IsNotExist(statErr) {
+				continue
+			}
+			diags = append(diags, Diagnostic{
+				Severity: SeverityWarning,
+				Source:   path,
+				Message:  fmt.Sprintf("failed to stat mcp config: %v", statErr),
+				Err:      statErr,
+			})
+			continue
+		}
+		cfgs, loadErr := hyperion.LoadMCPConfigFile(path)
+		if loadErr != nil {
+			diags = append(diags, Diagnostic{
+				Severity: SeverityWarning,
+				Source:   path,
+				Message:  fmt.Sprintf("failed to load mcp config: %v", loadErr),
+				Err:      loadErr,
+			})
+			continue
+		}
+		for i := range cfgs {
+			cfgs[i].SkipOnConnectError = true
+		}
+		layers = append(layers, cfgs)
+	}
+	return mergeMCPServerConfigs(layers...), diags
+}
+
+func mergeMCPServerConfigs(layers ...[]hyperion.MCPServerConfig) []hyperion.MCPServerConfig {
+	byName := make(map[string]hyperion.MCPServerConfig)
+	for _, layer := range layers {
+		for _, cfg := range layer {
+			name := strings.TrimSpace(cfg.Name)
+			if name == "" || cfg.Disabled {
+				continue
+			}
+			cp := cloneMCPServerConfig(cfg)
+			cp.Name = name
+			byName[name] = cp
+		}
+	}
+	if len(byName) == 0 {
+		return nil
+	}
+	names := slices.Sorted(maps.Keys(byName))
+	out := make([]hyperion.MCPServerConfig, 0, len(names))
+	for _, name := range names {
+		out = append(out, byName[name])
+	}
+	return out
+}
+
+func cloneMCPServerConfig(cfg hyperion.MCPServerConfig) hyperion.MCPServerConfig {
 	cfg.Args = slices.Clone(cfg.Args)
 	if cfg.Env != nil {
 		cfg.Env = maps.Clone(cfg.Env)
 	}
+	if cfg.Headers != nil {
+		cfg.Headers = maps.Clone(cfg.Headers)
+	}
+	cfg.ExcludeTools = slices.Clone(cfg.ExcludeTools)
 	return cfg
 }

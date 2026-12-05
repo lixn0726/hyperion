@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"hydrion"
+	"hyperion"
 )
 
 // SessionMode specifies whether a session runs in memory, creates a new trace, or resumes an existing trace.
@@ -28,7 +28,7 @@ type SessionTarget struct {
 	BaseTraceDir string
 	TraceRoot    string
 	SessionID    string
-	ResumeMeta   *hydrion.SessionMeta
+	ResumeMeta   *hyperion.SessionMeta
 }
 
 // ForkOptions configures how SessionManager.Fork or Runtime.Fork clones a prefix of a trace.
@@ -39,7 +39,7 @@ type ForkOptions struct {
 	NewSessionID    string
 	BeforeTurn      int // > 0: keeps turns < BeforeTurn (BeforeTurn == 1 produces a valid 0-turn fork)
 	UpToTurn        int // > 0: inclusive turn cut (keeps turns <= UpToTurn)
-	UpToSeq         int // > 0: inclusive seq cut; rejects mid-tool-pair cuts with hydrion.ErrInvalidForkBoundary
+	UpToSeq         int // > 0: inclusive seq cut; rejects mid-tool-pair cuts with hyperion.ErrInvalidForkBoundary
 	AllWorkspaces   bool
 }
 
@@ -48,14 +48,16 @@ type ReplayPlanOptions struct {
 	WorkDirOverride  string
 	ReadOnly         bool
 	ReadOnlyExplicit bool
-	AllWorkspaces    bool
+	// AllowWrites permits replaying steps from a writable session (re-executes side effects).
+	AllowWrites   bool
+	AllWorkspaces bool
 }
 
 // ReplayPlan contains the resolved trace location, metadata, workspace, and read-only mode for Replay.
 type ReplayPlan struct {
-	Location   hydrion.TracedSessionLocation
-	Meta       hydrion.SessionMeta
-	ReplayOpts hydrion.ReplayOptions
+	Location   hyperion.TracedSessionLocation
+	Meta       hyperion.SessionMeta
+	ReplayOpts hyperion.ReplayOptions
 	WorkDir    string
 	ReadOnly   bool
 }
@@ -65,7 +67,7 @@ type SessionManager struct {
 	baseTraceDir string
 }
 
-// DefaultTraceDir returns <homeDir>/.hydrion/traces (falling back to os.UserHomeDir when homeDir is blank).
+// DefaultTraceDir returns <homeDir>/.hyperion/traces (falling back to os.UserHomeDir when homeDir is blank).
 func DefaultTraceDir(homeDir string) string {
 	home := strings.TrimSpace(homeDir)
 	if home == "" {
@@ -76,7 +78,7 @@ func DefaultTraceDir(homeDir string) string {
 	if home == "" {
 		return ""
 	}
-	return filepath.Join(home, ".hydrion", "traces")
+	return filepath.Join(home, ".hyperion", "traces")
 }
 
 // DefaultWorkDir returns the current process working directory, falling back to ".".
@@ -118,7 +120,7 @@ func (m *SessionManager) Create(workDir, explicitTraceDir string) SessionTarget 
 	if trimmed := strings.TrimSpace(explicitTraceDir); trimmed != "" {
 		traceRoot = trimmed
 	} else if baseDir != "" {
-		traceRoot = hydrion.WorkspaceTraceDir(baseDir, wd)
+		traceRoot = hyperion.WorkspaceTraceDir(baseDir, wd)
 	}
 
 	return SessionTarget{
@@ -140,7 +142,7 @@ func (m *SessionManager) Open(workDir, query string, allWorkspaces bool) (Sessio
 	if err != nil {
 		return SessionTarget{}, err
 	}
-	loaded, err := hydrion.LoadTrace(loc.TraceRoot, loc.SessionID)
+	loaded, err := hyperion.LoadTrace(loc.TraceRoot, loc.SessionID)
 	if err != nil {
 		return SessionTarget{}, err
 	}
@@ -173,13 +175,13 @@ func (m *SessionManager) forkFromLocation(sourceTraceRoot, sourceSessionID, sour
 	targetTraceRoot := strings.TrimSpace(opts.TargetTraceRoot)
 	if targetTraceRoot == "" {
 		if baseDir := m.BaseTraceDir(); baseDir != "" && effectiveWorkDir != "" {
-			targetTraceRoot = hydrion.WorkspaceTraceDir(baseDir, effectiveWorkDir)
+			targetTraceRoot = hyperion.WorkspaceTraceDir(baseDir, effectiveWorkDir)
 		} else {
 			targetTraceRoot = sourceTraceRoot
 		}
 	}
 
-	forkedLoc, err := hydrion.ForkTrace(sourceTraceRoot, sourceSessionID, hydrion.ForkTraceOptions{
+	forkedLoc, err := hyperion.ForkTrace(sourceTraceRoot, sourceSessionID, hyperion.ForkTraceOptions{
 		TargetTraceRoot: targetTraceRoot,
 		NewSessionID:    opts.NewSessionID,
 		WorkDir:         targetWorkDir,
@@ -191,7 +193,7 @@ func (m *SessionManager) forkFromLocation(sourceTraceRoot, sourceSessionID, sour
 		return SessionTarget{}, err
 	}
 
-	loaded, err := hydrion.LoadTrace(forkedLoc.TraceRoot, forkedLoc.SessionID)
+	loaded, err := hyperion.LoadTrace(forkedLoc.TraceRoot, forkedLoc.SessionID)
 	if err != nil {
 		return SessionTarget{}, err
 	}
@@ -207,48 +209,48 @@ func (m *SessionManager) forkFromLocation(sourceTraceRoot, sourceSessionID, sour
 }
 
 // List discovers saved sessions under BaseTraceDir, optionally filtered to filterWorkDir unless includeAll is true.
-func (m *SessionManager) List(filterWorkDir string, includeAll bool) ([]hydrion.TracedSessionLocation, error) {
+func (m *SessionManager) List(filterWorkDir string, includeAll bool) ([]hyperion.TracedSessionLocation, error) {
 	baseDir := m.BaseTraceDir()
 	if baseDir == "" {
-		return nil, errors.New("hydrion/sdk: trace directory is required to list sessions")
+		return nil, errors.New("hyperion/sdk: trace directory is required to list sessions")
 	}
-	return hydrion.DiscoverTraces(baseDir, strings.TrimSpace(filterWorkDir), includeAll)
+	return hyperion.DiscoverTraces(baseDir, strings.TrimSpace(filterWorkDir), includeAll)
 }
 
 // Find resolves query against saved sessions under BaseTraceDir, classifying missing
 // and ambiguous matches with ErrSessionNotFound and ErrSessionAmbiguous.
-func (m *SessionManager) Find(preferredWorkDir, query string, allWorkspaces bool) (hydrion.TracedSessionLocation, error) {
+func (m *SessionManager) Find(preferredWorkDir, query string, allWorkspaces bool) (hyperion.TracedSessionLocation, error) {
 	baseDir := m.BaseTraceDir()
 	if baseDir == "" {
-		return hydrion.TracedSessionLocation{}, fmt.Errorf("%w: trace directory is required", ErrSessionNotFound)
+		return hyperion.TracedSessionLocation{}, fmt.Errorf("%w: trace directory is required", ErrSessionNotFound)
 	}
 	scopeDir := strings.TrimSpace(preferredWorkDir)
 	if allWorkspaces {
 		scopeDir = ""
 	}
-	loc, err := hydrion.FindTraceLocation(baseDir, scopeDir, query)
+	loc, err := hyperion.FindTraceLocation(baseDir, scopeDir, query)
 	if err != nil {
-		return hydrion.TracedSessionLocation{}, classifySessionFindError(err)
+		return hyperion.TracedSessionLocation{}, classifySessionFindError(err)
 	}
 	return loc, nil
 }
 
 // ReadHistory locates query and loads its full persisted trace history.
-func (m *SessionManager) ReadHistory(preferredWorkDir, query string, allWorkspaces bool) (*hydrion.LoadedTrace, error) {
+func (m *SessionManager) ReadHistory(preferredWorkDir, query string, allWorkspaces bool) (*hyperion.LoadedTrace, error) {
 	loc, err := m.Find(preferredWorkDir, query, allWorkspaces)
 	if err != nil {
 		return nil, err
 	}
-	return hydrion.LoadTrace(loc.TraceRoot, loc.SessionID)
+	return hyperion.LoadTrace(loc.TraceRoot, loc.SessionID)
 }
 
 // Inspect locates query and returns a reconstructed SessionInspection for auditing.
-func (m *SessionManager) Inspect(preferredWorkDir, query string, allWorkspaces bool) (*hydrion.SessionInspection, error) {
+func (m *SessionManager) Inspect(preferredWorkDir, query string, allWorkspaces bool) (*hyperion.SessionInspection, error) {
 	loc, err := m.Find(preferredWorkDir, query, allWorkspaces)
 	if err != nil {
 		return nil, err
 	}
-	return hydrion.InspectTrace(loc.TraceRoot, loc.SessionID)
+	return hyperion.InspectTrace(loc.TraceRoot, loc.SessionID)
 }
 
 // PlanReplay resolves query and determines the effective workspace and read-only policy
@@ -258,16 +260,17 @@ func (m *SessionManager) PlanReplay(preferredWorkDir, query string, opts ReplayP
 	if err != nil {
 		return ReplayPlan{}, err
 	}
-	loaded, err := hydrion.LoadTrace(loc.TraceRoot, loc.SessionID)
+	loaded, err := hyperion.LoadTrace(loc.TraceRoot, loc.SessionID)
 	if err != nil {
 		return ReplayPlan{}, err
 	}
 
-	var replayOpts hydrion.ReplayOptions
+	var replayOpts hyperion.ReplayOptions
 	if override := strings.TrimSpace(opts.WorkDirOverride); override != "" {
 		replayOpts.WorkDir = override
 	}
-	sessionReadOnly := strings.TrimSpace(loaded.Meta.Sandbox.Filesystem) == hydrion.FilesystemWorkspaceRO
+	replayOpts.AllowWrites = opts.AllowWrites
+	sessionReadOnly := strings.TrimSpace(loaded.Meta.Sandbox.Filesystem) == hyperion.FilesystemWorkspaceRO
 	effectiveReadOnly := opts.ReadOnly || (!opts.ReadOnlyExplicit && sessionReadOnly)
 
 	return ReplayPlan{
@@ -281,8 +284,8 @@ func (m *SessionManager) PlanReplay(preferredWorkDir, query string, opts ReplayP
 
 // Replay executes either one step (stepNum > 0) or all recorded code steps (stepNum == 0)
 // from plan inside sandbox sb.
-func (m *SessionManager) Replay(ctx context.Context, sb hydrion.Sandbox, plan ReplayPlan, stepNum int) ([]hydrion.ExecResult, error) {
-	return hydrion.ReplayTraceWithOptions(ctx, sb, plan.Location.TraceRoot, plan.Location.SessionID, stepNum, plan.ReplayOpts)
+func (m *SessionManager) Replay(ctx context.Context, sb hyperion.Sandbox, plan ReplayPlan, stepNum int) ([]hyperion.ExecResult, error) {
+	return hyperion.ReplayTraceWithOptions(ctx, sb, plan.Location.TraceRoot, plan.Location.SessionID, stepNum, plan.ReplayOpts)
 }
 
 // ParseReplayTarget parses "<session>", "<session>:<step>", or "<session>" with a single

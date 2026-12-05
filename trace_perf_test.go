@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"bytes"
@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func TestTraceObserver_LiveFanOutReentrancyAndUnsubscribe(t *testing.T) {
@@ -179,7 +179,7 @@ func TestTraceObserver_LiveFanOutReentrancyAndUnsubscribe(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RecordModelChange: %v", err)
 	}
-	if err := tw.RecordTurnSummary(1, 2, model.Usage{InputTokens: 20, OutputTokens: 8}, "end_turn", ""); err != nil {
+	if err := tw.RecordTurnSummary(1, 2, model.Usage{InputTokens: 20, OutputTokens: 8}, "end_turn", "completed", ""); err != nil {
 		t.Fatalf("RecordTurnSummary: %v", err)
 	}
 
@@ -346,7 +346,7 @@ func TestTraceSummary_AtomicWritesUnderConcurrentListTracesAndFindLocation(t *te
 					recordReaderErr(err)
 					return
 				}
-				if err := writer.RecordTurnSummary(turn, 1, model.Usage{InputTokens: 10, OutputTokens: 4}, "end_turn", ""); err != nil {
+				if err := writer.RecordTurnSummary(turn, 1, model.Usage{InputTokens: 10, OutputTokens: 4}, "end_turn", "completed", ""); err != nil {
 					recordReaderErr(err)
 					return
 				}
@@ -617,7 +617,7 @@ func TestTraceTailSanitize_FastPathLargeFileCrashRecoveryAndSeedCache(t *testing
 			}); err != nil {
 				t.Fatalf("RecordAssistantMessage(%d): %v", turn, err)
 			}
-			if err := tw.RecordTurnSummary(turn, 0, model.Usage{InputTokens: 10, OutputTokens: 5}, "end_turn", ""); err != nil {
+			if err := tw.RecordTurnSummary(turn, 0, model.Usage{InputTokens: 10, OutputTokens: 5}, "end_turn", "completed", ""); err != nil {
 				t.Fatalf("RecordTurnSummary(%d): %v", turn, err)
 			}
 		}

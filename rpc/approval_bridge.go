@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"hydrion"
+	"hyperion"
 )
 
 const (
@@ -42,7 +42,7 @@ type pendingApproval struct {
 	ch     chan approvalDecision
 }
 
-// ApprovalBridge maps hydrion.Approver calls onto bidirectional RPC
+// ApprovalBridge maps hyperion.Approver calls onto bidirectional RPC
 // approval_request / approval_response / approval_resolved frames.
 // It always fails closed when unbound, timed out, canceled, or disconnected.
 type ApprovalBridge struct {
@@ -56,7 +56,7 @@ type ApprovalBridge struct {
 }
 
 // NewApprovalBridge creates a standalone ApprovalBridge that can be injected
-// into hydrion/sdk via Approver() before constructing rpc.Server.
+// into hyperion/sdk via Approver() before constructing rpc.Server.
 func NewApprovalBridge(opts ApprovalBridgeOptions) *ApprovalBridge {
 	timeout := opts.Timeout
 	if timeout == 0 {
@@ -88,9 +88,9 @@ func (b *ApprovalBridge) unbind() {
 	b.mu.Unlock()
 }
 
-// Approver returns a fail-closed hydrion.Approver backed by this bridge.
-func (b *ApprovalBridge) Approver() hydrion.Approver {
-	return func(ctx context.Context, req hydrion.ApprovalRequest) (bool, string) {
+// Approver returns a fail-closed hyperion.Approver backed by this bridge.
+func (b *ApprovalBridge) Approver() hyperion.Approver {
+	return func(ctx context.Context, req hyperion.ApprovalRequest) (bool, string) {
 		if b == nil {
 			return false, "rpc approval bridge is not configured"
 		}
@@ -98,7 +98,7 @@ func (b *ApprovalBridge) Approver() hydrion.Approver {
 	}
 }
 
-func (b *ApprovalBridge) requestApproval(ctx context.Context, req hydrion.ApprovalRequest) (bool, string) {
+func (b *ApprovalBridge) requestApproval(ctx context.Context, req hyperion.ApprovalRequest) (bool, string) {
 	b.mu.Lock()
 	emit := b.emit
 	if emit == nil {
@@ -140,7 +140,7 @@ func (b *ApprovalBridge) requestApproval(ctx context.Context, req hydrion.Approv
 	}
 	if err := emit(wireReq); err != nil {
 		b.popPending(reqID)
-		return false, hydrion.ScrubText(fmt.Sprintf("failed to emit approval request: %v", err))
+		return false, hyperion.ScrubText(fmt.Sprintf("failed to emit approval request: %v", err))
 	}
 
 	var timerC <-chan time.Time
@@ -178,7 +178,7 @@ func (b *ApprovalBridge) resolveLocally(entry *pendingApproval, reason, source s
 		dec := <-entry.ch
 		return dec.allow, dec.reason
 	}
-	scrubbedReason := hydrion.ScrubText(reason)
+	scrubbedReason := hyperion.ScrubText(reason)
 	if emit != nil {
 		_ = emit(ApprovalResolvedEvent{
 			Type:      EventTypeApprovalResolved,
@@ -207,7 +207,7 @@ func (b *ApprovalBridge) Resolve(requestID string, allow bool, reason string) er
 	if !ok {
 		return NewRPCError(ErrCodeNotFound, fmt.Sprintf("unknown or expired approval request %q", id))
 	}
-	scrubbedReason := hydrion.ScrubText(reason)
+	scrubbedReason := hyperion.ScrubText(reason)
 	entry.ch <- approvalDecision{
 		allow:  allow,
 		reason: scrubbedReason,
@@ -233,7 +233,7 @@ func (b *ApprovalBridge) FailAll(reason string) {
 	if b == nil {
 		return
 	}
-	finalReason := hydrion.ScrubText(cmp.Or(strings.TrimSpace(reason), "approval bridge closed"))
+	finalReason := hyperion.ScrubText(cmp.Or(strings.TrimSpace(reason), "approval bridge closed"))
 
 	b.mu.Lock()
 	entries := make([]*pendingApproval, 0, len(b.pending))
@@ -269,7 +269,7 @@ func scrubRawJSON(raw json.RawMessage) json.RawMessage {
 	if len(trimmed) == 0 {
 		return nil
 	}
-	scrubbed := []byte(hydrion.ScrubText(string(trimmed)))
+	scrubbed := []byte(hyperion.ScrubText(string(trimmed)))
 	if json.Valid(scrubbed) {
 		return scrubbed
 	}

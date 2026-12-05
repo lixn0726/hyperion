@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -144,7 +144,7 @@ func writeWorkspaceFile(workDir, reqPath, content string) (any, error) {
 }
 
 func writeAtomically(target string, content []byte) error {
-	stagedFile, err := os.CreateTemp(filepath.Dir(target), ".hydrion-write-*")
+	stagedFile, err := os.CreateTemp(filepath.Dir(target), ".hyperion-write-*")
 	if err != nil {
 		return err
 	}

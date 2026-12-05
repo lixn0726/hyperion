@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"bytes"
@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hydrion/internal/scrub"
+	"hyperion/internal/scrub"
 )
 
 // RiskLevel classifies whether a host capability only reads state or mutates it.
@@ -188,6 +188,17 @@ func (b *HostBridge) Capabilities() []Capability {
 	return out
 }
 
+func (b *HostBridge) hasMCPCapabilities() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, c := range b.ordered {
+		if isMCPCapability(c) {
+			return true
+		}
+	}
+	return false
+}
+
 // RegisterCapability validates and dynamically mounts a new capability onto HostBridge.
 func (b *HostBridge) RegisterCapability(capDef Capability) error {
 	if b == nil {
@@ -216,6 +227,94 @@ func (b *HostBridge) UseMiddleware(mw CapabilityMiddleware) {
 	b.mu.Lock()
 	b.middlewares = append(b.middlewares, mw)
 	b.mu.Unlock()
+}
+
+// SetApprover replaces the active Approver callback in a thread-safe manner.
+func (b *HostBridge) SetApprover(approver Approver) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.approver = approver
+	b.mu.Unlock()
+}
+
+// ReplaceCapabilities validates and atomically swaps the full set of mounted host capabilities.
+// Existing MCP client connections stay alive while capability visibility tracks mode transitions.
+func (b *HostBridge) ReplaceCapabilities(caps []Capability) error {
+	if b == nil {
+		return errors.New("host bridge is nil")
+	}
+	capMap, ordered, err := validateCapabilities(caps)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.caps = capMap
+	b.ordered = ordered
+	b.mu.Unlock()
+	return nil
+}
+
+// InvokeDirect invokes a mounted capability directly in-process using the provided step bearer
+// token, applying the same authentication, authorization, middleware, and audit pipeline as /rpc.
+func (b *HostBridge) InvokeDirect(ctx context.Context, bearerToken, capability string, rawArgs json.RawMessage) (any, error) {
+	if b == nil {
+		return nil, errors.New("host bridge is nil")
+	}
+	tok, ok := b.authenticate("Bearer " + strings.TrimSpace(bearerToken))
+	if !ok {
+		return nil, errors.New("unauthorized")
+	}
+	capability = strings.TrimSpace(capability)
+	if capability == "" {
+		return nil, errors.New("capability is required")
+	}
+	trimmed := bytes.TrimSpace(rawArgs)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		rawArgs = json.RawMessage(`{}`)
+	} else {
+		rawArgs = trimmed
+	}
+
+	b.mu.RLock()
+	capDef, found := b.caps[capability]
+	b.mu.RUnlock()
+	if !found && capability == mcpDescribeCapabilityName && b.hasMCPCapabilities() {
+		capDef = Capability{
+			Namespace: "mcp",
+			Name:      "describe",
+			Risk:      RiskReadOnly,
+			Invoke: func(_ context.Context, args json.RawMessage) (any, error) {
+				return describeMCPCapabilities(b.Capabilities(), args)
+			},
+		}
+		found = true
+	}
+	if !found {
+		return nil, fmt.Errorf("unknown capability %s", capability)
+	}
+
+	seq := int(tok.seq.Add(1))
+	approval, deniedReason := b.authorizeCall(ctx, tok, capDef, rawArgs)
+	if deniedReason != "" {
+		b.emitDeniedRecord(tok.turn, tok.step, seq, capDef, rawArgs, deniedReason)
+		return nil, fmt.Errorf("capability %s denied: %s", capDef.FullName(), deniedReason)
+	}
+
+	res, rec, err := b.runTimedCall(ctx, tok.turn, tok.step, seq, capDef, approval, rawArgs, func(callCtx context.Context, callArgs json.RawMessage) (any, error) {
+		if capDef.Invoke == nil {
+			return nil, errors.New("capability has no handler")
+		}
+		return capDef.Invoke(callCtx, callArgs)
+	})
+	if err != nil {
+		b.emitRecord(rec)
+		return nil, err
+	}
+	rec.ResultPreview = buildResultPreview(res)
+	b.emitRecord(rec)
+	return res, nil
 }
 
 // SetOnCall sets an optional callback invoked after each authorized or denied RPC call.
@@ -306,6 +405,17 @@ func (b *HostBridge) serveRPC(w http.ResponseWriter, r *http.Request) {
 	b.mu.RLock()
 	capDef, ok := b.caps[req.Capability]
 	b.mu.RUnlock()
+	if !ok && req.Capability == mcpDescribeCapabilityName && b.hasMCPCapabilities() {
+		capDef = Capability{
+			Namespace: "mcp",
+			Name:      "describe",
+			Risk:      RiskReadOnly,
+			Invoke: func(_ context.Context, args json.RawMessage) (any, error) {
+				return describeMCPCapabilities(b.Capabilities(), args)
+			},
+		}
+		ok = true
+	}
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": scrub.ScrubText("unknown capability " + req.Capability)})
 		return
@@ -373,10 +483,13 @@ func (b *HostBridge) authorizeCall(ctx context.Context, tok *stepTokenEntry, cap
 	if capDef.Risk == RiskReadOnly {
 		return "auto", ""
 	}
-	if b.approver == nil {
+	b.mu.RLock()
+	approver := b.approver
+	b.mu.RUnlock()
+	if approver == nil {
 		return "", "no approver configured"
 	}
-	allowed, reason := b.approver(ctx, ApprovalRequest{Turn: tok.turn, Step: tok.step, Capability: capDef.FullName(), Risk: capDef.Risk, Args: args})
+	allowed, reason := approver(ctx, ApprovalRequest{Turn: tok.turn, Step: tok.step, Capability: capDef.FullName(), Risk: capDef.Risk, Args: args})
 	if allowed {
 		return "approved", ""
 	}

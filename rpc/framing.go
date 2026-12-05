@@ -1,7 +1,7 @@
-// Package rpc implements Hydrion's LF-JSONL wire protocol, headless RPC server,
+// Package rpc implements Hyperion's LF-JSONL wire protocol, headless RPC server,
 // one-shot JSON output mode, stdout exclusivity guard, approval/dialog bridges,
 // and first-party Go RPC client using only the Go standard library plus root
-// hydrion and hydrion/model types.
+// hyperion and hyperion/model types.
 package rpc
 
 import (

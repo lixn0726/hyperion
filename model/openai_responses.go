@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"hydrion/internal/scrub"
+	"hyperion/internal/scrub"
 )
 
 const defaultOpenAIResponsesBaseURL = "https://api.openai.com/v1"
@@ -68,15 +68,16 @@ func resolveOpenAIResponsesEndpoint(baseURL string) string {
 }
 
 type responsesTool struct {
-	Type        string         `json:"type"`
-	Name        string         `json:"name"`
-	Description string         `json:"description,omitempty"`
-	Parameters  map[string]any `json:"parameters"`
+	Type        string `json:"type"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Parameters  any    `json:"parameters"`
 }
 
 type responsesContentPart struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
 }
 
 type responsesMessageItem struct {
@@ -139,15 +140,11 @@ func convertResponsesTools(tools []ToolDef) []responsesTool {
 	}
 	out := make([]responsesTool, len(tools))
 	for i, t := range tools {
-		params := t.Parameters
-		if params == nil {
-			params = map[string]any{}
-		}
 		out[i] = responsesTool{
 			Type:        "function",
 			Name:        t.Name,
 			Description: t.Description,
-			Parameters:  params,
+			Parameters:  OrderedToolParameters(t.Parameters),
 		}
 	}
 	return out
@@ -168,24 +165,26 @@ func convertResponsesInput(msgs []Message) []any {
 
 func convertResponsesUser(blocks []Block) []any {
 	var out []any
-	var textParts []responsesContentPart
+	var seg []Block
 
-	flushText := func() {
-		if len(textParts) == 0 {
+	flushSeg := func() {
+		if len(seg) == 0 {
 			return
 		}
-		out = append(out, responsesMessageItem{
-			Type:    "message",
-			Role:    "user",
-			Content: textParts,
-		})
-		textParts = nil
+		if parts := buildResponsesUserParts(seg); len(parts) > 0 {
+			out = append(out, responsesMessageItem{
+				Type:    "message",
+				Role:    "user",
+				Content: parts,
+			})
+		}
+		seg = nil
 	}
 
 	for _, b := range blocks {
 		switch b.Kind {
 		case BlockToolResult:
-			flushText()
+			flushSeg()
 			out = append(out, responsesFunctionCallOutputItem{
 				Type:   "function_call_output",
 				CallID: b.ToolUseID,
@@ -193,15 +192,38 @@ func convertResponsesUser(blocks []Block) []any {
 			})
 		case BlockThinking:
 			continue
+		case BlockImage:
+			if isValidImageBlock(b) {
+				seg = append(seg, b)
+			}
 		default:
-			textParts = append(textParts, responsesContentPart{
-				Type: "input_text",
-				Text: b.Text,
-			})
+			seg = append(seg, b)
 		}
 	}
-	flushText()
+	flushSeg()
 	return out
+}
+
+func buildResponsesUserParts(blocks []Block) []responsesContentPart {
+	hasImage := slices.ContainsFunc(blocks, isValidImageBlock)
+	parts := make([]responsesContentPart, 0, len(blocks))
+	for _, b := range blocks {
+		if isValidImageBlock(b) {
+			parts = append(parts, responsesContentPart{
+				Type:     "input_image",
+				ImageURL: imageDataURL(b),
+			})
+			continue
+		}
+		if hasImage && b.Text == "" {
+			continue
+		}
+		parts = append(parts, responsesContentPart{
+			Type: "input_text",
+			Text: b.Text,
+		})
+	}
+	return parts
 }
 
 func convertResponsesAssistant(blocks []Block) []any {

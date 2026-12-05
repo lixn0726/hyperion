@@ -4,14 +4,14 @@ import (
 	"context"
 	"time"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 // JSONSession is the minimal session contract required by one-shot JSON mode
-// (WriteJSONMode). Both *hydrion.Session and SDK session adapters satisfy it.
+// (WriteJSONMode). Both *hyperion.Session and SDK session adapters satisfy it.
 type JSONSession interface {
-	RunTurn(ctx context.Context, prompt string, onEvent func(hydrion.Event)) (hydrion.TurnResult, error)
+	RunTurn(ctx context.Context, prompt string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error)
 }
 
 // SessionBackend is the narrow active-session seam consumed by rpc.Server.
@@ -21,13 +21,20 @@ type SessionBackend interface {
 	FollowUp(text string) error
 	ClearQueue() (steering, followUp []string)
 	Abort()
-	Compact(ctx context.Context, instructions string) (hydrion.CompactionResult, error)
-	Messages() []hydrion.SequencedMessage
+	Compact(ctx context.Context, instructions string) (hyperion.CompactionResult, error)
+	Messages() []hyperion.SequencedMessage
 	State() StateData
 }
 
+// MultimodalSessionBackend is an optional SessionBackend extension for turns
+// and mid-turn steers carrying structured content blocks (such as images).
+type MultimodalSessionBackend interface {
+	RunTurnWithBlocks(ctx context.Context, prompt string, blocks []model.Block, onEvent func(hyperion.Event)) (hyperion.TurnResult, error)
+	SteerWithBlocks(text string, blocks []model.Block) error
+}
+
 // RuntimeBackend is the narrow runtime management seam consumed by rpc.Server.
-// Package rpc intentionally avoids importing hydrion/sdk so core protocol types
+// Package rpc intentionally avoids importing hyperion/sdk so core protocol types
 // remain decoupled from SDK bootstrapping.
 type RuntimeBackend interface {
 	Session() SessionBackend
@@ -41,26 +48,42 @@ type RuntimeBackend interface {
 	Close(ctx context.Context) error
 }
 
-// StateData is the wire payload returned by get_state, new_session, switch_session, and fork.state.
+// SwitchSessionOptionsBackend is an optional RuntimeBackend extension that
+// applies model, thinking level, read-only, edit-approval, safety mode, and
+// sandbox runtime overrides during switch_session.
+type SwitchSessionOptionsBackend interface {
+	SwitchSessionWithParams(ctx context.Context, req SwitchSessionParams) (StateData, error)
+}
+
+// ModeControlBackend is an optional RuntimeBackend extension that updates
+// the active session's safety mode and/or sandbox runtime while idle.
+type ModeControlBackend interface {
+	SetMode(ctx context.Context, req SetModeParams) (StateData, error)
+}
+
+// StateData is the wire payload returned by get_state, set_mode, new_session, switch_session, and fork.state.
 type StateData struct {
-	ProtocolVersion int                 `json:"protocol_version"`
-	SessionID       string              `json:"session_id"`
-	WorkDir         string              `json:"work_dir"`
-	TraceDir        string              `json:"trace_dir,omitempty"`
-	TraceFile       string              `json:"trace_file,omitempty"`
-	Provider        string              `json:"provider"`
-	Model           string              `json:"model"`
-	ReasoningEffort string              `json:"reasoning_effort,omitempty"`
-	ReadOnly        bool                `json:"read_only"`
-	Busy            bool                `json:"busy"`
-	ActiveTurnID    string              `json:"active_turn_id,omitempty"`
-	Turns           int                 `json:"turns"`
-	Steps           int                 `json:"steps"`
-	Messages        int                 `json:"messages"`
-	PendingSteering int                 `json:"pending_steering"`
-	PendingFollowUp int                 `json:"pending_follow_up"`
-	TotalUsage      model.Usage         `json:"total_usage"`
-	Sandbox         hydrion.SandboxSpec `json:"sandbox"`
+	ProtocolVersion int                     `json:"protocol_version"`
+	SessionID       string                  `json:"session_id"`
+	WorkDir         string                  `json:"work_dir"`
+	TraceDir        string                  `json:"trace_dir,omitempty"`
+	TraceFile       string                  `json:"trace_file,omitempty"`
+	Provider        string                  `json:"provider"`
+	Model           string                  `json:"model"`
+	ReasoningEffort string                  `json:"reasoning_effort,omitempty"`
+	ReadOnly        bool                    `json:"read_only"`
+	SafetyMode      hyperion.SafetyMode     `json:"safety_mode,omitempty"`
+	SandboxRuntime  hyperion.SandboxRuntime `json:"sandbox_runtime,omitempty"`
+	Busy            bool                    `json:"busy"`
+	ActiveTurnID    string                  `json:"active_turn_id,omitempty"`
+	Turns           int                     `json:"turns"`
+	Steps           int                     `json:"steps"`
+	Messages        int                     `json:"messages"`
+	PendingSteering int                     `json:"pending_steering"`
+	PendingFollowUp int                     `json:"pending_follow_up"`
+	TotalUsage      model.Usage             `json:"total_usage"`
+	ContextWindow   int64                   `json:"context_window,omitempty"`
+	Sandbox         hyperion.SandboxSpec    `json:"sandbox"`
 }
 
 // SequencedMessageView is one message item returned by get_messages.
@@ -73,14 +96,15 @@ type SequencedMessageView struct {
 // ModelInfo describes one discoverable model returned by list_models.
 // Credentials and headers are intentionally absent from wire DTOs.
 type ModelInfo struct {
-	Provider       string   `json:"provider"`
-	ID             string   `json:"id"`
-	DisplayName    string   `json:"display_name,omitempty"`
-	API            string   `json:"api"`
-	Source         string   `json:"source,omitempty"`
-	Reasoning      bool     `json:"reasoning"`
-	ThinkingLevels []string `json:"thinking_levels,omitempty"`
-	ContextWindow  int64    `json:"context_window,omitempty"`
+	Provider        string   `json:"provider"`
+	ID              string   `json:"id"`
+	DisplayName     string   `json:"display_name,omitempty"`
+	API             string   `json:"api"`
+	Source          string   `json:"source,omitempty"`
+	Reasoning       bool     `json:"reasoning"`
+	ThinkingLevels  []string `json:"thinking_levels,omitempty"`
+	DefaultThinking string   `json:"default_thinking,omitempty"`
+	ContextWindow   int64    `json:"context_window,omitempty"`
 }
 
 // SessionInfo summarizes one saved session returned by list_sessions.
@@ -101,7 +125,7 @@ type SessionInfo struct {
 // CompactionData is the wire payload for compact responses and compaction events.
 type CompactionData struct {
 	Performed     bool             `json:"performed"`
-	Kind          hydrion.PassKind `json:"kind"`
+	Kind          hyperion.PassKind `json:"kind"`
 	FirstKeptSeq  int              `json:"first_kept_seq"`
 	CompartmentID int              `json:"compartment_id"`
 	ArchivedCount int              `json:"archived_count"`
@@ -109,8 +133,8 @@ type CompactionData struct {
 	Usage         model.Usage      `json:"usage"`
 }
 
-// CompactionDataFromResult converts a root hydrion.CompactionResult into CompactionData.
-func CompactionDataFromResult(res hydrion.CompactionResult) CompactionData {
+// CompactionDataFromResult converts a root hyperion.CompactionResult into CompactionData.
+func CompactionDataFromResult(res hyperion.CompactionResult) CompactionData {
 	return CompactionData{
 		Performed:     res.Performed,
 		Kind:          res.Kind,
@@ -142,12 +166,21 @@ type ListSessionsParams struct {
 	AllWorkspaces bool   `json:"all_workspaces,omitempty"`
 }
 
+// SetModeParams carries stdin parameters for the set_mode command.
+type SetModeParams struct {
+	SafetyMode     hyperion.SafetyMode     `json:"safety_mode,omitempty"`
+	SandboxRuntime hyperion.SandboxRuntime `json:"sandbox_runtime,omitempty"`
+}
+
 // NewSessionParams carries stdin parameters for new_session.
 type NewSessionParams struct {
-	WorkDir         string `json:"work_dir,omitempty"`
-	Model           string `json:"model,omitempty"`
-	ReasoningEffort string `json:"reasoning_effort,omitempty"`
-	ReadOnly        *bool  `json:"read_only,omitempty"`
+	WorkDir          string                  `json:"work_dir,omitempty"`
+	Model            string                  `json:"model,omitempty"`
+	ReasoningEffort  string                  `json:"reasoning_effort,omitempty"`
+	ReadOnly         *bool                   `json:"read_only,omitempty"`
+	ApprovalForEdits *bool                   `json:"approval_for_edits,omitempty"`
+	SafetyMode       hyperion.SafetyMode     `json:"safety_mode,omitempty"`
+	SandboxRuntime   hyperion.SandboxRuntime `json:"sandbox_runtime,omitempty"`
 }
 
 // ForkParams carries stdin parameters for fork.

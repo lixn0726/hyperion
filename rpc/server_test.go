@@ -14,20 +14,23 @@ import (
 	"testing"
 	"time"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
 type fakeSession struct {
-	mu           sync.Mutex
-	state        StateData
-	messages     []hydrion.SequencedMessage
-	steering     []string
-	followUp     []string
-	abortCount   int
-	onRunTurn    func(ctx context.Context, s *fakeSession, prompt string, onEvent func(hydrion.Event)) (hydrion.TurnResult, error)
-	onCompact    func(ctx context.Context, instructions string) (hydrion.CompactionResult, error)
-	activeCancel context.CancelFunc
+	mu               sync.Mutex
+	state            StateData
+	messages         []hyperion.SequencedMessage
+	steering         []string
+	steeredBlocks    [][]model.Block
+	followUp         []string
+	lastPromptBlocks []model.Block
+	approvalForEdits bool
+	abortCount       int
+	onRunTurn        func(ctx context.Context, s *fakeSession, prompt string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error)
+	onCompact        func(ctx context.Context, instructions string) (hyperion.CompactionResult, error)
+	activeCancel     context.CancelFunc
 }
 
 func newFakeSession(id string) *fakeSession {
@@ -41,16 +44,24 @@ func newFakeSession(id string) *fakeSession {
 			Provider:        "anthropic",
 			Model:           "anthropic/claude-sonnet",
 			ReasoningEffort: "medium",
-			Sandbox:         hydrion.SandboxSpec{Name: "fake", Language: "ts", Filesystem: hydrion.FilesystemWorkspaceRW},
+			SafetyMode:      hyperion.SafetyModeAuto,
+			SandboxRuntime:  hyperion.SandboxRuntimeBun,
+			ContextWindow:   200000,
+			Sandbox:         hyperion.SandboxSpec{Name: "fake", Language: "ts", Filesystem: hyperion.FilesystemWorkspaceRW},
 		},
 	}
 }
 
-func (s *fakeSession) RunTurn(ctx context.Context, prompt string, onEvent func(hydrion.Event)) (hydrion.TurnResult, error) {
+func (s *fakeSession) RunTurn(ctx context.Context, prompt string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
+	return s.RunTurnWithBlocks(ctx, prompt, nil, onEvent)
+}
+
+func (s *fakeSession) RunTurnWithBlocks(ctx context.Context, prompt string, blocks []model.Block, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	s.mu.Lock()
 	s.activeCancel = cancel
 	s.state.Busy = true
+	s.lastPromptBlocks = slices.Clone(blocks)
 	hook := s.onRunTurn
 	s.mu.Unlock()
 
@@ -73,30 +84,35 @@ func (s *fakeSession) RunTurn(ctx context.Context, prompt string, onEvent func(h
 	turnID := fmt.Sprintf("t%d", turn)
 	s.state.ActiveTurnID = turnID
 	seq := len(s.messages) + 1
+	userBlocks := make([]model.Block, 0, 1+len(blocks))
+	if prompt != "" || len(blocks) == 0 {
+		userBlocks = append(userBlocks, model.Block{Kind: model.BlockText, Text: prompt})
+	}
+	userBlocks = append(userBlocks, blocks...)
 	s.messages = append(s.messages,
-		hydrion.SequencedMessage{Seq: seq, Msg: model.Message{Role: model.RoleUser, Blocks: []model.Block{{Kind: model.BlockText, Text: prompt}}}},
-		hydrion.SequencedMessage{Seq: seq + 1, Msg: model.Message{Role: model.RoleAssistant, Blocks: []model.Block{{Kind: model.BlockText, Text: "echo:" + prompt}}}},
+		hyperion.SequencedMessage{Seq: seq, Msg: model.Message{Role: model.RoleUser, Blocks: userBlocks}},
+		hyperion.SequencedMessage{Seq: seq + 1, Msg: model.Message{Role: model.RoleAssistant, Blocks: []model.Block{{Kind: model.BlockText, Text: "echo:" + prompt}}}},
 	)
 	s.state.Messages = len(s.messages)
 	s.mu.Unlock()
 
-	onEvent(hydrion.Event{Kind: hydrion.EventTurnStart, Turn: turn, TurnID: turnID, Prompt: prompt})
-	onEvent(hydrion.Event{Kind: hydrion.EventTextDelta, Turn: turn, TurnID: turnID, Text: "echo:" + prompt})
-	res := hydrion.TurnResult{
+	onEvent(hyperion.Event{Kind: hyperion.EventTurnStart, Turn: turn, TurnID: turnID, Prompt: prompt})
+	onEvent(hyperion.Event{Kind: hyperion.EventTextDelta, Turn: turn, TurnID: turnID, Text: "echo:" + prompt})
+	res := hyperion.TurnResult{
 		Turn:       turn,
 		TurnID:     turnID,
 		Steps:      1,
 		Reply:      "echo:" + prompt,
 		StopReason: "end_turn",
-		Outcome:    hydrion.TurnCompleted,
+		Outcome:    hyperion.TurnCompleted,
 		Usage:      model.Usage{InputTokens: 12, OutputTokens: 6},
 	}
-	onEvent(hydrion.Event{
-		Kind:       hydrion.EventTurnEnd,
+	onEvent(hyperion.Event{
+		Kind:       hyperion.EventTurnEnd,
 		Turn:       turn,
 		TurnID:     turnID,
 		Step:       1,
-		Outcome:    hydrion.TurnCompleted,
+		Outcome:    hyperion.TurnCompleted,
 		StopReason: "end_turn",
 		Reply:      res.Reply,
 		TurnUsage:  res.Usage,
@@ -105,14 +121,25 @@ func (s *fakeSession) RunTurn(ctx context.Context, prompt string, onEvent func(h
 }
 
 func (s *fakeSession) Steer(text string) error {
+	return s.SteerWithBlocks(text, nil)
+}
+
+func (s *fakeSession) SteerWithBlocks(text string, blocks []model.Block) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.steering = append(s.steering, text)
+	if len(blocks) > 0 {
+		s.steeredBlocks = append(s.steeredBlocks, slices.Clone(blocks))
+	}
 	s.state.PendingSteering = len(s.steering)
 	return nil
 }
 
 func (s *fakeSession) FollowUp(text string) error {
+	return s.FollowUpWithBlocks(text, nil)
+}
+
+func (s *fakeSession) FollowUpWithBlocks(text string, _ []model.Block) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.followUp = append(s.followUp, text)
@@ -142,16 +169,16 @@ func (s *fakeSession) Abort() {
 	}
 }
 
-func (s *fakeSession) Compact(ctx context.Context, instructions string) (hydrion.CompactionResult, error) {
+func (s *fakeSession) Compact(ctx context.Context, instructions string) (hyperion.CompactionResult, error) {
 	s.mu.Lock()
 	hook := s.onCompact
 	s.mu.Unlock()
 	if hook != nil {
 		return hook(ctx, instructions)
 	}
-	return hydrion.CompactionResult{
+	return hyperion.CompactionResult{
 		Performed:     true,
-		Kind:          hydrion.PassHardFold,
+		Kind:          hyperion.PassHardFold,
 		FirstKeptSeq:  3,
 		CompartmentID: 1,
 		ArchivedCount: 2,
@@ -160,7 +187,7 @@ func (s *fakeSession) Compact(ctx context.Context, instructions string) (hydrion
 	}, nil
 }
 
-func (s *fakeSession) Messages() []hydrion.SequencedMessage {
+func (s *fakeSession) Messages() []hyperion.SequencedMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.messages)
@@ -268,6 +295,23 @@ func (r *fakeRuntime) SetThinkingLevel(_ context.Context, level string) (string,
 	return level, nil
 }
 
+func (r *fakeRuntime) SetMode(_ context.Context, req SetModeParams) (StateData, error) {
+	r.mu.Lock()
+	sess := r.active
+	r.mu.Unlock()
+	sess.mu.Lock()
+	if req.SafetyMode != "" {
+		sess.state.SafetyMode = req.SafetyMode
+		sess.state.ReadOnly = req.SafetyMode == hyperion.SafetyModeReadOnly
+	}
+	if req.SandboxRuntime != "" {
+		sess.state.SandboxRuntime = req.SandboxRuntime
+	}
+	st := sess.state
+	sess.mu.Unlock()
+	return st, nil
+}
+
 func (r *fakeRuntime) ListSessions(_ context.Context, req ListSessionsParams) ([]SessionInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -308,19 +352,67 @@ func (r *fakeRuntime) NewSession(_ context.Context, req NewSessionParams) (State
 	}
 	if req.ReadOnly != nil {
 		ns.state.ReadOnly = *req.ReadOnly
+		if *req.ReadOnly {
+			ns.state.SafetyMode = hyperion.SafetyModeReadOnly
+		} else if ns.state.SafetyMode == hyperion.SafetyModeReadOnly {
+			ns.state.SafetyMode = hyperion.SafetyModeAuto
+		}
+	}
+	if req.ApprovalForEdits != nil {
+		ns.approvalForEdits = *req.ApprovalForEdits
+	}
+	if req.SafetyMode != "" {
+		ns.state.SafetyMode = req.SafetyMode
+		ns.state.ReadOnly = req.SafetyMode == hyperion.SafetyModeReadOnly
+	}
+	if req.SandboxRuntime != "" {
+		ns.state.SandboxRuntime = req.SandboxRuntime
 	}
 	r.sessions[id] = ns
 	r.active = ns
 	return ns.State(), nil
 }
 
-func (r *fakeRuntime) SwitchSession(_ context.Context, sessionID, _ string) (StateData, error) {
+func (r *fakeRuntime) SwitchSession(ctx context.Context, sessionID, traceRoot string) (StateData, error) {
+	return r.SwitchSessionWithParams(ctx, SwitchSessionParams{
+		SessionID: sessionID,
+		TraceRoot: traceRoot,
+	})
+}
+
+func (r *fakeRuntime) SwitchSessionWithParams(_ context.Context, req SwitchSessionParams) (StateData, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	target, ok := r.sessions[sessionID]
+	target, ok := r.sessions[req.SessionID]
 	if !ok {
-		return StateData{}, NewRPCError(ErrCodeNotFound, fmt.Sprintf("session %q not found", sessionID))
+		return StateData{}, NewRPCError(ErrCodeNotFound, fmt.Sprintf("session %q not found", req.SessionID))
 	}
+	target.mu.Lock()
+	if req.Model != "" {
+		target.state.Model = req.Model
+	}
+	if req.ReasoningEffort != "" {
+		target.state.ReasoningEffort = req.ReasoningEffort
+	}
+	if req.ReadOnly != nil {
+		target.state.ReadOnly = *req.ReadOnly
+		if *req.ReadOnly {
+			target.state.SafetyMode = hyperion.SafetyModeReadOnly
+		} else if target.state.SafetyMode == hyperion.SafetyModeReadOnly {
+			target.state.SafetyMode = hyperion.SafetyModeAuto
+		}
+	}
+	if req.ApprovalForEdits != nil {
+		target.approvalForEdits = *req.ApprovalForEdits
+	}
+	if req.SafetyMode != "" {
+		target.state.SafetyMode = req.SafetyMode
+		target.state.ReadOnly = req.SafetyMode == hyperion.SafetyModeReadOnly
+	}
+	if req.SandboxRuntime != "" {
+		target.state.SandboxRuntime = req.SandboxRuntime
+	}
+	target.mu.Unlock()
 	r.active = target
 	return target.State(), nil
 }
@@ -485,7 +577,7 @@ func TestServerPromptResponseStrictlyBeforeTurnStart(t *testing.T) {
 			if env.Type == EventTypeTurnEnd {
 				turnEnds++
 				te, ok := env.AsTurnEnd()
-				if !ok || te.TurnID != "t1" || te.Outcome != hydrion.TurnCompleted {
+				if !ok || te.TurnID != "t1" || te.Outcome != hyperion.TurnCompleted {
 					t.Fatalf("unexpected turn_end: %+v", te)
 				}
 				break
@@ -506,7 +598,7 @@ func TestServerParseAndValidationErrorCodes(t *testing.T) {
 	rt := newFakeRuntime()
 	rt.forkHook = func(_ context.Context, req ForkParams) (ForkData, error) {
 		if req.ThroughSeq == 99 {
-			return ForkData{}, hydrion.ErrInvalidForkBoundary
+			return ForkData{}, hyperion.ErrInvalidForkBoundary
 		}
 		return ForkData{}, NewRPCError(ErrCodeInternal, "boom")
 	}
@@ -547,9 +639,15 @@ func TestServerParseAndValidationErrorCodes(t *testing.T) {
 		{"steer_idle", `{"id":"e5","type":"steer","message":"redirect"}`, ErrCodeNoActiveTurn, CmdSteer, "e5"},
 		{"follow_up_idle", `{"id":"e6","type":"follow_up","message":"next"}`, ErrCodeNoActiveTurn, CmdFollowUp, "e6"},
 		{"bad_thinking", `{"id":"e7","type":"set_thinking_level","level":"galaxy"}`, ErrCodeInvalidArgs, CmdSetThinkingLevel, "e7"},
+		{"empty_set_mode", `{"id":"e18","type":"set_mode"}`, ErrCodeInvalidArgs, CmdSetMode, "e18"},
+		{"bad_set_mode_safety", `{"id":"e19","type":"set_mode","safety_mode":"yolo"}`, ErrCodeInvalidArgs, CmdSetMode, "e19"},
+		{"bad_set_mode_runtime", `{"id":"e20","type":"set_mode","sandbox_runtime":"wasm"}`, ErrCodeInvalidArgs, CmdSetMode, "e20"},
+		{"bad_new_session_safety", `{"id":"e21","type":"new_session","safety_mode":"yolo"}`, ErrCodeInvalidArgs, CmdNewSession, "e21"},
+		{"bad_switch_safety", `{"id":"e22","type":"switch_session","session_id":"sess-1","safety_mode":"yolo"}`, ErrCodeInvalidArgs, CmdSwitchSession, "e22"},
 		{"empty_set_model", `{"id":"e8","type":"set_model","model":""}`, ErrCodeInvalidArgs, CmdSetModel, "e8"},
 		{"missing_model", `{"id":"e9","type":"set_model","model":"missing-model"}`, ErrCodeNotFound, CmdSetModel, "e9"},
 		{"empty_switch", `{"id":"e10","type":"switch_session","session_id":""}`, ErrCodeInvalidArgs, CmdSwitchSession, "e10"},
+		{"bad_switch_thinking", `{"id":"e17","type":"switch_session","session_id":"sess-1","reasoning_effort":"galaxy"}`, ErrCodeInvalidArgs, CmdSwitchSession, "e17"},
 		{"missing_switch", `{"id":"e11","type":"switch_session","session_id":"ghost"}`, ErrCodeNotFound, CmdSwitchSession, "e11"},
 		{"fork_mutually_exclusive", `{"id":"e12","type":"fork","before_turn":2,"through_seq":4}`, ErrCodeInvalidArgs, CmdFork, "e12"},
 		{"fork_invalid_boundary", `{"id":"e13","type":"fork","through_seq":99}`, ErrCodeInvalidArgs, CmdFork, "e13"},
@@ -589,7 +687,7 @@ func TestServerStreamingBehaviorAndSteerPreemption(t *testing.T) {
 	releaseTurn1 := make(chan struct{})
 
 	var callCount atomic.Int32
-	rt.active.onRunTurn = func(ctx context.Context, s *fakeSession, prompt string, onEvent func(hydrion.Event)) (hydrion.TurnResult, error) {
+	rt.active.onRunTurn = func(ctx context.Context, s *fakeSession, prompt string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
 		n := callCount.Add(1)
 		s.mu.Lock()
 		s.state.Turns++
@@ -597,25 +695,25 @@ func TestServerStreamingBehaviorAndSteerPreemption(t *testing.T) {
 		tid := fmt.Sprintf("t%d", turn)
 		s.mu.Unlock()
 
-		onEvent(hydrion.Event{Kind: hydrion.EventTurnStart, Turn: turn, TurnID: tid, Prompt: prompt})
+		onEvent(hyperion.Event{Kind: hyperion.EventTurnStart, Turn: turn, TurnID: tid, Prompt: prompt})
 		if n == 1 {
 			close(turn1Entered)
 			select {
 			case <-ctx.Done():
-				onEvent(hydrion.Event{
-					Kind:    hydrion.EventTurnEnd,
+				onEvent(hyperion.Event{
+					Kind:    hyperion.EventTurnEnd,
 					Turn:    turn,
 					TurnID:  tid,
-					Outcome: hydrion.TurnCanceled,
+					Outcome: hyperion.TurnCanceled,
 					Error:   ctx.Err().Error(),
 				})
-				return hydrion.TurnResult{Turn: turn, TurnID: tid, Outcome: hydrion.TurnCanceled}, ctx.Err()
+				return hyperion.TurnResult{Turn: turn, TurnID: tid, Outcome: hyperion.TurnCanceled}, ctx.Err()
 			case <-releaseTurn1:
 			}
 		}
-		onEvent(hydrion.Event{Kind: hydrion.EventTextDelta, Turn: turn, TurnID: tid, Text: "done:" + prompt})
-		res := hydrion.TurnResult{Turn: turn, TurnID: tid, Steps: 1, Reply: "done:" + prompt, StopReason: "end_turn", Outcome: hydrion.TurnCompleted}
-		onEvent(hydrion.Event{Kind: hydrion.EventTurnEnd, Turn: turn, TurnID: tid, Step: 1, Outcome: hydrion.TurnCompleted, StopReason: "end_turn", Reply: res.Reply})
+		onEvent(hyperion.Event{Kind: hyperion.EventTextDelta, Turn: turn, TurnID: tid, Text: "done:" + prompt})
+		res := hyperion.TurnResult{Turn: turn, TurnID: tid, Steps: 1, Reply: "done:" + prompt, StopReason: "end_turn", Outcome: hyperion.TurnCompleted}
+		onEvent(hyperion.Event{Kind: hyperion.EventTurnEnd, Turn: turn, TurnID: tid, Step: 1, Outcome: hyperion.TurnCompleted, StopReason: "end_turn", Reply: res.Reply})
 		return res, nil
 	}
 
@@ -711,7 +809,7 @@ func TestServerStreamingBehaviorAndSteerPreemption(t *testing.T) {
 
 	select {
 	case te1 := <-turn1CanceledCh:
-		if te1.Outcome != hydrion.TurnCanceled || te1.StopReason != "preempted" {
+		if te1.Outcome != hyperion.TurnCanceled || te1.StopReason != "preempted" {
 			t.Fatalf("expected t1 canceled/preempted, got %+v", te1)
 		}
 	case <-time.After(2 * time.Second):
@@ -720,7 +818,7 @@ func TestServerStreamingBehaviorAndSteerPreemption(t *testing.T) {
 
 	select {
 	case te2 := <-turn2CompletedCh:
-		if te2.Outcome != hydrion.TurnCompleted || te2.Reply != "done:urgent pivot" {
+		if te2.Outcome != hyperion.TurnCompleted || te2.Reply != "done:urgent pivot" {
 			t.Fatalf("unexpected t2 turn_end: %+v", te2)
 		}
 	case <-time.After(2 * time.Second):
@@ -744,11 +842,11 @@ func TestServerAbortActiveTurnAndContextCancelAndClosedCode(t *testing.T) {
 	t.Run("abort_active_turn", func(t *testing.T) {
 		rt := newFakeRuntime()
 		started := make(chan struct{})
-		rt.active.onRunTurn = func(ctx context.Context, _ *fakeSession, _ string, onEvent func(hydrion.Event)) (hydrion.TurnResult, error) {
-			onEvent(hydrion.Event{Kind: hydrion.EventTurnStart, Turn: 1, TurnID: "t1", Prompt: "wait"})
+		rt.active.onRunTurn = func(ctx context.Context, _ *fakeSession, _ string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
+			onEvent(hyperion.Event{Kind: hyperion.EventTurnStart, Turn: 1, TurnID: "t1", Prompt: "wait"})
 			close(started)
 			<-ctx.Done()
-			return hydrion.TurnResult{Turn: 1, TurnID: "t1", Outcome: hydrion.TurnCanceled}, ctx.Err()
+			return hyperion.TurnResult{Turn: 1, TurnID: "t1", Outcome: hyperion.TurnCanceled}, ctx.Err()
 		}
 
 		h := newPipeHarness(t, rt, nil, nil, 0)
@@ -775,7 +873,7 @@ func TestServerAbortActiveTurnAndContextCancelAndClosedCode(t *testing.T) {
 
 		select {
 		case te := <-turnEndCh:
-			if te.TurnID != "t1" || te.Outcome != hydrion.TurnCanceled {
+			if te.TurnID != "t1" || te.Outcome != hyperion.TurnCanceled {
 				t.Fatalf("unexpected canceled turn_end: %+v", te)
 			}
 		case <-time.After(2 * time.Second):
@@ -786,7 +884,7 @@ func TestServerAbortActiveTurnAndContextCancelAndClosedCode(t *testing.T) {
 	t.Run("closed_error_code_mapping", func(t *testing.T) {
 		rt := newFakeRuntime()
 		rt.setModelHook = func(_ context.Context, _ SetModelParams) (SetModelData, error) {
-			return SetModelData{}, hydrion.ErrSessionClosed
+			return SetModelData{}, hyperion.ErrSessionClosed
 		}
 		h := newPipeHarness(t, rt, nil, nil, 0)
 		client := NewClient(h.clientIn, h.clientOut)
@@ -801,11 +899,11 @@ func TestServerAbortActiveTurnAndContextCancelAndClosedCode(t *testing.T) {
 	t.Run("serve_context_cancel_drains_turn", func(t *testing.T) {
 		rt := newFakeRuntime()
 		started := make(chan struct{})
-		rt.active.onRunTurn = func(ctx context.Context, _ *fakeSession, _ string, onEvent func(hydrion.Event)) (hydrion.TurnResult, error) {
-			onEvent(hydrion.Event{Kind: hydrion.EventTurnStart, Turn: 1, TurnID: "t1", Prompt: "block"})
+		rt.active.onRunTurn = func(ctx context.Context, _ *fakeSession, _ string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
+			onEvent(hyperion.Event{Kind: hyperion.EventTurnStart, Turn: 1, TurnID: "t1", Prompt: "block"})
 			close(started)
 			<-ctx.Done()
-			return hydrion.TurnResult{Turn: 1, TurnID: "t1", Outcome: hydrion.TurnCanceled}, ctx.Err()
+			return hyperion.TurnResult{Turn: 1, TurnID: "t1", Outcome: hyperion.TurnCanceled}, ctx.Err()
 		}
 
 		serverIn, clientOut := io.Pipe()
@@ -843,7 +941,7 @@ func TestServerAbortActiveTurnAndContextCancelAndClosedCode(t *testing.T) {
 func TestApprovalBridgeAllowDenyTimeoutAndDisconnect(t *testing.T) {
 	t.Run("unbound_fail_closed", func(t *testing.T) {
 		b := NewApprovalBridge(ApprovalBridgeOptions{Timeout: time.Second})
-		allow, reason := b.Approver()(context.Background(), hydrion.ApprovalRequest{Capability: "mcp.test.write", Risk: hydrion.RiskMutating})
+		allow, reason := b.Approver()(context.Background(), hyperion.ApprovalRequest{Capability: "mcp.test.write", Risk: hyperion.RiskMutating})
 		if allow || reason == "" {
 			t.Fatalf("unbound bridge must fail closed, got allow=%v reason=%q", allow, reason)
 		}
@@ -870,11 +968,11 @@ func TestApprovalBridgeAllowDenyTimeoutAndDisconnect(t *testing.T) {
 			return false, "denied by policy"
 		})
 
-		allow, reason := ab.Approver()(context.Background(), hydrion.ApprovalRequest{
+		allow, reason := ab.Approver()(context.Background(), hyperion.ApprovalRequest{
 			Turn:       1,
 			Step:       2,
 			Capability: "mcp.allow.op",
-			Risk:       hydrion.RiskMutating,
+			Risk:       hyperion.RiskMutating,
 			Args:       json.RawMessage(`{"x":1}`),
 		})
 		if !allow || reason != "approved by user" {
@@ -885,11 +983,11 @@ func TestApprovalBridgeAllowDenyTimeoutAndDisconnect(t *testing.T) {
 			t.Fatalf("unexpected resolved event 1: %+v", ev1)
 		}
 
-		allow, reason = ab.Approver()(context.Background(), hydrion.ApprovalRequest{
+		allow, reason = ab.Approver()(context.Background(), hyperion.ApprovalRequest{
 			Turn:       1,
 			Step:       3,
 			Capability: "mcp.deny.op",
-			Risk:       hydrion.RiskMutating,
+			Risk:       hyperion.RiskMutating,
 		})
 		if allow || reason != "denied by policy" {
 			t.Fatalf("deny call got (%v, %q)", allow, reason)
@@ -925,11 +1023,11 @@ func TestApprovalBridgeAllowDenyTimeoutAndDisconnect(t *testing.T) {
 			}
 		})
 
-		allow, reason := ab.Approver()(context.Background(), hydrion.ApprovalRequest{
+		allow, reason := ab.Approver()(context.Background(), hyperion.ApprovalRequest{
 			Turn:       1,
 			Step:       1,
 			Capability: "mcp.slow.op",
-			Risk:       hydrion.RiskMutating,
+			Risk:       hyperion.RiskMutating,
 		})
 		if allow || !strings.Contains(reason, "timed out") {
 			t.Fatalf("expected timeout denial, got (%v, %q)", allow, reason)
@@ -969,11 +1067,11 @@ func TestApprovalBridgeAllowDenyTimeoutAndDisconnect(t *testing.T) {
 			cancel()
 		}()
 
-		allow, reason := ab.Approver()(reqCtx, hydrion.ApprovalRequest{
+		allow, reason := ab.Approver()(reqCtx, hyperion.ApprovalRequest{
 			Turn:       1,
 			Step:       1,
 			Capability: "mcp.cancel.op",
-			Risk:       hydrion.RiskMutating,
+			Risk:       hyperion.RiskMutating,
 		})
 		if allow || !strings.Contains(reason, "canceled") {
 			t.Fatalf("expected canceled denial, got (%v, %q)", allow, reason)
@@ -1016,11 +1114,11 @@ func TestApprovalBridgeAllowDenyTimeoutAndDisconnect(t *testing.T) {
 		})
 
 		// 1. Valid JSON args containing secrets must stay valid JSON with secrets redacted.
-		allow, reason := ab.Approver()(context.Background(), hydrion.ApprovalRequest{
+		allow, reason := ab.Approver()(context.Background(), hyperion.ApprovalRequest{
 			Turn:       1,
 			Step:       1,
 			Capability: "mcp.http.post",
-			Risk:       hydrion.RiskMutating,
+			Risk:       hyperion.RiskMutating,
 			Args:       json.RawMessage(fmt.Sprintf(`{"api_key":%q,"auth":%q,"note":"safe"}`, secretKey, secretBearer)),
 		})
 		if allow {
@@ -1048,11 +1146,11 @@ func TestApprovalBridgeAllowDenyTimeoutAndDisconnect(t *testing.T) {
 		}
 
 		// 2. Malformed raw args containing a secret must still redact and encode as valid JSON.
-		_, _ = ab.Approver()(context.Background(), hydrion.ApprovalRequest{
+		_, _ = ab.Approver()(context.Background(), hyperion.ApprovalRequest{
 			Turn:       1,
 			Step:       2,
 			Capability: "mcp.http.raw",
-			Risk:       hydrion.RiskMutating,
+			Risk:       hyperion.RiskMutating,
 			Args:       json.RawMessage(`{broken ` + secretKey),
 		})
 		reqEv2 := <-reqCh
@@ -1082,11 +1180,11 @@ func TestApprovalBridgeAllowDenyTimeoutAndDisconnect(t *testing.T) {
 		}
 		resCh := make(chan result, 1)
 		go func() {
-			a, r := ab.Approver()(context.Background(), hydrion.ApprovalRequest{
+			a, r := ab.Approver()(context.Background(), hyperion.ApprovalRequest{
 				Turn:       1,
 				Step:       1,
 				Capability: "mcp.disconnect.op",
-				Risk:       hydrion.RiskMutating,
+				Risk:       hyperion.RiskMutating,
 			})
 			resCh <- result{a, r}
 		}()
@@ -1175,13 +1273,13 @@ func TestServerOutOfOrderIDCorrelationAndCompactAbort(t *testing.T) {
 	compactStarted := make(chan struct{})
 	releaseCompact := make(chan struct{})
 
-	rt.active.onCompact = func(ctx context.Context, instructions string) (hydrion.CompactionResult, error) {
+	rt.active.onCompact = func(ctx context.Context, instructions string) (hyperion.CompactionResult, error) {
 		close(compactStarted)
 		select {
 		case <-ctx.Done():
-			return hydrion.CompactionResult{}, ctx.Err()
+			return hyperion.CompactionResult{}, ctx.Err()
 		case <-releaseCompact:
-			return hydrion.CompactionResult{Performed: true, Summary: "done:" + instructions}, nil
+			return hyperion.CompactionResult{Performed: true, Summary: "done:" + instructions}, nil
 		}
 	}
 
@@ -1291,12 +1389,12 @@ func TestServerOrderlyShutdownDrainsActiveWork(t *testing.T) {
 	waitingApproval := make(chan struct{})
 	approvalDenied := make(chan bool, 1)
 
-	rt.active.onRunTurn = func(ctx context.Context, _ *fakeSession, _ string, onEvent func(hydrion.Event)) (hydrion.TurnResult, error) {
-		onEvent(hydrion.Event{Kind: hydrion.EventTurnStart, Turn: 1, TurnID: "t1", Prompt: "need approval"})
+	rt.active.onRunTurn = func(ctx context.Context, _ *fakeSession, _ string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
+		onEvent(hyperion.Event{Kind: hyperion.EventTurnStart, Turn: 1, TurnID: "t1", Prompt: "need approval"})
 		close(waitingApproval)
-		allow, _ := ab.Approver()(ctx, hydrion.ApprovalRequest{Turn: 1, Step: 1, Capability: "mcp.test.mut", Risk: hydrion.RiskMutating})
+		allow, _ := ab.Approver()(ctx, hyperion.ApprovalRequest{Turn: 1, Step: 1, Capability: "mcp.test.mut", Risk: hyperion.RiskMutating})
 		approvalDenied <- !allow
-		return hydrion.TurnResult{Turn: 1, TurnID: "t1", Outcome: hydrion.TurnCanceled}, context.Canceled
+		return hyperion.TurnResult{Turn: 1, TurnID: "t1", Outcome: hyperion.TurnCanceled}, context.Canceled
 	}
 
 	h := newPipeHarness(t, rt, ab, nil, 0)
@@ -1365,5 +1463,385 @@ func TestServerOrderlyShutdownDrainsActiveWork(t *testing.T) {
 	}
 	if got := rt.closedCount.Load(); got != 1 {
 		t.Fatalf("backend.Close called %d times, want 1", got)
+	}
+}
+
+func TestServerUsageEventContextWindowAndCallUsage(t *testing.T) {
+	rt := newFakeRuntime()
+	rt.active.onRunTurn = func(_ context.Context, _ *fakeSession, prompt string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
+		onEvent(hyperion.Event{Kind: hyperion.EventTurnStart, Turn: 1, TurnID: "t1", Prompt: prompt})
+		onEvent(hyperion.Event{
+			Kind:       hyperion.EventUsage,
+			Turn:       1,
+			TurnID:     "t1",
+			CallUsage:  model.Usage{InputTokens: 50, OutputTokens: 10},
+			TurnUsage:  model.Usage{InputTokens: 50, OutputTokens: 10},
+			TotalUsage: model.Usage{InputTokens: 50, OutputTokens: 10},
+		})
+		onEvent(hyperion.Event{
+			Kind:       hyperion.EventUsage,
+			Turn:       1,
+			TurnID:     "t1",
+			CallUsage:  model.Usage{InputTokens: 80, OutputTokens: 20},
+			TurnUsage:  model.Usage{InputTokens: 130, OutputTokens: 30},
+			TotalUsage: model.Usage{InputTokens: 130, OutputTokens: 30},
+		})
+		return hyperion.TurnResult{
+			Turn:    1,
+			TurnID:  "t1",
+			Outcome: hyperion.TurnCompleted,
+			Usage:   model.Usage{InputTokens: 130, OutputTokens: 30},
+		}, nil
+	}
+
+	h := newPipeHarness(t, rt, nil, nil, 0)
+	client := NewClient(h.clientIn, h.clientOut)
+	defer client.Close()
+
+	var usages []UsageEvent
+	if _, err := client.PromptAndWait(context.Background(), "usage check", func(ev EventEnvelope) {
+		if u, ok := ev.AsUsage(); ok {
+			usages = append(usages, u)
+		}
+	}); err != nil {
+		t.Fatalf("PromptAndWait: %v", err)
+	}
+	if len(usages) != 2 {
+		t.Fatalf("got %d usage events, want 2", len(usages))
+	}
+	if usages[0].ContextWindow != 200000 || usages[1].ContextWindow != 200000 {
+		t.Fatalf("expected context_window=200000, got %+v", usages)
+	}
+	if usages[0].CallUsage.InputTokens != 50 || usages[1].CallUsage.InputTokens != 80 {
+		t.Fatalf("expected per-call CallUsage, got %+v", usages)
+	}
+	if usages[1].TurnUsage.InputTokens != 130 || usages[1].TotalUsage.OutputTokens != 30 {
+		t.Fatalf("unexpected cumulative TurnUsage/TotalUsage: %+v", usages[1])
+	}
+}
+
+func TestServerMultimodalPromptAndSteer(t *testing.T) {
+	rt := newFakeRuntime()
+	img := model.ImageBlock("image/png", "AQIDBA==")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	rt.active.onRunTurn = func(_ context.Context, s *fakeSession, prompt string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
+		n := calls.Add(1)
+		onEvent(hyperion.Event{Kind: hyperion.EventTurnStart, Turn: int(n), Prompt: prompt})
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		return hyperion.TurnResult{Turn: int(n), Outcome: hyperion.TurnCompleted, Reply: "done"}, nil
+	}
+
+	h := newPipeHarness(t, rt, nil, nil, 0)
+	client := NewClient(h.clientIn, h.clientOut)
+	defer client.Close()
+
+	ctx := context.Background()
+
+	// Empty message AND empty blocks must still fail with invalid_args.
+	if _, err := client.PromptWithParams(ctx, PromptParams{Message: "  "}); err == nil {
+		t.Fatal("expected invalid_args for empty prompt without blocks")
+	} else if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeInvalidArgs {
+		t.Fatalf("expected invalid_args, got %#v", err)
+	}
+	if _, err := client.SteerWithParams(ctx, SteerParams{Message: "  "}); err == nil {
+		t.Fatal("expected invalid_args for empty steer without blocks")
+	} else if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeInvalidArgs {
+		t.Fatalf("expected invalid_args, got %#v", err)
+	}
+
+	// Image-only prompt (empty message, non-empty blocks).
+	p1, err := client.PromptWithParams(ctx, PromptParams{
+		Message: "",
+		Blocks:  []model.Block{img},
+	})
+	if err != nil || p1.Disposition != DispositionStarted {
+		t.Fatalf("image-only PromptWithParams = %+v, err=%v", p1, err)
+	}
+	<-started
+
+	// StreamingSteer via prompt with empty message + blocks.
+	pSteer, err := client.PromptWithParams(ctx, PromptParams{
+		Blocks:            []model.Block{img},
+		StreamingBehavior: StreamingSteer,
+	})
+	if err != nil || pSteer.Disposition != DispositionQueued || pSteer.Queue != "steer" {
+		t.Fatalf("StreamingSteer PromptWithParams = %+v, err=%v", pSteer, err)
+	}
+
+	// Queued steer via steer command with empty message + blocks.
+	stRes, err := client.SteerWithParams(ctx, SteerParams{
+		Blocks: []model.Block{img},
+	})
+	if err != nil || stRes.Disposition != DispositionQueued {
+		t.Fatalf("queued SteerWithParams = %+v, err=%v", stRes, err)
+	}
+
+	close(release)
+
+	// Wait for t1 turn_end by starting preemptive image-only steer (or check state).
+	// Give t1 a brief moment or use Subscribe to await turn_end.
+	t1Done := make(chan struct{})
+	unsub := client.Subscribe(func(ev EventEnvelope) {
+		if ev.Type == EventTypeTurnEnd && ev.TurnID == p1.TurnID {
+			select {
+			case <-t1Done:
+			default:
+				close(t1Done)
+			}
+		}
+	})
+	if st, err := client.GetState(ctx); err == nil && !st.Busy {
+		select {
+		case <-t1Done:
+		default:
+			close(t1Done)
+		}
+	}
+	<-t1Done
+	unsub()
+
+	rt.active.mu.Lock()
+	gotPromptBlocks := slices.Clone(rt.active.lastPromptBlocks)
+	gotSteeredBlocks := slices.Clone(rt.active.steeredBlocks)
+	rt.active.mu.Unlock()
+	if len(gotPromptBlocks) != 1 || gotPromptBlocks[0].Kind != model.BlockImage {
+		t.Fatalf("expected 1 image block on prompt, got %+v", gotPromptBlocks)
+	}
+	if len(gotSteeredBlocks) != 2 {
+		t.Fatalf("expected 2 steered block batches, got %d", len(gotSteeredBlocks))
+	}
+
+	// Preemptive steer with blocks.
+	endCh := make(chan TurnEndEvent, 1)
+	client.Subscribe(func(ev EventEnvelope) {
+		if te, ok := ev.AsTurnEnd(); ok && te.TurnID == "t2" {
+			endCh <- te
+		}
+	})
+	preRes, err := client.SteerWithParams(ctx, SteerParams{
+		Blocks:  []model.Block{img},
+		Preempt: true,
+	})
+	if err != nil || preRes.Disposition != DispositionPreempted || preRes.TurnID != "t2" {
+		t.Fatalf("preempt SteerWithParams = %+v, err=%v", preRes, err)
+	}
+	<-endCh
+}
+
+type legacyOnlySession struct {
+	inner *fakeSession
+}
+
+func (s *legacyOnlySession) RunTurn(ctx context.Context, prompt string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
+	return s.inner.RunTurn(ctx, prompt, onEvent)
+}
+func (s *legacyOnlySession) Steer(text string) error                        { return s.inner.Steer(text) }
+func (s *legacyOnlySession) FollowUp(text string) error                     { return s.inner.FollowUp(text) }
+func (s *legacyOnlySession) ClearQueue() ([]string, []string)               { return s.inner.ClearQueue() }
+func (s *legacyOnlySession) Abort()                                         { s.inner.Abort() }
+func (s *legacyOnlySession) Compact(ctx context.Context, ins string) (hyperion.CompactionResult, error) {
+	return s.inner.Compact(ctx, ins)
+}
+func (s *legacyOnlySession) Messages() []hyperion.SequencedMessage { return s.inner.Messages() }
+func (s *legacyOnlySession) State() StateData                      { return s.inner.State() }
+
+type legacyOnlyRuntime struct {
+	inner *fakeRuntime
+	sess  *legacyOnlySession
+}
+
+func (r *legacyOnlyRuntime) Session() SessionBackend                 { return r.sess }
+func (r *legacyOnlyRuntime) ListModels(ctx context.Context) ([]ModelInfo, error) {
+	return r.inner.ListModels(ctx)
+}
+func (r *legacyOnlyRuntime) SetModel(ctx context.Context, req SetModelParams) (SetModelData, error) {
+	return r.inner.SetModel(ctx, req)
+}
+func (r *legacyOnlyRuntime) SetThinkingLevel(ctx context.Context, level string) (string, error) {
+	return r.inner.SetThinkingLevel(ctx, level)
+}
+func (r *legacyOnlyRuntime) ListSessions(ctx context.Context, req ListSessionsParams) ([]SessionInfo, error) {
+	return r.inner.ListSessions(ctx, req)
+}
+func (r *legacyOnlyRuntime) NewSession(ctx context.Context, req NewSessionParams) (StateData, error) {
+	return r.inner.NewSession(ctx, req)
+}
+func (r *legacyOnlyRuntime) SwitchSession(ctx context.Context, sessionID, traceRoot string) (StateData, error) {
+	return r.inner.SwitchSession(ctx, sessionID, traceRoot)
+}
+func (r *legacyOnlyRuntime) ForkSession(ctx context.Context, req ForkParams) (ForkData, error) {
+	return r.inner.ForkSession(ctx, req)
+}
+func (r *legacyOnlyRuntime) Close(ctx context.Context) error { return r.inner.Close(ctx) }
+
+func TestServerUnsupportedOptionalExtensions(t *testing.T) {
+	inner := newFakeRuntime()
+	rt := &legacyOnlyRuntime{inner: inner, sess: &legacyOnlySession{inner: inner.active}}
+	serverIn, clientOut := io.Pipe()
+	clientIn, serverOut := io.Pipe()
+	srv := NewServer(rt, ServerOptions{In: serverIn, Out: serverOut})
+	serveDone := make(chan error, 1)
+	go func() {
+		err := srv.Serve(context.Background())
+		_ = serverOut.Close()
+		serveDone <- err
+	}()
+	client := NewClient(clientIn, clientOut)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = srv.Close()
+		_ = clientIn.Close()
+		<-serveDone
+	})
+
+	ctx := context.Background()
+	img := model.ImageBlock("image/png", "AQID")
+
+	if _, err := client.PromptWithParams(ctx, PromptParams{Blocks: []model.Block{img}}); err == nil {
+		t.Fatal("expected unsupported error for multimodal prompt on legacy backend")
+	} else if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeUnsupported {
+		t.Fatalf("expected ErrCodeUnsupported, got %#v", err)
+	}
+
+	if _, err := client.SteerWithParams(ctx, SteerParams{Blocks: []model.Block{img}, Preempt: true}); err == nil {
+		t.Fatal("expected unsupported error for multimodal preempt steer on legacy backend")
+	} else if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeUnsupported {
+		t.Fatalf("expected ErrCodeUnsupported, got %#v", err)
+	}
+
+	ro := true
+	if _, err := client.SwitchSessionWithParams(ctx, SwitchSessionParams{SessionID: "sess-1", ReadOnly: &ro}); err == nil {
+		t.Fatal("expected unsupported error for switch_session overrides on legacy backend")
+	} else if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeUnsupported {
+		t.Fatalf("expected ErrCodeUnsupported, got %#v", err)
+	}
+
+	if _, err := client.SwitchSessionWithParams(ctx, SwitchSessionParams{SessionID: "sess-1", SafetyMode: hyperion.SafetyModeRequest}); err == nil {
+		t.Fatal("expected unsupported error for switch_session safety_mode override on legacy backend")
+	} else if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeUnsupported {
+		t.Fatalf("expected ErrCodeUnsupported, got %#v", err)
+	}
+
+	if _, err := client.SetMode(ctx, SetModeParams{SafetyMode: hyperion.SafetyModeTurbo}); err == nil {
+		t.Fatal("expected unsupported error for set_mode on legacy backend")
+	} else if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeUnsupported {
+		t.Fatalf("expected ErrCodeUnsupported, got %#v", err)
+	}
+
+	// Plain switch_session without overrides must still succeed on legacy RuntimeBackend.
+	if st, err := client.SwitchSession(ctx, "sess-1", ""); err != nil || st.SessionID != "sess-1" {
+		t.Fatalf("plain SwitchSession failed on legacy backend: %+v, err=%v", st, err)
+	}
+}
+
+func TestServerSetModeAndSessionModeOverrides(t *testing.T) {
+	rt := newFakeRuntime()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	rt.active.onRunTurn = func(_ context.Context, _ *fakeSession, prompt string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
+		onEvent(hyperion.Event{Kind: hyperion.EventTurnStart, Turn: 1, Prompt: prompt})
+		close(started)
+		<-release
+		return hyperion.TurnResult{Turn: 1, Outcome: hyperion.TurnCompleted, Reply: "done"}, nil
+	}
+
+	h := newPipeHarness(t, rt, nil, nil, 0)
+	client := NewClient(h.clientIn, h.clientOut)
+	defer client.Close()
+
+	ctx := context.Background()
+
+	// 1. Initial get_state reflects auto + bun.
+	st0, err := client.GetState(ctx)
+	if err != nil || st0.SafetyMode != hyperion.SafetyModeAuto || st0.SandboxRuntime != hyperion.SandboxRuntimeBun || st0.ReadOnly {
+		t.Fatalf("initial GetState = %+v, err=%v", st0, err)
+	}
+
+	// 2. set_mode updates safety_mode and sandbox_runtime, reflected by get_state.
+	st1, err := client.SetMode(ctx, SetModeParams{
+		SafetyMode:     hyperion.SafetyModeReadOnly,
+		SandboxRuntime: hyperion.SandboxRuntimeQuickJS,
+	})
+	if err != nil || st1.SafetyMode != hyperion.SafetyModeReadOnly || st1.SandboxRuntime != hyperion.SandboxRuntimeQuickJS || !st1.ReadOnly || st1.ProtocolVersion != ProtocolVersion {
+		t.Fatalf("SetMode(readonly, quickjs) = %+v, err=%v", st1, err)
+	}
+	got1, err := client.GetState(ctx)
+	if err != nil || got1.SafetyMode != hyperion.SafetyModeReadOnly || got1.SandboxRuntime != hyperion.SandboxRuntimeQuickJS || !got1.ReadOnly {
+		t.Fatalf("GetState after SetMode = %+v, err=%v", got1, err)
+	}
+
+	// 3. Partial set_mode (safety_mode only) preserves sandbox_runtime.
+	st2, err := client.SetMode(ctx, SetModeParams{SafetyMode: hyperion.SafetyModeRequest})
+	if err != nil || st2.SafetyMode != hyperion.SafetyModeRequest || st2.SandboxRuntime != hyperion.SandboxRuntimeQuickJS || st2.ReadOnly {
+		t.Fatalf("SetMode(request) = %+v, err=%v", st2, err)
+	}
+
+	// 4. Invalid set_mode returns invalid_args without mutating state.
+	if _, err := client.SetMode(ctx, SetModeParams{}); err == nil {
+		t.Fatal("expected invalid_args for empty SetMode")
+	} else if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeInvalidArgs {
+		t.Fatalf("expected invalid_args, got %#v", err)
+	}
+	if _, err := client.SetMode(ctx, SetModeParams{SafetyMode: "invalid"}); err == nil {
+		t.Fatal("expected invalid_args for invalid safety_mode")
+	} else if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeInvalidArgs {
+		t.Fatalf("expected invalid_args, got %#v", err)
+	}
+
+	// 5. Busy rejection while a turn is active.
+	endCh := make(chan TurnEndEvent, 1)
+	unsub := client.Subscribe(func(ev EventEnvelope) {
+		if te, ok := ev.AsTurnEnd(); ok {
+			endCh <- te
+		}
+	})
+	defer unsub()
+
+	if _, err := client.Prompt(ctx, "hold turn", StreamingReject); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	<-started
+
+	if _, err := client.SetMode(ctx, SetModeParams{SafetyMode: hyperion.SafetyModeTurbo}); err == nil {
+		t.Fatal("expected busy error for SetMode during active turn")
+	} else if rpcErr, ok := err.(*RPCError); !ok || rpcErr.Code != ErrCodeBusy {
+		t.Fatalf("expected ErrCodeBusy, got %#v", err)
+	}
+
+	close(release)
+	<-endCh
+
+	// Verify state was untouched by the rejected busy call.
+	afterBusy, err := client.GetState(ctx)
+	if err != nil || afterBusy.SafetyMode != hyperion.SafetyModeRequest {
+		t.Fatalf("GetState after rejected busy SetMode = %+v, err=%v", afterBusy, err)
+	}
+
+	// 6. new_session and switch_session with safety_mode and sandbox_runtime.
+	created, err := client.NewSession(ctx, NewSessionParams{
+		SafetyMode:     hyperion.SafetyModeTurbo,
+		SandboxRuntime: hyperion.SandboxRuntimeQuickJS,
+	})
+	if err != nil || created.SafetyMode != hyperion.SafetyModeTurbo || created.SandboxRuntime != hyperion.SandboxRuntimeQuickJS || created.ReadOnly {
+		t.Fatalf("NewSession(turbo, quickjs) = %+v, err=%v", created, err)
+	}
+
+	switched, err := client.SwitchSessionWithParams(ctx, SwitchSessionParams{
+		SessionID:      "sess-1",
+		SafetyMode:     hyperion.SafetyModeReadOnly,
+		SandboxRuntime: hyperion.SandboxRuntimeBun,
+	})
+	if err != nil || switched.SessionID != "sess-1" || switched.SafetyMode != hyperion.SafetyModeReadOnly || switched.SandboxRuntime != hyperion.SandboxRuntimeBun || !switched.ReadOnly {
+		t.Fatalf("SwitchSessionWithParams(readonly, bun) = %+v, err=%v", switched, err)
+	}
+	reflected, err := client.GetState(ctx)
+	if err != nil || reflected.SafetyMode != hyperion.SafetyModeReadOnly || reflected.SandboxRuntime != hyperion.SandboxRuntimeBun || !reflected.ReadOnly {
+		t.Fatalf("GetState after SwitchSessionWithParams = %+v, err=%v", reflected, err)
 	}
 }

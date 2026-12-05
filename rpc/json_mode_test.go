@@ -8,48 +8,48 @@ import (
 	"io"
 	"testing"
 
-	"hydrion"
-	"hydrion/model"
+	"hyperion"
+	"hyperion/model"
 )
 
-// Compile-time check that root *hydrion.Session directly satisfies JSONSession.
-var _ JSONSession = (*hydrion.Session)(nil)
+// Compile-time check that root *hyperion.Session directly satisfies JSONSession.
+var _ JSONSession = (*hyperion.Session)(nil)
 
 type stubJSONSession struct {
-	run func(ctx context.Context, prompt string, onEvent func(hydrion.Event)) (hydrion.TurnResult, error)
+	run func(ctx context.Context, prompt string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error)
 }
 
-func (s *stubJSONSession) RunTurn(ctx context.Context, prompt string, onEvent func(hydrion.Event)) (hydrion.TurnResult, error) {
+func (s *stubJSONSession) RunTurn(ctx context.Context, prompt string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
 	return s.run(ctx, prompt, onEvent)
 }
 
 func TestWriteJSONModeSuccess(t *testing.T) {
 	turn := 0
 	sess := &stubJSONSession{
-		run: func(_ context.Context, prompt string, onEvent func(hydrion.Event)) (hydrion.TurnResult, error) {
+		run: func(_ context.Context, prompt string, onEvent func(hyperion.Event)) (hyperion.TurnResult, error) {
 			turn++
 			tid := "t1"
 			if turn == 2 {
 				tid = "t2"
 			}
-			onEvent(hydrion.Event{Kind: hydrion.EventTurnStart, Turn: turn, TurnID: tid, Prompt: prompt})
-			onEvent(hydrion.Event{Kind: hydrion.EventTextDelta, Turn: turn, TurnID: tid, Text: "reply:"})
-			onEvent(hydrion.Event{Kind: hydrion.EventTextDelta, Turn: turn, TurnID: tid, Text: prompt})
-			res := hydrion.TurnResult{
+			onEvent(hyperion.Event{Kind: hyperion.EventTurnStart, Turn: turn, TurnID: tid, Prompt: prompt})
+			onEvent(hyperion.Event{Kind: hyperion.EventTextDelta, Turn: turn, TurnID: tid, Text: "reply:"})
+			onEvent(hyperion.Event{Kind: hyperion.EventTextDelta, Turn: turn, TurnID: tid, Text: prompt})
+			res := hyperion.TurnResult{
 				Turn:       turn,
 				TurnID:     tid,
 				Steps:      1,
 				Reply:      "reply:" + prompt,
 				StopReason: "end_turn",
-				Outcome:    hydrion.TurnCompleted,
+				Outcome:    hyperion.TurnCompleted,
 				Usage:      model.Usage{InputTokens: 10, OutputTokens: 5},
 			}
-			onEvent(hydrion.Event{
-				Kind:       hydrion.EventTurnEnd,
+			onEvent(hyperion.Event{
+				Kind:       hyperion.EventTurnEnd,
 				Turn:       turn,
 				TurnID:     tid,
 				Step:       1,
-				Outcome:    hydrion.TurnCompleted,
+				Outcome:    hyperion.TurnCompleted,
 				StopReason: "end_turn",
 				Reply:      res.Reply,
 				TurnUsage:  res.Usage,
@@ -66,7 +66,7 @@ func TestWriteJSONModeSuccess(t *testing.T) {
 			Provider:  "anthropic",
 			Model:     "claude-sonnet",
 			WorkDir:   "/tmp/ws",
-			Sandbox:   hydrion.SandboxSpec{Name: "local-bun", Language: "ts"},
+			Sandbox:   hyperion.SandboxSpec{Name: "local-bun", Language: "ts"},
 		},
 		Prompts: []string{"first", "second"},
 	})
@@ -89,7 +89,7 @@ func TestWriteJSONModeSuccess(t *testing.T) {
 	if err := json.Unmarshal(frames[0], &hdr); err != nil {
 		t.Fatalf("decode header: %v", err)
 	}
-	if hdr.Type != EventTypeSessionHeader || hdr.ProtocolVersion != ProtocolVersion || hdr.TraceVersion != hydrion.TraceFormatVersion || hdr.SessionID != "sess-1" {
+	if hdr.Type != EventTypeSessionHeader || hdr.ProtocolVersion != ProtocolVersion || hdr.TraceVersion != hyperion.TraceFormatVersion || hdr.SessionID != "sess-1" {
 		t.Fatalf("unexpected session_header: %+v", hdr)
 	}
 
@@ -98,7 +98,7 @@ func TestWriteJSONModeSuccess(t *testing.T) {
 		t.Fatalf("parse last frame: %v", err)
 	}
 	endEv, ok := lastEnv.AsTurnEnd()
-	if !ok || endEv.TurnID != "t2" || endEv.Outcome != hydrion.TurnCompleted || endEv.Reply != "reply:second" {
+	if !ok || endEv.TurnID != "t2" || endEv.Outcome != hyperion.TurnCompleted || endEv.Reply != "reply:second" {
 		t.Fatalf("unexpected final turn_end: %+v (ok=%v)", endEv, ok)
 	}
 }
@@ -107,9 +107,9 @@ func TestWriteJSONModeSynthesizesTerminalTurnEndOnErrorAndCancel(t *testing.T) {
 	t.Run("failure", func(t *testing.T) {
 		calls := 0
 		sess := &stubJSONSession{
-			run: func(_ context.Context, _ string, _ func(hydrion.Event)) (hydrion.TurnResult, error) {
+			run: func(_ context.Context, _ string, _ func(hyperion.Event)) (hyperion.TurnResult, error) {
 				calls++
-				return hydrion.TurnResult{}, errors.New("provider boom")
+				return hyperion.TurnResult{}, errors.New("provider boom")
 			},
 		}
 		var out bytes.Buffer
@@ -133,7 +133,7 @@ func TestWriteJSONModeSynthesizesTerminalTurnEndOnErrorAndCancel(t *testing.T) {
 		}
 		env, _ := ParseEventEnvelope(frames[2])
 		endEv, ok := env.AsTurnEnd()
-		if !ok || endEv.Outcome != hydrion.TurnFailed || endEv.Error != "provider boom" {
+		if !ok || endEv.Outcome != hyperion.TurnFailed || endEv.Error != "provider boom" {
 			t.Fatalf("unexpected synthetic turn_end: %+v", endEv)
 		}
 	})
@@ -142,8 +142,8 @@ func TestWriteJSONModeSynthesizesTerminalTurnEndOnErrorAndCancel(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		sess := &stubJSONSession{
-			run: func(ctx context.Context, _ string, _ func(hydrion.Event)) (hydrion.TurnResult, error) {
-				return hydrion.TurnResult{}, ctx.Err()
+			run: func(ctx context.Context, _ string, _ func(hyperion.Event)) (hyperion.TurnResult, error) {
+				return hyperion.TurnResult{}, ctx.Err()
 			},
 		}
 		var out bytes.Buffer
@@ -161,7 +161,7 @@ func TestWriteJSONModeSynthesizesTerminalTurnEndOnErrorAndCancel(t *testing.T) {
 		frames := readAllFrames(t, &out)
 		env, _ := ParseEventEnvelope(frames[len(frames)-1])
 		endEv, ok := env.AsTurnEnd()
-		if !ok || endEv.Outcome != hydrion.TurnCanceled {
+		if !ok || endEv.Outcome != hyperion.TurnCanceled {
 			t.Fatalf("expected canceled turn_end, got %+v", endEv)
 		}
 	})
@@ -200,21 +200,21 @@ func (fakeModelClient) Stream(_ context.Context, _ model.Request, onEvent func(m
 
 type fakeSandbox struct{}
 
-func (fakeSandbox) Spec() hydrion.SandboxSpec {
-	return hydrion.SandboxSpec{Name: "fake-sb", Language: "ts", Filesystem: hydrion.FilesystemWorkspaceRO}
+func (fakeSandbox) Spec() hyperion.SandboxSpec {
+	return hyperion.SandboxSpec{Name: "fake-sb", Language: "ts", Filesystem: hyperion.FilesystemWorkspaceRO}
 }
-func (fakeSandbox) Exec(_ context.Context, _ hydrion.ExecRequest, _ func(hydrion.StreamChunk)) (hydrion.ExecResult, error) {
-	return hydrion.ExecResult{}, nil
+func (fakeSandbox) Exec(_ context.Context, _ hyperion.ExecRequest, _ func(hyperion.StreamChunk)) (hyperion.ExecResult, error) {
+	return hyperion.ExecResult{}, nil
 }
 func (fakeSandbox) Close(context.Context) error { return nil }
 
-func TestWriteJSONModeWithRealHydrionSession(t *testing.T) {
-	sess, err := hydrion.NewSession(fakeModelClient{}, fakeSandbox{}, hydrion.Config{
+func TestWriteJSONModeWithRealHyperionSession(t *testing.T) {
+	sess, err := hyperion.NewSession(fakeModelClient{}, fakeSandbox{}, hyperion.Config{
 		Model:   "fake-model",
 		WorkDir: t.TempDir(),
 	})
 	if err != nil {
-		t.Fatalf("hydrion.NewSession: %v", err)
+		t.Fatalf("hyperion.NewSession: %v", err)
 	}
 	defer sess.Close(context.Background())
 

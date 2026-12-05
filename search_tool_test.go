@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func TestSearchTokenizerAndPhraseRanking(t *testing.T) {
@@ -875,19 +875,19 @@ func TestSearchEndToEndDiskSessionRecall(t *testing.T) {
 								Kind:  model.BlockToolCall,
 								ID:    "call_search_recall",
 								Name:  searchHistoryToolName,
-								Input: json.RawMessage(`{"query":"LEGACY_PORT_INVARIANT_7421 ROOT_CAUSE_DEADLOCK_LINE_42 LIVE_TURN3_PROMPT_ONLY_9912","limit":10}`),
+								Input: json.RawMessage(`{"intent":"Recall port invariant and deadlock","query":"LEGACY_PORT_INVARIANT_7421 ROOT_CAUSE_DEADLOCK_LINE_42 LIVE_TURN3_PROMPT_ONLY_9912","limit":10}`),
 							},
 							{
 								Kind:  model.BlockToolCall,
 								ID:    "call_search_live_only",
 								Name:  searchHistoryToolName,
-								Input: json.RawMessage(`{"query":"LIVE_TURN3_PROMPT_ONLY_9912","limit":5}`),
+								Input: json.RawMessage(`{"intent":"Check live turn marker exclusion","query":"LIVE_TURN3_PROMPT_ONLY_9912","limit":5}`),
 							},
 							{
 								Kind:  model.BlockToolCall,
 								ID:    "call_search_agents_env",
 								Name:  searchHistoryToolName,
-								Input: json.RawMessage(`{"query":"AGENTS_DOC_BOILERPLATE_SENTINEL_4040","limit":5}`),
+								Input: json.RawMessage(`{"intent":"Check AGENTS boilerplate exclusion","query":"AGENTS_DOC_BOILERPLATE_SENTINEL_4040","limit":5}`),
 							},
 						},
 					},
@@ -1051,25 +1051,25 @@ func TestSearchEndToEndInMemorySessionRecall(t *testing.T) {
 								Kind:  model.BlockToolCall,
 								ID:    "inmem_user_recall",
 								Name:  searchHistoryToolName,
-								Input: json.RawMessage(`{"query":"archiveduserquartzfact"}`),
+								Input: json.RawMessage(`{"intent":"Find user fact","query":"archiveduserquartzfact"}`),
 							},
 							{
 								Kind:  model.BlockToolCall,
 								ID:    "inmem_assistant_recall",
 								Name:  searchHistoryToolName,
-								Input: json.RawMessage(`{"query":"archivedassistantcobaltfact"}`),
+								Input: json.RawMessage(`{"intent":"Find assistant fact","query":"archivedassistantcobaltfact"}`),
 							},
 							{
 								Kind:  model.BlockToolCall,
 								ID:    "inmem_active_tail_probe",
 								Name:  searchHistoryToolName,
-								Input: json.RawMessage(`{"query":"unseenlivetailzephyrmarker"}`),
+								Input: json.RawMessage(`{"intent":"Check live tail","query":"unseenlivetailzephyrmarker"}`),
 							},
 							{
 								Kind:  model.BlockToolCall,
 								ID:    "inmem_agents_env_probe",
 								Name:  searchHistoryToolName,
-								Input: json.RawMessage(`{"query":"unseenagentsboilerplateonyx"}`),
+								Input: json.RawMessage(`{"intent":"Check agent context","query":"unseenagentsboilerplateonyx"}`),
 							},
 						},
 					},
@@ -1158,7 +1158,7 @@ func TestSearchToolCallValidationErrors(t *testing.T) {
 						Role: model.RoleAssistant,
 						Blocks: []model.Block{
 							{Kind: model.BlockToolCall, ID: "bad_json", Name: searchHistoryToolName, Input: json.RawMessage(`{"query":`)},
-							{Kind: model.BlockToolCall, ID: "empty_q", Name: searchHistoryToolName, Input: json.RawMessage(`{"query":"   "}`)},
+							{Kind: model.BlockToolCall, ID: "empty_q", Name: searchHistoryToolName, Input: json.RawMessage(`{"intent":"Test blank query","query":"   "}`)},
 						},
 					},
 				}, nil, nil
@@ -1645,19 +1645,19 @@ func TestSearchEndToEndSessionRefReadThrough(t *testing.T) {
 								Kind:  model.BlockToolCall,
 								ID:    "ref_step_read",
 								Name:  searchHistoryToolName,
-								Input: json.RawMessage(`{"ref":"steps/001_dump-matrix.out.txt:L1-L5","start_line":10,"end_line":14}`),
+								Input: json.RawMessage(`{"intent":"Inspect step 1 output lines","ref":"steps/001_dump-matrix.out.txt:L1-L5","start_line":10,"end_line":14}`),
 							},
 							{
 								Kind:  model.BlockToolCall,
 								ID:    "ref_comp_read",
 								Name:  searchHistoryToolName,
-								Input: json.RawMessage(`{"ref":"C1","start_line":1,"end_line":5}`),
+								Input: json.RawMessage(`{"intent":"Inspect compartment C1","ref":"C1","start_line":1,"end_line":5}`),
 							},
 							{
 								Kind:  model.BlockToolCall,
 								ID:    "ref_active_blocked",
 								Name:  searchHistoryToolName,
-								Input: json.RawMessage(`{"ref":"steps/002_live-check.out.txt"}`),
+								Input: json.RawMessage(`{"intent":"Verify active step ref is blocked","ref":"steps/002_live-check.out.txt"}`),
 							},
 						},
 					},
@@ -1795,15 +1795,18 @@ func TestSearchActiveTurnTruncatedRefReadThroughAndAbsNormalization(t *testing.T
 			func(req model.Request) (model.Response, []model.StreamEvent, error) {
 				inlineStep1Result = findToolResultByID(req.Messages, "call_big_1")
 				relArgs, _ := json.Marshal(searchHistoryArgs{
+					Intent:    "Read relative output",
 					Ref:       relStep1Out,
 					StartLine: targetOutLine - 2,
 					EndLine:   targetOutLine + 2,
 				})
 				absArgs, _ := json.Marshal(searchHistoryArgs{
-					Ref: fmt.Sprintf("%s:L%d-L%d", absStep1Out, targetOutLine-1, targetOutLine+1),
+					Intent: "Read absolute output",
+					Ref:    fmt.Sprintf("%s:L%d-L%d", absStep1Out, targetOutLine-1, targetOutLine+1),
 				})
 				smallAbsArgs, _ := json.Marshal(searchHistoryArgs{
-					Ref: absStep2SmallOut,
+					Intent: "Read small output",
+					Ref:    absStep2SmallOut,
 				})
 				return model.Response{
 					StopReason: "tool_use",

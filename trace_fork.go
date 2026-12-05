@@ -3,7 +3,7 @@
 //   - Rejects cuts that split an incomplete assistant tool_call / tool_result pair with ErrInvalidForkBoundary.
 //   - Copies steps/_prelude.ts and referenced step/LLM artifacts under EvalSymlinks confinement,
 //     writes rewritten prompt.json, v2 trace.jsonl, and atomic summary.json.
-package hydrion
+package hyperion
 
 import (
 	"bufio"
@@ -14,14 +14,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 // ErrInvalidForkBoundary is returned by ForkTrace when the requested fork boundary
 // splits an incomplete assistant tool_call / tool_result pair.
-var ErrInvalidForkBoundary = errors.New("hydrion: fork boundary splits an incomplete tool call pair")
+var ErrInvalidForkBoundary = errors.New("hyperion: fork boundary splits an incomplete tool call pair")
 
 // ForkTraceOptions configures how ForkTrace copies a prefix of an existing session trace
 // into a new v2 session directory. At most one of BeforeTurn, UpToTurn, or UpToSeq may be > 0.
@@ -35,14 +36,15 @@ type ForkTraceOptions struct {
 }
 
 type parsedForkLine struct {
-	raw        []byte
-	eventType  string
-	turn       int
-	msgSeq     int
-	hasMsgSeq  bool
-	scriptRel  string
-	outFileRel string
-	reqFileRel string
+	raw            []byte
+	eventType      string
+	turn           int
+	msgSeq         int
+	hasMsgSeq      bool
+	scriptRel      string
+	outFileRel     string
+	reqFileRel     string
+	attachmentRels []string
 }
 
 // ForkTrace copies a validated prefix of sourceSessionID under sourceTraceRoot into a new
@@ -63,7 +65,7 @@ func ForkTrace(sourceTraceRoot, sourceSessionID string, opts ForkTraceOptions) (
 		return TracedSessionLocation{}, err
 	}
 	if filepath.Clean(targetDir) == filepath.Clean(sourceDir) {
-		return TracedSessionLocation{}, fmt.Errorf("hydrion: fork target session %q matches source session", newSessionID)
+		return TracedSessionLocation{}, fmt.Errorf("hyperion: fork target session %q matches source session", newSessionID)
 	}
 
 	sourceMeta, lines, err := readSourceTraceForFork(sourceTracePath, sourceSessionID)
@@ -129,7 +131,7 @@ func ForkTrace(sourceTraceRoot, sourceSessionID string, opts ForkTraceOptions) (
 
 func validateForkBoundaryOpts(opts ForkTraceOptions) error {
 	if opts.BeforeTurn < 0 || opts.UpToTurn < 0 || opts.UpToSeq < 0 {
-		return errors.New("hydrion: fork boundary values must be non-negative")
+		return errors.New("hyperion: fork boundary values must be non-negative")
 	}
 	cuts := 0
 	if opts.BeforeTurn > 0 {
@@ -142,7 +144,7 @@ func validateForkBoundaryOpts(opts ForkTraceOptions) error {
 		cuts++
 	}
 	if cuts > 1 {
-		return errors.New("hydrion: BeforeTurn, UpToTurn, and UpToSeq are mutually exclusive")
+		return errors.New("hyperion: BeforeTurn, UpToTurn, and UpToSeq are mutually exclusive")
 	}
 	return nil
 }
@@ -188,7 +190,7 @@ func readSourceTraceForFork(tracePath, sourceSessionID string) (SessionMeta, []p
 		return SessionMeta{}, nil, fmt.Errorf("scan source trace file: %w", err)
 	}
 	if !foundStart {
-		return SessionMeta{}, nil, errors.New("hydrion: source trace missing session_start")
+		return SessionMeta{}, nil, errors.New("hyperion: source trace missing session_start")
 	}
 	startMeta.SessionID = firstNonEmpty(startMeta.SessionID, sourceSessionID)
 	return startMeta, lines, nil
@@ -224,6 +226,11 @@ func parseForkLine(raw []byte, autoSeq *int) (isStart bool, startMeta SessionMet
 		parsed.turn = ev.Turn
 		parsed.hasMsgSeq = true
 		parsed.msgSeq = resolveForkSeq(ev.Seq, autoSeq)
+		for _, att := range ev.Attachments {
+			if trimmed := strings.TrimSpace(att.Path); trimmed != "" {
+				parsed.attachmentRels = append(parsed.attachmentRels, trimmed)
+			}
+		}
 	case "assistant_message":
 		var ev assistantMessageEvent
 		if err := json.Unmarshal(raw, &ev); err != nil {
@@ -277,18 +284,34 @@ func resolveForkSeq(explicit int, autoSeq *int) int {
 }
 
 func selectForkLines(lines []parsedForkLine, opts ForkTraceOptions) []parsedForkLine {
+	var kept []parsedForkLine
 	switch {
 	case opts.BeforeTurn > 0 || opts.UpToTurn > 0:
 		maxTurn := opts.UpToTurn
 		if opts.BeforeTurn > 0 {
 			maxTurn = opts.BeforeTurn - 1
 		}
-		return selectForkLinesByTurn(lines, maxTurn)
+		kept = selectForkLinesByTurn(lines, maxTurn)
 	case opts.UpToSeq > 0:
-		return selectForkLinesBySeq(lines, opts.UpToSeq)
+		kept = selectForkLinesBySeq(lines, opts.UpToSeq)
 	default:
-		return lines
+		kept = lines
 	}
+	return dropForkSessionEndLines(kept)
+}
+
+// dropForkSessionEndLines discards session_end events from a fork prefix: they
+// summarise the parent session and would contradict the forked child trace. The
+// child regenerates its own session_end from its accumulated totals on Close.
+func dropForkSessionEndLines(lines []parsedForkLine) []parsedForkLine {
+	kept := make([]parsedForkLine, 0, len(lines))
+	for _, line := range lines {
+		if line.eventType == "session_end" {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return kept
 }
 
 func selectForkLinesByTurn(lines []parsedForkLine, maxTurn int) []parsedForkLine {
@@ -335,7 +358,7 @@ func validateAndMeasureForkPrefix(kept []parsedForkLine, opts ForkTraceOptions) 
 	proj := newTraceProjection()
 	var firstPrompt string
 	for _, line := range kept {
-		if applyErr := applyTraceLine(line.raw, probe, proj, &firstPrompt); applyErr != nil {
+		if applyErr := applyTraceLine("", line.raw, probe, proj, &firstPrompt); applyErr != nil {
 			return 0, 0, fmt.Errorf("replay fork prefix: %w", applyErr)
 		}
 	}
@@ -420,6 +443,14 @@ func copyForkArtifacts(sourceDir, targetDir string, kept []parsedForkLine) error
 		}
 		if err := copyOne(line.reqFileRel); err != nil {
 			return err
+		}
+		for _, attRel := range line.attachmentRels {
+			if filepath.IsAbs(attRel) || strings.HasPrefix(filepath.ToSlash(attRel), "/") {
+				continue
+			}
+			if err := copyOne(attRel); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -532,6 +563,10 @@ func finalizeForkSummary(targetRoot, targetDir, targetTracePath, newSessionID st
 		Turns:           loaded.Turns,
 		Steps:           loaded.Steps,
 		FirstPrompt:     firstPrompt,
+		GitHead:         loaded.Meta.GitHead,
+		LastPrompt:      loaded.LastPrompt,
+		TouchedFiles:    slices.Clone(loaded.TouchedFiles),
+		StepIntents:     slices.Clone(loaded.StepIntents),
 		TotalUsage:      loaded.TotalUsage,
 		UpdatedAt:       updatedAt,
 	}

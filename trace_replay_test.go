@@ -1,4 +1,4 @@
-package hydrion
+package hyperion
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"hydrion/model"
+	"hyperion/model"
 )
 
 func TestStepPreludeStandaloneBareBunRunAndBridgeCoexistence(t *testing.T) {
@@ -88,7 +88,7 @@ console.log(span + "\nTAG=" + hostTag);`
 	if err != nil {
 		t.Fatalf("expected persisted %s: %v", preludePath, err)
 	}
-	if !strings.Contains(string(preludeRaw), "__hydrionPreludeLoaded") || !strings.Contains(string(preludeRaw), "export {};") {
+	if !strings.Contains(string(preludeRaw), "__hyperionPreludeLoaded") || !strings.Contains(string(preludeRaw), "export {};") {
 		t.Fatalf("unexpected _prelude.ts contents:\n%s", string(preludeRaw))
 	}
 
@@ -278,30 +278,37 @@ func TestReplayTraceAndCLI(t *testing.T) {
 		t.Fatal("expected error for negative stepNum")
 	}
 
-	// Build hydrion CLI binary once and verify offline `-replay` modes without any API keys.
-	binPath := filepath.Join(t.TempDir(), "hydrion-test-bin")
-	buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "./cmd/hydrion")
+	// Build hyperion CLI binary once and verify offline `-replay` modes without any API keys.
+	binPath := filepath.Join(t.TempDir(), "hyperion-test-bin")
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "./cmd/hyperion")
 	if buildOut, buildErr := buildCmd.CombinedOutput(); buildErr != nil {
-		t.Fatalf("go build ./cmd/hydrion failed (%v):\n%s", buildErr, string(buildOut))
+		t.Fatalf("go build ./cmd/hyperion failed (%v):\n%s", buildErr, string(buildOut))
 	}
 
 	cleanEnv := append(os.Environ(),
 		"ANTHROPIC_API_KEY=",
 		"OPENAI_API_KEY=",
-		"HYDRION_MODEL=",
+		"HYPERION_MODEL=",
 		"HOME="+t.TempDir(),
 	)
 
+	// Writing to a writable session's replay is opt-in.
+	refuseCmd := exec.CommandContext(ctx, binPath, "-trace-dir", traceRoot, "-cwd", workDir, "-replay", sessionID)
+	refuseCmd.Env = cleanEnv
+	if refuseOut, refuseErr := refuseCmd.CombinedOutput(); refuseErr == nil {
+		t.Fatalf("expected CLI replay of writable session to be refused without -read-only/-replay-writes, output:\n%s", string(refuseOut))
+	}
+
 	for _, args := range [][]string{
 		{"-trace-dir", traceRoot, "-all", "-read-only", "-replay", "latest"},
-		{"-trace-dir", traceRoot, "-cwd", workDir, "-replay", sessionID + ":2"},
-		{"-trace-dir", traceRoot, "-cwd", workDir, "-replay", sessionID, "1"},
+		{"-trace-dir", traceRoot, "-cwd", workDir, "-read-only", "-replay", sessionID + ":2"},
+		{"-trace-dir", traceRoot, "-cwd", workDir, "-replay-writes", "-replay", sessionID, "1"},
 	} {
 		cliCmd := exec.CommandContext(ctx, binPath, args...)
 		cliCmd.Env = cleanEnv
 		cliOut, cliErr := cliCmd.CombinedOutput()
 		if cliErr != nil {
-			t.Fatalf("hydrion %v failed (%v):\n%s", args, cliErr, string(cliOut))
+			t.Fatalf("hyperion %v failed (%v):\n%s", args, cliErr, string(cliOut))
 		}
 		outStr := string(cliOut)
 		if !strings.Contains(outStr, "[replay]") || !strings.Contains(outStr, "exit=0") || !strings.Contains(outStr, "duration=") {
@@ -390,8 +397,15 @@ func TestReplayTraceWithOptionsWorkDirOverride(t *testing.T) {
 		t.Fatalf("tw.Close: %v", err)
 	}
 
+	// A writable session must not be replayed implicitly: the recorded steps may
+	// contain destructive side effects. Both the refusal and the explicit opt-in
+	// are covered here.
+	if _, err := ReplayTraceWithOptions(ctx, sb, traceRoot, sessionID, 0, ReplayOptions{WorkDir: cloneDir}); err == nil {
+		t.Fatal("expected writable-session replay to be refused without AllowWrites")
+	}
+
 	// Replaying with opts.WorkDir=cloneDir must execute inside cloneDir without touching origDir.
-	overrideRes, err := ReplayTraceWithOptions(ctx, sb, traceRoot, sessionID, 0, ReplayOptions{WorkDir: cloneDir})
+	overrideRes, err := ReplayTraceWithOptions(ctx, sb, traceRoot, sessionID, 0, ReplayOptions{WorkDir: cloneDir, AllowWrites: true})
 	if err != nil {
 		t.Fatalf("ReplayTraceWithOptions(cloneDir): %v", err)
 	}
@@ -412,12 +426,126 @@ func TestReplayTraceWithOptionsWorkDirOverride(t *testing.T) {
 	}
 
 	// Blank / whitespace WorkDir falls back to loaded.Meta.WorkDir (origDir).
-	fallbackRes, err := ReplayTraceWithOptions(ctx, sb, traceRoot, sessionID, 1, ReplayOptions{WorkDir: "   "})
+	fallbackRes, err := ReplayTraceWithOptions(ctx, sb, traceRoot, sessionID, 1, ReplayOptions{WorkDir: "   ", AllowWrites: true})
 	if err != nil {
 		t.Fatalf("ReplayTraceWithOptions(blank): %v", err)
 	}
 	if len(fallbackRes) != 1 || !strings.Contains(fallbackRes[0].Stdout, "1: from-orig") {
 		t.Fatalf("expected blank WorkDir to fall back to origDir, got: %+v", fallbackRes)
+	}
+}
+
+func TestReplayWriteGateSingleAxisAndTargetOrder(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	rwSpec := SandboxSpec{Name: "stub", Language: "typescript", Filesystem: FilesystemWorkspaceRW}
+	roSpec := SandboxSpec{Name: "stub", Language: "typescript", Filesystem: FilesystemWorkspaceRO}
+	sb := noopExecSandbox{} // writable spec, no bun required
+
+	// 1. A workspace-ro session replayed into a writable sandbox must still be refused:
+	// the replay sandbox alone decides whether side effects may run.
+	traceRoot := t.TempDir()
+	roSessionID := "sess-ro-meta-writable-sandbox"
+	writeReplayTraceFixture(t, traceRoot, roSessionID, workDir, roSpec, `console.log("ro");`)
+	_, err := ReplayTraceWithOptions(ctx, sb, traceRoot, roSessionID, 0, ReplayOptions{})
+	if err == nil {
+		t.Fatal("expected workspace-ro session replayed into a writable sandbox to be refused without AllowWrites")
+	}
+	for _, want := range []string{"-replay-writes", "ReplayOptions.AllowWrites", "read-only workspace"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal missing %q: %v", want, err)
+		}
+	}
+
+	// 2. The same replay succeeds once AllowWrites opts in.
+	results, err := ReplayTraceWithOptions(ctx, sb, traceRoot, roSessionID, 0, ReplayOptions{AllowWrites: true})
+	if err != nil {
+		t.Fatalf("expected AllowWrites to permit workspace-ro session replay: %v", err)
+	}
+	if len(results) != 1 || results[0].ExitCode != 0 {
+		t.Fatalf("expected 1 successful replayed step, got %+v", results)
+	}
+
+	// 3. A zero-step trace replays as an empty result instead of being refused.
+	emptyTraceRoot := t.TempDir()
+	emptySessionID := "sess-zero-steps"
+	tw, err := NewTraceWriter(emptyTraceRoot, emptySessionID, SessionMeta{SessionID: emptySessionID, WorkDir: workDir, Sandbox: rwSpec})
+	if err != nil {
+		t.Fatalf("NewTraceWriter(%s): %v", emptySessionID, err)
+	}
+	// Flush the trace to disk without recording any code_step.
+	if err := tw.RecordModeChange(ModeChangeRecord{Turn: 1}); err != nil {
+		t.Fatalf("RecordModeChange(%s): %v", emptySessionID, err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tw.Close(%s): %v", emptySessionID, err)
+	}
+	emptyResults, err := ReplayTraceWithOptions(ctx, sb, emptyTraceRoot, emptySessionID, 0, ReplayOptions{})
+	if err != nil {
+		t.Fatalf("zero-step trace must not be refused, got: %v", err)
+	}
+	if len(emptyResults) != 0 {
+		t.Fatalf("expected no replay results for zero-step trace, got %d", len(emptyResults))
+	}
+
+	// 4. A missing step on a writable session is reported as missing, not as a write refusal:
+	// target selection runs before the write gate.
+	rwTraceRoot := t.TempDir()
+	rwSessionID := "sess-rw-missing-step"
+	writeReplayTraceFixture(t, rwTraceRoot, rwSessionID, workDir, rwSpec, `console.log("rw");`)
+	if _, err := ReplayTraceWithOptions(ctx, sb, rwTraceRoot, rwSessionID, 99, ReplayOptions{}); err == nil {
+		t.Fatal("expected error for missing step 99")
+	} else if !strings.Contains(err.Error(), "not found") || strings.Contains(err.Error(), "refusing to replay") {
+		t.Fatalf("expected a missing-step error before the write gate, got: %v", err)
+	}
+
+	// 5. Default refusal for a writable session without AllowWrites is preserved.
+	if _, err := ReplayTraceWithOptions(ctx, sb, rwTraceRoot, rwSessionID, 0, ReplayOptions{}); err == nil {
+		t.Fatal("expected writable-session replay to be refused without AllowWrites")
+	}
+}
+
+func TestMergeModeChangeFilesystemNeverDowngradesWritable(t *testing.T) {
+	cases := []struct {
+		name, cur, next, want string
+	}{
+		{"rw is never downgraded to ro", FilesystemWorkspaceRW, FilesystemWorkspaceRO, FilesystemWorkspaceRW},
+		{"ro upgrades to rw", FilesystemWorkspaceRO, FilesystemWorkspaceRW, FilesystemWorkspaceRW},
+		{"empty next inherits rw", FilesystemWorkspaceRW, "", FilesystemWorkspaceRW},
+		{"empty next inherits ro", FilesystemWorkspaceRO, "", FilesystemWorkspaceRO},
+		{"empty current adopts ro", "", FilesystemWorkspaceRO, FilesystemWorkspaceRO},
+		{"other modes apply as recorded", FilesystemWorkspaceRW, FilesystemNone, FilesystemNone},
+	}
+	for _, tc := range cases {
+		merged := mergeModeChangeSandbox(
+			SandboxSpec{Filesystem: tc.cur, Network: "none"},
+			SandboxSpec{Filesystem: tc.next, Network: "full"},
+		)
+		if merged.Filesystem != tc.want {
+			t.Fatalf("%s: merged filesystem = %q, want %q", tc.name, merged.Filesystem, tc.want)
+		}
+		// Non-filesystem fields from the latest mode_change still win.
+		if merged.Network != "full" {
+			t.Fatalf("%s: merged network = %q, want latest", tc.name, merged.Network)
+		}
+	}
+}
+
+func writeReplayTraceFixture(t *testing.T, traceRoot, sessionID, workDir string, spec SandboxSpec, stepCode string) {
+	t.Helper()
+	tw, err := NewTraceWriter(traceRoot, sessionID, SessionMeta{SessionID: sessionID, WorkDir: workDir, Sandbox: spec})
+	if err != nil {
+		t.Fatalf("NewTraceWriter(%s): %v", sessionID, err)
+	}
+	_, outPath, relScript, err := tw.PrepareStepScript(1, 1, "Replay gate step", stepCode)
+	if err != nil {
+		t.Fatalf("PrepareStepScript(%s): %v", sessionID, err)
+	}
+	if err := tw.RecordStepResult(1, 1, "Replay gate step", relScript, outPath, ExecResult{ExitCode: 0}); err != nil {
+		t.Fatalf("RecordStepResult(%s): %v", sessionID, err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("Close(%s): %v", sessionID, err)
 	}
 }
 
@@ -461,7 +589,9 @@ func TestUnicodeSlugifyIntentAndRelativeTruncationGuidance(t *testing.T) {
 
 	for _, want := range []string{
 		"full_output_file: steps/005_排查配额账本.out.txt",
-		`call search_history(ref="steps/005_排查配额账本.out.txt", start_line=..., end_line=...) to inspect omitted lines] ...`,
+		// 700 rows * 24 B = 16,800 B: head cut at 9,216 B = 384 rows, tail starts at 13,728 B = 572 rows,
+		// plus the 6-line step-file header -> omitted file lines 391-579.
+		`call search_history(ref="steps/005_排查配额账本.out.txt", start_line=391, end_line=579) to inspect omitted lines (file line numbers)] ...`,
 	} {
 		if !strings.Contains(formatted, want) {
 			t.Fatalf("FormatToolResult missing %q in:\n%s", want, formatted)

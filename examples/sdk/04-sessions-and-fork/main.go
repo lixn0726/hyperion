@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"hydrion/sdk"
+	"hyperion/sdk"
 )
 
 func main() {
@@ -22,7 +22,7 @@ func main() {
 func run() error {
 	ctx := context.Background()
 	workDir := sdk.DefaultWorkDir()
-	traceDir, err := os.MkdirTemp("", "hydrion-sdk-sessions-*")
+	traceDir, err := os.MkdirTemp("", "hyperion-sdk-sessions-*")
 	if err != nil {
 		return err
 	}

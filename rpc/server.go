@@ -14,8 +14,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hydrion"
+	"hyperion"
+	"hyperion/model"
 )
+
+type followUpBlocksBackend interface {
+	FollowUpWithBlocks(text string, blocks []model.Block) error
+}
 
 // ServerOptions configures an rpc.Server instance.
 type ServerOptions struct {
@@ -319,6 +324,8 @@ func (s *Server) dispatchFrame(serveCtx context.Context, raw []byte) (stop bool,
 		return false, s.handleSetModel(serveCtx, hdr.ID, trimmed)
 	case CmdSetThinkingLevel:
 		return false, s.handleSetThinkingLevel(serveCtx, hdr.ID, trimmed)
+	case CmdSetMode:
+		return false, s.handleSetMode(serveCtx, hdr.ID, trimmed)
 	case CmdPrompt:
 		return false, s.handlePrompt(serveCtx, hdr.ID, trimmed)
 	case CmdSteer:
@@ -442,13 +449,64 @@ func (s *Server) handleSetThinkingLevel(ctx context.Context, reqID string, raw [
 	return s.writeOK(reqID, CmdSetThinkingLevel, SetThinkingLevelData{Level: applied})
 }
 
+func (s *Server) handleSetMode(ctx context.Context, reqID string, raw []byte) error {
+	var params SetModeParams
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return s.writeError(reqID, CmdSetMode, ErrCodeInvalidArgs, fmt.Sprintf("invalid set_mode arguments: %v", err))
+	}
+	mode, runtime, err := normalizeModeOverrides(params.SafetyMode, params.SandboxRuntime)
+	if err != nil {
+		return s.writeError(reqID, CmdSetMode, ErrCodeInvalidArgs, err.Error())
+	}
+	if mode == "" && runtime == "" {
+		return s.writeError(reqID, CmdSetMode, ErrCodeInvalidArgs, "safety_mode or sandbox_runtime is required")
+	}
+	params.SafetyMode = mode
+	params.SandboxRuntime = runtime
+	if s.isBusy() {
+		return s.writeError(reqID, CmdSetMode, ErrCodeBusy, "cannot change mode while a turn or compaction is active")
+	}
+	modeBackend, ok := s.backend.(ModeControlBackend)
+	if !ok {
+		return s.writeError(reqID, CmdSetMode, ErrCodeUnsupported, "backend does not support set_mode")
+	}
+	st, err := modeBackend.SetMode(ctx, params)
+	if err != nil {
+		return s.writeBackendError(reqID, CmdSetMode, err)
+	}
+	st.ProtocolVersion = ProtocolVersion
+	return s.writeOK(reqID, CmdSetMode, st)
+}
+
+func normalizeModeOverrides(mode hyperion.SafetyMode, runtime hyperion.SandboxRuntime) (hyperion.SafetyMode, hyperion.SandboxRuntime, error) {
+	var (
+		normMode    hyperion.SafetyMode
+		normRuntime hyperion.SandboxRuntime
+	)
+	if raw := strings.TrimSpace(string(mode)); raw != "" {
+		parsed, err := hyperion.ParseSafetyMode(raw)
+		if err != nil {
+			return "", "", err
+		}
+		normMode = parsed
+	}
+	if raw := strings.TrimSpace(string(runtime)); raw != "" {
+		parsed, err := hyperion.ParseSandboxRuntime(raw)
+		if err != nil {
+			return "", "", err
+		}
+		normRuntime = parsed
+	}
+	return normMode, normRuntime, nil
+}
+
 func (s *Server) handlePrompt(serveCtx context.Context, reqID string, raw []byte) error {
 	var params PromptParams
 	if err := json.Unmarshal(raw, &params); err != nil {
 		return s.writeError(reqID, CmdPrompt, ErrCodeInvalidArgs, fmt.Sprintf("invalid prompt arguments: %v", err))
 	}
-	if strings.TrimSpace(params.Message) == "" {
-		return s.writeError(reqID, CmdPrompt, ErrCodeInvalidArgs, "message is required")
+	if strings.TrimSpace(params.Message) == "" && len(params.Blocks) == 0 {
+		return s.writeError(reqID, CmdPrompt, ErrCodeInvalidArgs, "message or blocks is required")
 	}
 	behavior := params.StreamingBehavior
 	if behavior == "" {
@@ -473,7 +531,15 @@ func (s *Server) handlePrompt(serveCtx context.Context, reqID string, raw []byte
 		case StreamingReject:
 			return s.writeError(reqID, CmdPrompt, ErrCodeBusy, "a turn is already in progress")
 		case StreamingSteer:
-			if err := active.sess.Steer(params.Message); err != nil {
+			if len(params.Blocks) > 0 {
+				mm, ok := active.sess.(MultimodalSessionBackend)
+				if !ok {
+					return s.writeError(reqID, CmdPrompt, ErrCodeUnsupported, "active session backend does not support multimodal steer")
+				}
+				if err := mm.SteerWithBlocks(params.Message, params.Blocks); err != nil {
+					return s.writeBackendError(reqID, CmdPrompt, err)
+				}
+			} else if err := active.sess.Steer(params.Message); err != nil {
 				return s.writeBackendError(reqID, CmdPrompt, err)
 			}
 			return s.writeOK(reqID, CmdPrompt, PromptData{
@@ -482,7 +548,15 @@ func (s *Server) handlePrompt(serveCtx context.Context, reqID string, raw []byte
 				Queue:       "steer",
 			})
 		case StreamingFollowUp:
-			if err := active.sess.FollowUp(params.Message); err != nil {
+			if len(params.Blocks) > 0 {
+				fb, ok := active.sess.(followUpBlocksBackend)
+				if !ok {
+					return s.writeError(reqID, CmdPrompt, ErrCodeUnsupported, "active session backend does not support multimodal follow_up")
+				}
+				if err := fb.FollowUpWithBlocks(params.Message, params.Blocks); err != nil {
+					return s.writeBackendError(reqID, CmdPrompt, err)
+				}
+			} else if err := active.sess.FollowUp(params.Message); err != nil {
 				return s.writeBackendError(reqID, CmdPrompt, err)
 			}
 			return s.writeOK(reqID, CmdPrompt, PromptData{
@@ -493,7 +567,7 @@ func (s *Server) handlePrompt(serveCtx context.Context, reqID string, raw []byte
 		}
 	}
 
-	return s.startTurnAndRespond(serveCtx, reqID, CmdPrompt, params.Message, func(turnID string) any {
+	return s.startTurnAndRespond(serveCtx, reqID, CmdPrompt, params.Message, params.Blocks, func(turnID string) any {
 		return PromptData{
 			Disposition: DispositionStarted,
 			TurnID:      turnID,
@@ -506,8 +580,8 @@ func (s *Server) handleSteer(serveCtx context.Context, reqID string, raw []byte)
 	if err := json.Unmarshal(raw, &params); err != nil {
 		return s.writeError(reqID, CmdSteer, ErrCodeInvalidArgs, fmt.Sprintf("invalid steer arguments: %v", err))
 	}
-	if strings.TrimSpace(params.Message) == "" {
-		return s.writeError(reqID, CmdSteer, ErrCodeInvalidArgs, "message is required")
+	if strings.TrimSpace(params.Message) == "" && len(params.Blocks) == 0 {
+		return s.writeError(reqID, CmdSteer, ErrCodeInvalidArgs, "message or blocks is required")
 	}
 
 	s.mu.Lock()
@@ -522,13 +596,31 @@ func (s *Server) handleSteer(serveCtx context.Context, reqID string, raw []byte)
 		if active == nil {
 			return s.writeError(reqID, CmdSteer, ErrCodeNoActiveTurn, "no active turn to steer")
 		}
-		if err := active.sess.Steer(params.Message); err != nil {
+		if len(params.Blocks) > 0 {
+			mm, ok := active.sess.(MultimodalSessionBackend)
+			if !ok {
+				return s.writeError(reqID, CmdSteer, ErrCodeUnsupported, "active session backend does not support multimodal steer")
+			}
+			if err := mm.SteerWithBlocks(params.Message, params.Blocks); err != nil {
+				return s.writeBackendError(reqID, CmdSteer, err)
+			}
+		} else if err := active.sess.Steer(params.Message); err != nil {
 			return s.writeBackendError(reqID, CmdSteer, err)
 		}
 		return s.writeOK(reqID, CmdSteer, SteerData{
 			Disposition: DispositionQueued,
 			TurnID:      active.id,
 		})
+	}
+
+	if len(params.Blocks) > 0 {
+		sess := s.backend.Session()
+		if sess == nil {
+			return s.writeError(reqID, CmdSteer, ErrCodeInternal, "no active session")
+		}
+		if _, ok := sess.(MultimodalSessionBackend); !ok {
+			return s.writeError(reqID, CmdSteer, ErrCodeUnsupported, "active session backend does not support multimodal blocks")
+		}
 	}
 
 	// Server-atomic preemption: clear stale queues, cancel the active turn and wait
@@ -547,7 +639,7 @@ func (s *Server) handleSteer(serveCtx context.Context, reqID string, raw []byte)
 		sess.ClearQueue()
 	}
 
-	return s.startTurnAndRespond(serveCtx, reqID, CmdSteer, params.Message, func(turnID string) any {
+	return s.startTurnAndRespond(serveCtx, reqID, CmdSteer, params.Message, params.Blocks, func(turnID string) any {
 		return SteerData{
 			Disposition:    DispositionPreempted,
 			TurnID:         turnID,
@@ -710,6 +802,12 @@ func (s *Server) handleNewSession(ctx context.Context, reqID string, raw []byte)
 		}
 		params.ReasoningEffort = norm
 	}
+	mode, runtime, err := normalizeModeOverrides(params.SafetyMode, params.SandboxRuntime)
+	if err != nil {
+		return s.writeError(reqID, CmdNewSession, ErrCodeInvalidArgs, err.Error())
+	}
+	params.SafetyMode = mode
+	params.SandboxRuntime = runtime
 	if s.isBusy() {
 		return s.writeError(reqID, CmdNewSession, ErrCodeBusy, "cannot create session while a turn or compaction is active")
 	}
@@ -734,15 +832,39 @@ func (s *Server) handleSwitchSession(ctx context.Context, reqID string, raw []by
 		return s.writeError(reqID, CmdSwitchSession, ErrCodeInvalidArgs, fmt.Sprintf("invalid switch_session arguments: %v", err))
 	}
 	params.SessionID = strings.TrimSpace(params.SessionID)
+	params.TraceRoot = strings.TrimSpace(params.TraceRoot)
+	params.Model = strings.TrimSpace(params.Model)
 	if params.SessionID == "" {
 		return s.writeError(reqID, CmdSwitchSession, ErrCodeInvalidArgs, "session_id is required")
 	}
+	if params.ReasoningEffort != "" {
+		norm, ok := normalizeThinkingLevel(params.ReasoningEffort)
+		if !ok {
+			return s.writeError(reqID, CmdSwitchSession, ErrCodeInvalidArgs, fmt.Sprintf("invalid reasoning_effort %q", params.ReasoningEffort))
+		}
+		params.ReasoningEffort = norm
+	}
+	mode, runtime, err := normalizeModeOverrides(params.SafetyMode, params.SandboxRuntime)
+	if err != nil {
+		return s.writeError(reqID, CmdSwitchSession, ErrCodeInvalidArgs, err.Error())
+	}
+	params.SafetyMode = mode
+	params.SandboxRuntime = runtime
 	if s.isBusy() {
 		return s.writeError(reqID, CmdSwitchSession, ErrCodeBusy, "cannot switch session while a turn or compaction is active")
 	}
 
 	prevID := s.currentSessionID()
-	st, err := s.backend.SwitchSession(ctx, params.SessionID, strings.TrimSpace(params.TraceRoot))
+	var (
+		st StateData
+	)
+	if optBackend, ok := s.backend.(SwitchSessionOptionsBackend); ok {
+		st, err = optBackend.SwitchSessionWithParams(ctx, params)
+	} else if params.Model != "" || params.ReasoningEffort != "" || params.ReadOnly != nil || params.ApprovalForEdits != nil || params.SafetyMode != "" || params.SandboxRuntime != "" {
+		return s.writeError(reqID, CmdSwitchSession, ErrCodeUnsupported, "backend does not support switch_session overrides")
+	} else {
+		st, err = s.backend.SwitchSession(ctx, params.SessionID, params.TraceRoot)
+	}
 	if err != nil {
 		return s.writeBackendError(reqID, CmdSwitchSession, err)
 	}
@@ -835,11 +957,20 @@ func (s *Server) handleShutdown(reqID string) error {
 func (s *Server) startTurnAndRespond(
 	serveCtx context.Context,
 	reqID, cmd, prompt string,
+	blocks []model.Block,
 	buildResp func(turnID string) any,
 ) error {
 	sess := s.backend.Session()
 	if sess == nil {
 		return s.writeError(reqID, cmd, ErrCodeInternal, "no active session")
+	}
+	var mmSess MultimodalSessionBackend
+	if len(blocks) > 0 {
+		var ok bool
+		mmSess, ok = sess.(MultimodalSessionBackend)
+		if !ok {
+			return s.writeError(reqID, cmd, ErrCodeUnsupported, "active session backend does not support multimodal blocks")
+		}
 	}
 	st := sess.State()
 
@@ -884,25 +1015,31 @@ func (s *Server) startTurnAndRespond(
 		return err
 	}
 
-	go s.runActiveTurn(turnCtx, active, prompt)
+	go s.runActiveTurn(turnCtx, active, prompt, blocks, mmSess)
 	return nil
 }
 
-func (s *Server) runActiveTurn(turnCtx context.Context, active *activeTurn, prompt string) {
+func (s *Server) runActiveTurn(turnCtx context.Context, active *activeTurn, prompt string, blocks []model.Block, mmSess MultimodalSessionBackend) {
+	var (
+		sawTurnStart   bool
+		sawTurnEnd     bool
+		pendingTurnEnd *TurnEndEvent
+	)
+
 	defer func() {
+		// Clear s.active BEFORE writing turn_end so any client that immediately
+		// sends prompt/set_model/fork upon observing turn_end sees an idle server.
 		s.mu.Lock()
 		if s.active == active {
 			s.active = nil
 		}
 		s.mu.Unlock()
+		if pendingTurnEnd != nil {
+			_ = s.writer.WriteJSON(*pendingTurnEnd)
+		}
 		active.cancel()
 		close(active.done)
 	}()
-
-	var (
-		sawTurnStart bool
-		sawTurnEnd   bool
-	)
 
 	emitSyntheticTurnStart := func() {
 		sawTurnStart = true
@@ -915,47 +1052,69 @@ func (s *Server) runActiveTurn(turnCtx context.Context, active *activeTurn, prom
 		})
 	}
 
-	res, turnErr := active.sess.RunTurn(turnCtx, prompt, func(ev hydrion.Event) {
+	onEvent := func(ev hyperion.Event) {
 		ev.TurnID = active.id
 		if ev.Turn == 0 {
 			ev.Turn = active.turn
 		}
 
 		switch ev.Kind {
-		case hydrion.EventTurnStart:
+		case hyperion.EventTurnStart:
 			if sawTurnStart {
 				return
 			}
 			sawTurnStart = true
-		case hydrion.EventTurnEnd:
+		case hyperion.EventTurnEnd:
 			if !sawTurnStart {
 				emitSyntheticTurnStart()
 			}
 			if sawTurnEnd {
 				return
 			}
-			if active.preempted.Load() && (ev.Outcome != hydrion.TurnCompleted || turnCtx.Err() != nil) {
-				ev.Outcome = hydrion.TurnCanceled
+			if active.preempted.Load() && (ev.Outcome != hyperion.TurnCompleted || turnCtx.Err() != nil) {
+				ev.Outcome = hyperion.TurnCanceled
 				ev.StopReason = "preempted"
 			}
 			sawTurnEnd = true
+			if wireEv, ok := EncodeHyperionEvent(ev, time.Now()); ok {
+				if te, isTE := wireEv.(TurnEndEvent); isTE {
+					pendingTurnEnd = &te
+				}
+			}
+			return
 		default:
 			if !sawTurnStart {
 				emitSyntheticTurnStart()
 			}
 		}
 
-		if wireEv, ok := EncodeHydrionEvent(ev, time.Now()); ok {
+		if wireEv, ok := EncodeHyperionEvent(ev, time.Now()); ok {
+			if usageEv, isUsage := wireEv.(UsageEvent); isUsage && usageEv.ContextWindow == 0 {
+				if cw := active.sess.State().ContextWindow; cw > 0 {
+					usageEv.ContextWindow = cw
+				}
+				wireEv = usageEv
+			}
 			_ = s.writer.WriteJSON(wireEv)
 		}
-	})
+	}
+
+	var (
+		res     hyperion.TurnResult
+		turnErr error
+	)
+	if len(blocks) > 0 {
+		res, turnErr = mmSess.RunTurnWithBlocks(turnCtx, prompt, blocks, onEvent)
+	} else {
+		res, turnErr = active.sess.RunTurn(turnCtx, prompt, onEvent)
+	}
 
 	if !sawTurnStart {
 		emitSyntheticTurnStart()
 	}
 	if !sawTurnEnd {
 		outcome, stopReason, errText := settleTurnOutcome(turnCtx, res, turnErr, active.preempted.Load())
-		_ = s.writer.WriteJSON(TurnEndEvent{
+		te := TurnEndEvent{
 			Type:       EventTypeTurnEnd,
 			TS:         formatTimestamp(time.Now()),
 			TurnID:     active.id,
@@ -966,30 +1125,31 @@ func (s *Server) runActiveTurn(turnCtx context.Context, active *activeTurn, prom
 			Reply:      res.Reply,
 			Error:      errText,
 			Usage:      res.Usage,
-		})
+		}
+		pendingTurnEnd = &te
 	}
 }
 
 func settleTurnOutcome(
 	ctx context.Context,
-	res hydrion.TurnResult,
+	res hyperion.TurnResult,
 	turnErr error,
 	preempted bool,
-) (hydrion.TurnOutcome, string, string) {
+) (hyperion.TurnOutcome, string, string) {
 	var errText string
 	if turnErr != nil {
-		errText = hydrion.ScrubText(turnErr.Error())
+		errText = hyperion.ScrubText(turnErr.Error())
 	}
 	if preempted && (turnErr != nil || ctx.Err() != nil) {
-		return hydrion.TurnCanceled, "preempted", errText
+		return hyperion.TurnCanceled, "preempted", errText
 	}
 	if turnErr == nil {
-		return cmp.Or(res.Outcome, hydrion.TurnCompleted), res.StopReason, ""
+		return cmp.Or(res.Outcome, hyperion.TurnCompleted), res.StopReason, ""
 	}
 	if errors.Is(turnErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-		return hydrion.TurnCanceled, res.StopReason, errText
+		return hyperion.TurnCanceled, res.StopReason, errText
 	}
-	return hydrion.TurnFailed, res.StopReason, errText
+	return hyperion.TurnFailed, res.StopReason, errText
 }
 
 func (s *Server) currentSessionID() string {
@@ -1046,7 +1206,7 @@ func (s *Server) writeError(reqID, cmd, code, msg string) error {
 		Type:    EventTypeResponse,
 		Command: cmd,
 		Success: false,
-		Error:   hydrion.ScrubText(msg),
+		Error:   hyperion.ScrubText(msg),
 		Code:    code,
 	})
 }
@@ -1067,12 +1227,14 @@ func classifyRPCErrorCode(err error) string {
 		return rpcErr.Code
 	}
 	switch {
-	case errors.Is(err, hydrion.ErrSessionBusy):
+	case errors.Is(err, hyperion.ErrSessionBusy):
 		return ErrCodeBusy
-	case errors.Is(err, hydrion.ErrSessionClosed):
+	case errors.Is(err, hyperion.ErrSessionClosed):
 		return ErrCodeClosed
-	case errors.Is(err, hydrion.ErrInvalidForkBoundary):
+	case errors.Is(err, hyperion.ErrInvalidForkBoundary):
 		return ErrCodeInvalidArgs
+	case errors.Is(err, hyperion.ErrSandboxRuntimeUnavailable):
+		return ErrCodeUnsupported
 	case errors.Is(err, os.ErrNotExist):
 		return ErrCodeNotFound
 	default:

@@ -8,7 +8,7 @@ import (
 	"io"
 	"time"
 
-	"hydrion"
+	"hyperion"
 )
 
 // SessionHeader is always emitted as line 1 in one-shot JSON mode (-mode json).
@@ -24,7 +24,7 @@ type SessionHeader struct {
 	WorkDir         string              `json:"work_dir"`
 	TraceDir        string              `json:"trace_dir,omitempty"`
 	TraceFile       string              `json:"trace_file,omitempty"`
-	Sandbox         hydrion.SandboxSpec `json:"sandbox"`
+	Sandbox         hyperion.SandboxSpec `json:"sandbox"`
 }
 
 // JSONModeOptions configures one-shot LF-JSONL execution via WriteJSONMode.
@@ -36,7 +36,7 @@ type JSONModeOptions struct {
 
 // JSONModeResult summarizes all turns executed by WriteJSONMode.
 type JSONModeResult struct {
-	Results  []hydrion.TurnResult
+	Results  []hyperion.TurnResult
 	ExitCode int // 0 if all prompts outcome=="completed", else 1
 }
 
@@ -64,13 +64,13 @@ func WriteJSONMode(ctx context.Context, sess JSONSession, opts JSONModeOptions) 
 		header.ProtocolVersion = ProtocolVersion
 	}
 	if header.TraceVersion == 0 {
-		header.TraceVersion = hydrion.TraceFormatVersion
+		header.TraceVersion = hyperion.TraceFormatVersion
 	}
 	if err := fw.WriteJSON(header); err != nil {
 		return JSONModeResult{ExitCode: 1}, err
 	}
 
-	results := make([]hydrion.TurnResult, 0, len(opts.Prompts))
+	results := make([]hyperion.TurnResult, 0, len(opts.Prompts))
 	allCompleted := true
 
 	for i, prompt := range opts.Prompts {
@@ -92,7 +92,7 @@ func WriteJSONMode(ctx context.Context, sess JSONSession, opts JSONModeOptions) 
 			}
 		}
 
-		res, turnErr := sess.RunTurn(ctx, prompt, func(ev hydrion.Event) {
+		res, turnErr := sess.RunTurn(ctx, prompt, func(ev hyperion.Event) {
 			if ev.Turn > 0 {
 				lastTurn = ev.Turn
 			}
@@ -105,12 +105,12 @@ func WriteJSONMode(ctx context.Context, sess JSONSession, opts JSONModeOptions) 
 			ev.TurnID = turnID
 
 			switch ev.Kind {
-			case hydrion.EventTurnStart:
+			case hyperion.EventTurnStart:
 				if sawTurnStart {
 					return
 				}
 				sawTurnStart = true
-			case hydrion.EventTurnEnd:
+			case hyperion.EventTurnEnd:
 				if !sawTurnStart {
 					sawTurnStart = true
 					writeFrame(TurnStartEvent{
@@ -138,7 +138,7 @@ func WriteJSONMode(ctx context.Context, sess JSONSession, opts JSONModeOptions) 
 				}
 			}
 
-			if wireEv, ok := EncodeHydrionEvent(ev, time.Now()); ok {
+			if wireEv, ok := EncodeHyperionEvent(ev, time.Now()); ok {
 				writeFrame(wireEv)
 			}
 		})
@@ -178,7 +178,7 @@ func WriteJSONMode(ctx context.Context, sess JSONSession, opts JSONModeOptions) 
 		if writeErr != nil {
 			return JSONModeResult{Results: results, ExitCode: 1}, writeErr
 		}
-		if outcome != hydrion.TurnCompleted || turnErr != nil {
+		if outcome != hyperion.TurnCompleted || turnErr != nil {
 			allCompleted = false
 			return JSONModeResult{Results: results, ExitCode: 1}, turnErr
 		}

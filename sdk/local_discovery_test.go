@@ -119,6 +119,42 @@ func TestDiscoverPiModels(t *testing.T) {
 		}
 	})
 
+	t.Run("reasoning flag populates thinking levels", func(t *testing.T) {
+		home := t.TempDir()
+		modelsJSON := `{
+  "providers": {
+    "magpie": {
+      "api": "openai-completions",
+      "baseUrl": "https://magpie.example.com/v1",
+      "models": [
+        { "id": "reasoning-model", "name": "Reasoning", "reasoning": true },
+        { "id": "plain-model", "name": "Plain", "reasoning": false }
+      ]
+    }
+  }
+}`
+		writeSDKTestFile(t, filepath.Join(home, ".pi", "agent", "models.json"), modelsJSON)
+		specs, _, err := DiscoverPiModels(home)
+		if err != nil {
+			t.Fatalf("DiscoverPiModels failed: %v", err)
+		}
+		if len(specs) != 2 {
+			t.Fatalf("expected 2 specs, got %d: %+v", len(specs), specs)
+		}
+		wantLevels := []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+		if len(specs[0].ThinkingLevels) != len(wantLevels) {
+			t.Fatalf("reasoning model ThinkingLevels = %v, want %v", specs[0].ThinkingLevels, wantLevels)
+		}
+		for i, lvl := range wantLevels {
+			if specs[0].ThinkingLevels[i] != lvl {
+				t.Fatalf("ThinkingLevels[%d] = %q, want %q", i, specs[0].ThinkingLevels[i], lvl)
+			}
+		}
+		if len(specs[1].ThinkingLevels) != 0 {
+			t.Fatalf("non-reasoning model should have empty ThinkingLevels, got %v", specs[1].ThinkingLevels)
+		}
+	})
+
 	t.Run("invalid models.json returns error", func(t *testing.T) {
 		home := t.TempDir()
 		writeSDKTestFile(t, filepath.Join(home, ".pi", "agent", "models.json"), `{not-json`)

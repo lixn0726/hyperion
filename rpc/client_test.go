@@ -10,7 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"hydrion"
+	"hyperion"
+	"hyperion/model"
 )
 
 func TestClientAllCommandsAndPromptAndWait(t *testing.T) {
@@ -59,7 +60,7 @@ func TestClientAllCommandsAndPromptAndWait(t *testing.T) {
 	if innerStateErr != nil {
 		t.Fatalf("GetState inside PromptAndWait callback failed: %v", innerStateErr)
 	}
-	if endEv.TurnID != "t1" || endEv.Outcome != hydrion.TurnCompleted || endEv.Reply != "echo:hello client" {
+	if endEv.TurnID != "t1" || endEv.Outcome != hyperion.TurnCompleted || endEv.Reply != "echo:hello client" {
 		t.Fatalf("unexpected TurnEndEvent: %+v", endEv)
 	}
 	if !slices.Equal(seenTypes, []string{EventTypeTurnStart, EventTypeTextDelta, EventTypeTurnEnd}) {
@@ -87,11 +88,11 @@ func TestClientAllCommandsAndPromptAndWait(t *testing.T) {
 	}
 
 	// Default ApprovalHandler (unset) must auto-reply fail-closed.
-	allow, reason := ab.Approver()(ctx, hydrion.ApprovalRequest{
+	allow, reason := ab.Approver()(ctx, hyperion.ApprovalRequest{
 		Turn:       2,
 		Step:       1,
 		Capability: "mcp.danger.delete",
-		Risk:       hydrion.RiskMutating,
+		Risk:       hyperion.RiskMutating,
 	})
 	if allow || !strings.Contains(reason, "no approval handler") {
 		t.Fatalf("unset ApprovalHandler must fail closed, got (%v, %q)", allow, reason)
@@ -202,7 +203,7 @@ func TestDialProcessEndToEnd(t *testing.T) {
 	// like "-mode", so we use a tiny sh wrapper script or test binary that ignores -mode!
 	// Write a tiny executable wrapper in t.TempDir() that verifies "-mode rpc" was
 	// prepended and execs our test binary with -test.run=^TestHelperRPCProcess$.
-	wrapperPath := t.TempDir() + "/hydrion-helper.sh"
+	wrapperPath := t.TempDir() + "/hyperion-helper.sh"
 	script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" != "-mode" ] || [ "$2" != "rpc" ]; then
   echo "expected -mode rpc, got: $*" >&2
@@ -247,5 +248,52 @@ exec %q -test.run=^TestHelperRPCProcess$
 	}
 	if !strings.Contains(stderr, "helper-stray-stdout-log") {
 		t.Fatalf("expected StdoutGuard redirected stdout log into stderr, got %q", stderr)
+	}
+}
+
+func TestClientWithParamsMethods(t *testing.T) {
+	rt := newFakeRuntime()
+	h := newPipeHarness(t, rt, nil, nil, 0)
+	client := NewClient(h.clientIn, h.clientOut)
+	defer client.Close()
+
+	ctx := context.Background()
+	img := model.ImageBlock("image/png", "AQID")
+
+	endEv, err := client.PromptAndWaitWithParams(ctx, PromptParams{
+		Blocks: []model.Block{img},
+	}, nil)
+	if err != nil || endEv.Outcome != hyperion.TurnCompleted {
+		t.Fatalf("PromptAndWaitWithParams = %+v, err=%v", endEv, err)
+	}
+
+	preemptEndCh := make(chan TurnEndEvent, 1)
+	unsub := client.Subscribe(func(ev EventEnvelope) {
+		if te, ok := ev.AsTurnEnd(); ok && te.TurnID == "t2" {
+			preemptEndCh <- te
+		}
+	})
+	defer unsub()
+
+	preemptRes, err := client.SteerWithParams(ctx, SteerParams{
+		Blocks:  []model.Block{img},
+		Preempt: true,
+	})
+	if err != nil || preemptRes.Disposition != DispositionPreempted || preemptRes.TurnID != "t2" {
+		t.Fatalf("SteerWithParams = %+v, err=%v", preemptRes, err)
+	}
+	<-preemptEndCh
+
+	ro := true
+	editApp := true
+	switched, err := client.SwitchSessionWithParams(ctx, SwitchSessionParams{
+		SessionID:        "sess-1",
+		Model:            "openai/gpt-5",
+		ReasoningEffort:  "high",
+		ReadOnly:         &ro,
+		ApprovalForEdits: &editApp,
+	})
+	if err != nil || switched.SessionID != "sess-1" || switched.Model != "openai/gpt-5" || switched.ReasoningEffort != "high" || !switched.ReadOnly {
+		t.Fatalf("SwitchSessionWithParams = %+v, err=%v", switched, err)
 	}
 }
