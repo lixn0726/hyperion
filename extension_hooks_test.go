@@ -237,11 +237,15 @@ func TestExtensionHooks_PromptAndRuntimePreludeContributorsDeterminism(t *testin
 		t.Fatalf("sess.Close: %v", err)
 	}
 
-	// Verify sandbox PreludeCode included built-in editFile + skills + lsp in registration order.
-	editIdx := strings.Index(capturedPrelude, "globalThis.editFile = editFile")
+	// Verify sandbox PreludeCode carries the non-mutating built-ins plus extension helpers
+	// in registration order, and that the removed editFile helper is not injected.
+	if strings.Contains(capturedPrelude, "globalThis.editFile") {
+		t.Fatalf("prelude must not inject the removed editFile helper:\n%s", capturedPrelude)
+	}
+	readSpanIdx := strings.Index(capturedPrelude, "globalThis.readSpan = readSpan")
 	skillCodeIdx := strings.Index(capturedPrelude, "globalThis.skillTag")
 	lspCodeIdx := strings.Index(capturedPrelude, "globalThis.lspStatus")
-	if editIdx < 0 || skillCodeIdx <= editIdx || lspCodeIdx <= skillCodeIdx {
+	if readSpanIdx < 0 || skillCodeIdx <= readSpanIdx || lspCodeIdx <= skillCodeIdx {
 		t.Fatalf("unexpected PreludeCode order:\n%s", capturedPrelude)
 	}
 
@@ -291,11 +295,11 @@ func TestExtensionHooks_PromptAndRuntimePreludeContributorsDeterminism(t *testin
 		defer func() { _ = bunSbx.Close(ctx) }()
 		bunPrelude := BuildRuntimePrelude(bunSbx.Spec(), nil, "", skillsExt, lspExt)
 		execRes, execErr := bunSbx.Exec(ctx, ExecRequest{
-			Code:        `console.log(skillTag("audit") + "|" + lspStatus() + "|" + typeof editFile);`,
+			Code:        `console.log(skillTag("audit") + "|" + lspStatus() + "|" + typeof readSpan + "|" + typeof editFile);`,
 			WorkDir:     workDir,
 			PreludeCode: bunPrelude.Code,
 		}, nil)
-		if execErr != nil || execRes.ExitCode != 0 || strings.TrimSpace(execRes.Stdout) != "skill:audit|ready|function" {
+		if execErr != nil || execRes.ExitCode != 0 || strings.TrimSpace(execRes.Stdout) != "skill:audit|ready|function|undefined" {
 			t.Fatalf("real Bun custom prelude execution failed: res=%+v err=%v", execRes, execErr)
 		}
 	}

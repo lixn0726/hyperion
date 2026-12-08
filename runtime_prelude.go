@@ -1,9 +1,10 @@
 // runtime_prelude.go 负责构建「沙箱运行时薄 Helper 层」与「宿主能力代理 Prelude」的组合源码。
 //
-// 设计定位对比（为何把 readSpan / editFile 放在这里，而不是做成额外 LLM Tool 或 HostBridge 能力）：
-//   - LLM Tool 层：保持极小且稳定的内建工具面，最大化 Prompt Cache 前缀命中；
-//   - Sandbox Runtime Helper 层（本文件）：跟随沙箱语言与读写边界注入极薄本地助手（JS/TS 常驻注入 readSpan，
-//     非只读模式下注入 editFile），在沙箱内直接完成按行分页读取与原子局部修改，不经过 HostBridge、不涉及密钥；
+// 设计定位对比（为何把 readSpan 放在这里，而不是做成额外 LLM Tool 或 HostBridge 能力）：
+//   - LLM Tool 层：保持极小且稳定的内建工具面，最大化 Prompt Cache 前缀命中；文件读写走
+//     一等公民 `edit_file`，正文以 JSON 参数传递，不经过宿主语言字符串字面量；
+//   - Sandbox Runtime Helper 层（本文件）：跟随沙箱语言与读写边界注入极薄本地助手
+//     （JS/TS 常驻注入 readSpan，非只读模式下注入 runCmd），不经过 HostBridge、不涉及密钥；
 //   - Host Capability 层（bridge.go / sdkgen.go）：只承载需要宿主密钥、审批拦截或外部 MCP 的跨边界调用。
 package hyperion
 
@@ -15,14 +16,9 @@ declare function readSpan(path: string, startLine?: number, endLine?: number): P
 const jsRunCmdDecl = `/** Run a shell command without throwing on non-zero exit; returns {exitCode,timedOut,durationMs,stdout,stderr,output}. */
 declare function runCmd(command: string, opts?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> }): Promise<{ exitCode: number; timedOut: boolean; durationMs: number; stdout: string; stderr: string; output: string }>;`
 
-const jsEditFileDecl = `/** Atomically replace one unique match or ordered {oldText,newText}[] hunks; returns unified diff or throws EditFileError. */
-declare function editFile(path: string, oldText: string, newText: string): Promise<string>;
-declare function editFile(path: string, edits: Array<{ oldText: string; newText: string }>): Promise<string>;`
-
 const (
 	jsReadSpanGuideline = "Use `readSpan(path, startLine, endLine)` for large files instead of dumping whole files."
 	jsRunCmdGuideline   = "Run shell/build/test commands via `await runCmd(cmd)` (avoid `execSync`/`grep` error filtering); pass `timeout_sec` (default 120, max 600) for slow builds instead of `&` polling."
-	jsEditFileGuideline = "Prefer `editFile` over regex replace and batch related edits before building/testing; reuse/refactor existing core parsers/resolvers rather than duplicating parallel logic, and write real behavioral unit tests (never source-text grep tests)."
 )
 
 type runtimeHelperSpec struct {
@@ -64,14 +60,6 @@ func defaultRuntimeHelpersForSpec(spec SandboxSpec) []runtimeHelperSpec {
 			jsSource:  generateRunCmdHelperJS,
 		})
 	}
-	if hasLocalFS && !isReadOnlySpec(spec) {
-		helpers = append(helpers, runtimeHelperSpec{
-			name:      "editFile",
-			decl:      jsEditFileDecl,
-			guideline: jsEditFileGuideline,
-			jsSource:  generateEditFileHelperJS,
-		})
-	}
 	return helpers
 }
 
@@ -83,7 +71,7 @@ func DefaultRuntimeHelperDecls(language string) string {
 
 // DefaultRuntimeHelperDeclsForSpec returns TypeScript ambient declarations for
 // built-in sandbox helpers matching spec. Read-only sandboxes ("workspace-ro")
-// always include readSpan and runCmd while omitting mutating editFile.
+// always include readSpan and runCmd; writes go through the first-class edit_file tool.
 func DefaultRuntimeHelperDeclsForSpec(spec SandboxSpec) string {
 	helpers := defaultRuntimeHelpersForSpec(spec)
 	if len(helpers) == 0 {
@@ -121,7 +109,7 @@ func DefaultRuntimeHelperGuidelinesForSpec(spec SandboxSpec) []string {
 //
 // 按 SandboxSpec.Language 与 Filesystem 条件拼接：
 //   - 非 JS/TS 沙箱（如 Python 沙箱）不会误注入 JS 代码或 JS 规则，保证多语言扩展安全；
-//   - JS/TS 沙箱始终注入 readSpan/runCmd，且仅在非 workspace-ro 时注入 editFile。
+//   - JS/TS 沙箱注入 readSpan，非只读且非 no-shell 时注入 runCmd；文件写入统一走 `edit_file` 工具。
 func BuildRuntimePrelude(spec SandboxSpec, bridge *HostBridge, sdkHint string, extensions ...Extension) RuntimePrelude {
 	helpers := defaultRuntimeHelpersForSpec(spec)
 	var declParts []string
@@ -473,165 +461,6 @@ func generateRunCmdHelperJS() string {
   }
 
   globalThis.runCmd = runCmd;
-})();
-`
-}
-
-// generateEditFileHelperJS 生成挂载到 globalThis.editFile 的纯 IIFE 运行时辅助脚本。
-// 内部的四道关键防线：
-//  1. 惰性按需 import("node:fs/promises" / "node:path" / "node:crypto")：只读探测步零加载开销，且兼容 Bun / Node / Deno；
-//  2. 严格唯一匹配校验：用 indexOf 计数，0 次或 >1 次直接抛 EditFileError，拒绝静默失败或误改多处；
-//  3. 字符串切片拼接替代 String.prototype.replace：彻底避开 newText 中 `$&` / `$1` 等正则替换符被误解析的坑；
-//  4. 同目录临时文件原子 rename + 基于公共前后缀行的 unified diff 回显，失败时清理临时文件。
-func generateEditFileHelperJS() string {
-	return `(() => {
-  function splitLines(text) {
-    if (text === "") return [];
-    const lines = text.split("\n");
-    if (lines.length > 0 && lines[lines.length - 1] === "") {
-      lines.pop();
-    }
-    return lines;
-  }
-
-  function buildUnifiedDiff(filePath, beforeText, afterText) {
-    const a = splitLines(beforeText);
-    const b = splitLines(afterText);
-    let prefix = 0;
-    while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
-      prefix++;
-    }
-    let suffix = 0;
-    while (
-      suffix < a.length - prefix &&
-      suffix < b.length - prefix &&
-      a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-    ) {
-      suffix++;
-    }
-
-    const ctx = 2;
-    const oldStart = Math.max(0, prefix - ctx);
-    const oldEnd = Math.min(a.length, a.length - suffix + ctx);
-    const newStart = Math.max(0, prefix - ctx);
-    const newEnd = Math.min(b.length, b.length - suffix + ctx);
-
-    const out = [
-      "--- a/" + filePath,
-      "+++ b/" + filePath,
-      "@@ -" + (oldStart + 1) + "," + (oldEnd - oldStart) + " +" + (newStart + 1) + "," + (newEnd - newStart) + " @@",
-    ];
-    for (let i = oldStart; i < prefix; i++) {
-      out.push(" " + a[i]);
-    }
-    for (let i = prefix; i < a.length - suffix; i++) {
-      out.push("-" + a[i]);
-    }
-    for (let i = prefix; i < b.length - suffix; i++) {
-      out.push("+" + b[i]);
-    }
-    for (let i = a.length - suffix; i < oldEnd; i++) {
-      out.push(" " + a[i]);
-    }
-    return out.join("\n");
-  }
-
-  function isPlainObject(v) {
-    if (!v || typeof v !== "object" || Array.isArray(v)) return false;
-    const proto = Object.getPrototypeOf(v);
-    return proto === Object.prototype || proto === null;
-  }
-
-  function normalizeEditHunks(oldTextOrEdits, newText) {
-    if (
-      newText === undefined &&
-      isPlainObject(oldTextOrEdits) &&
-      ("oldText" in oldTextOrEdits || "newText" in oldTextOrEdits)
-    ) {
-      oldTextOrEdits = [oldTextOrEdits];
-    }
-    if (Array.isArray(oldTextOrEdits)) {
-      if (oldTextOrEdits.length === 0) {
-        throw new Error("EditFileError: edits array must be non-empty");
-      }
-      const hunks = [];
-      for (let i = 0; i < oldTextOrEdits.length; i++) {
-        const h = oldTextOrEdits[i];
-        const tag = "hunk #" + (i + 1) + ": ";
-        if (!h || typeof h !== "object") {
-          throw new Error("EditFileError: " + tag + "edit must be an object with oldText and newText");
-        }
-        if (typeof h.oldText !== "string" || h.oldText === "") {
-          throw new Error("EditFileError: " + tag + "oldText must be a non-empty string");
-        }
-        if (typeof h.newText !== "string") {
-          throw new Error("EditFileError: " + tag + "newText must be a string");
-        }
-        if (h.oldText === h.newText) {
-          throw new Error("EditFileError: " + tag + "oldText and newText must differ");
-        }
-        hunks.push({ oldText: h.oldText, newText: h.newText, label: tag });
-      }
-      return hunks;
-    }
-    if (typeof oldTextOrEdits !== "string" || oldTextOrEdits === "") {
-      throw new Error("EditFileError: oldText must be a non-empty string");
-    }
-    if (typeof newText !== "string") {
-      throw new Error("EditFileError: newText must be a string");
-    }
-    if (oldTextOrEdits === newText) {
-      throw new Error("EditFileError: oldText and newText must differ");
-    }
-    return [{ oldText: oldTextOrEdits, newText, label: "" }];
-  }
-
-  async function editFile(filePath, oldTextOrEdits, newText) {
-    if (typeof filePath !== "string" || filePath.trim() === "") {
-      throw new Error("EditFileError: path must be a non-empty string");
-    }
-    const hunks = normalizeEditHunks(oldTextOrEdits, newText);
-
-    const fs = await import("node:fs/promises");
-    const path = await import("node:path");
-    const crypto = await import("node:crypto");
-
-    const before = await fs.readFile(filePath, "utf8");
-    let after = before;
-    for (const hunk of hunks) {
-      const firstIdx = after.indexOf(hunk.oldText);
-      if (firstIdx < 0) {
-        throw new Error("EditFileError: " + hunk.label + "oldText not found in " + filePath);
-      }
-      let count = 0;
-      let pos = firstIdx;
-      while (pos >= 0) {
-        count++;
-        pos = after.indexOf(hunk.oldText, pos + hunk.oldText.length);
-      }
-      if (count > 1) {
-        throw new Error("EditFileError: " + hunk.label + "oldText matched " + count + " times in " + filePath + "; provide more surrounding context");
-      }
-      after = after.slice(0, firstIdx) + hunk.newText + after.slice(firstIdx + hunk.oldText.length);
-    }
-
-    const dir = path.dirname(filePath);
-    const stagingPath = path.join(dir, ".hyperion-edit-" + crypto.randomBytes(6).toString("hex") + ".tmp");
-
-    try {
-      await fs.writeFile(stagingPath, after, "utf8");
-      await fs.rename(stagingPath, filePath);
-    } catch (err) {
-      try {
-        await fs.unlink(stagingPath);
-      } catch {}
-      throw err;
-    }
-
-    return buildUnifiedDiff(filePath, before, after);
-  }
-
-  globalThis.editFile = editFile;
 })();
 `
 }

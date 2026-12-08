@@ -33,8 +33,9 @@ type runCodeArgs struct {
 func RunCodeToolDef() model.ToolDef {
 	return model.ToolDef{
 		Name: runCodeToolName,
-		Description: "Execute a self-contained code step in the sandbox. " +
-			"Use this for reading files, running checks, calling host SDKs, and making edits.",
+		Description: "Execute a self-contained code step in the sandbox: orchestration, computation, " +
+			"running checks, host SDK calls, and MCP tools. " +
+			"Do not create or rewrite workspace files here; use `edit_file`, which carries file text verbatim with no escaping.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -269,7 +270,7 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 		ScriptPath: scriptPath,
 	})
 
-	// Pass PreludeCode even when HostBridge is nil so local runtime helpers like editFile stay available.
+	// Pass PreludeCode even when HostBridge is nil so local runtime helpers like readSpan stay available.
 	execReq := ExecRequest{
 		StepID:      fmt.Sprintf("%03d", step),
 		Intent:      args.Intent,
@@ -521,7 +522,12 @@ func scrubToolInputJSON(raw json.RawMessage) json.RawMessage {
 
 func formatAppliedEditResult(applied AppliedFileEdit) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "path: %s\nedits_applied: %d\nbytes_written: %d", applied.RelPath, applied.EditsApplied, applied.BytesWritten)
+	fmt.Fprintf(&b, "path: %s\n", applied.RelPath)
+	if applied.Created {
+		fmt.Fprintf(&b, "created: true\nbytes_written: %d", applied.BytesWritten)
+	} else {
+		fmt.Fprintf(&b, "edits_applied: %d\nbytes_written: %d", applied.EditsApplied, applied.BytesWritten)
+	}
 	if strings.TrimSpace(applied.Diff) != "" {
 		b.WriteString("\n\n")
 		b.WriteString(strings.TrimRight(applied.Diff, "\n"))

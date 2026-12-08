@@ -171,8 +171,11 @@ func TestPromptP0GuidanceAndReadOnlyDeterminism(t *testing.T) {
 	if rw1 != rw2 {
 		t.Fatal("BuildSystemPromptWithSections is non-deterministic for workspace-rw")
 	}
-	if !strings.Contains(rw1, "edit_file") || !strings.Contains(rw1, "declare function editFile") {
-		t.Fatalf("expected workspace-rw prompt to include edit_file and editFile:\n%s", rw1)
+	if !strings.Contains(rw1, "edit_file") {
+		t.Fatalf("expected workspace-rw prompt to include edit_file:\n%s", rw1)
+	}
+	if strings.Contains(rw1, "declare function editFile") {
+		t.Fatalf("workspace-rw prompt must not declare the removed editFile helper:\n%s", rw1)
 	}
 
 	ro1 := BuildSystemPromptWithSections(roSpec, "", "## Custom\n- Stable.")

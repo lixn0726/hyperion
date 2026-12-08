@@ -182,7 +182,7 @@ func TestReplayCommandCwdOverrideAndWorkspaceROInheritance(t *testing.T) {
 	rwSessionID := "sess-cli-replay-cwd"
 	rwSpec := hyperion.SandboxSpec{Name: "local-bun", Language: "typescript", Network: "full", Filesystem: hyperion.FilesystemWorkspaceRW}
 	writeSyntheticReplayTrace(t, traceRoot, rwSessionID, origDir, rwSpec,
-		`await editFile("target.txt", { oldText: "before", newText: "after" }); await Bun.write("clone_only.txt", "ok\n");`)
+		`{ const before = await Bun.file("target.txt").text(); await Bun.write("target.txt", before.replace("before", "after")); } await Bun.write("clone_only.txt", "ok\n");`)
 
 	optsCwd, err := parseOptions([]string{"-trace-dir", traceRoot, "-cwd", cloneDir, "-replay-writes", "-replay", rwSessionID})
 	if err != nil {

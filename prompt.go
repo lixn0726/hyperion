@@ -104,7 +104,7 @@ func buildDefaultSystemPrompt(opts SystemPromptOptions) string {
 
 	// 第 1 节：Code-First 执行模型与按激活能力拼装的工程纪律：
 	//   - 核心规则固定绑定 run_code（5-20 行原生脚本、12 KiB 流上限、只读边界）；
-	//   - 沙箱助手规则（readSpan/runCmd/editFile）与 LLM 工具规则（edit_file/search_history/扩展工具）
+	//   - 沙箱助手规则（readSpan/runCmd）与 LLM 工具规则（edit_file/search_history/扩展工具）
 	//     严格跟随实际挂载能力拼装，避免跨语言或关闭工具后残留幽灵指令。
 	b.WriteString("## 1. Execution Model (Code-First)\n")
 	for _, rule := range assembleExecutionGuidelines(opts) {
@@ -120,7 +120,7 @@ func buildDefaultSystemPrompt(opts SystemPromptOptions) string {
 	b.WriteString("- Each `run_code` step is saved as a replayable trace script, so keep its intent sharp and single-sentence.\n\n")
 
 	// 沙箱内嵌 Runtime Helpers 与宿主 Host Capabilities 分节声明：
-	// 前者跟随沙箱语言（如 JS/TS 的 editFile），在沙箱本地运行、无需 HostBridge；
+	// 前者跟随沙箱语言（如 JS/TS 的 readSpan/runCmd），在沙箱本地运行、无需 HostBridge；
 	// 后者依赖宿主审批网关与外部 MCP，即使 `-no-workspace-caps` 关闭 HostBridge 时也要保留清晰边界，
 	// 防止模型把两者的能力来源和审批语义混淆。
 	nextSec := 3
@@ -163,14 +163,9 @@ func assembleExecutionGuidelines(opts SystemPromptOptions) []string {
 		rules = append(rules, trimmed)
 	}
 
-	addRule(fmt.Sprintf(
-		"Act primarily via `run_code` inside sandbox %q (language: %s; network=%s, filesystem=%s).",
-		fallbackStr(spec.Name, "default"), fallbackStr(spec.Language, "typescript"),
-		fallbackStr(spec.Network, "unspecified"), fallbackStr(spec.Filesystem, "unspecified"),
-	))
-	addRule("Combine multi-step reads, analysis, and edits into the simplest 5-20 line script in the sandbox's native language.")
-	addRule("Each `run_code` stream is capped at `12 KiB` on the wire (full output in `steps/*.out.txt`).")
-
+	// 先判定哪些「写文件」能力真正挂载，再拼装与之匹配的主执行规则：
+	// 若 edit_file 可用，就把「运行代码」与「搬文件内容」拆成两条互斥规则，
+	// 否则退回单一 run_code 规则，避免在只读/无文件系统沙箱里出现幽灵指令。
 	hasEditFileTool := false
 	hasSearchHistoryTool := false
 	for _, td := range opts.ActiveTools {
@@ -182,6 +177,22 @@ func assembleExecutionGuidelines(opts SystemPromptOptions) []string {
 		}
 	}
 
+	sandboxClause := fmt.Sprintf(
+		"sandbox %q (language: %s; network=%s, filesystem=%s)",
+		fallbackStr(spec.Name, "default"), fallbackStr(spec.Language, "typescript"),
+		fallbackStr(spec.Network, "unspecified"), fallbackStr(spec.Filesystem, "unspecified"),
+	)
+	if hasEditFileTool {
+		addRule(fmt.Sprintf(
+			"Run code, shell commands, host SDK calls, and MCP tools via `run_code` inside %s.", sandboxClause,
+		))
+		addRule("Create and edit workspace files with `edit_file`, never with shell redirection or in-sandbox file writes: `edit_file` carries file text verbatim, so there is no escaping layer to get wrong.")
+	} else {
+		addRule("Act primarily via `run_code` inside " + sandboxClause + ".")
+	}
+	addRule("Combine multi-step reads and analysis into the simplest 5-20 line script in the sandbox's native language.")
+	addRule("Each `run_code` stream is capped at `12 KiB` on the wire (full output in `steps/*.out.txt`).")
+
 	hasEditHelperGuideline := false
 	hasTimeoutGuideline := false
 	for _, g := range opts.RuntimeGuidelines {
@@ -189,12 +200,7 @@ func assembleExecutionGuidelines(opts SystemPromptOptions) []string {
 		if trimmed == "" {
 			continue
 		}
-		if trimmed == jsEditFileGuideline {
-			hasEditHelperGuideline = true
-			if hasEditFileTool {
-				trimmed = strings.Replace(trimmed, "`editFile`", "`editFile`/`edit_file`", 1)
-			}
-		} else if strings.Contains(trimmed, "`editFile`") {
+		if strings.Contains(trimmed, "`editFile`") {
 			hasEditHelperGuideline = true
 		}
 		if strings.Contains(trimmed, "timeout_sec") {

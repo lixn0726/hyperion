@@ -73,6 +73,7 @@
   - 用切片拼接避免 `$&` / `$1` 反转义陷阱；
   - 同目录临时文件 + `rename` 原子写入，并返回统一 diff 给模型自检。
 - **信息来源**：Exp 3 编辑缺陷复盘 → [runtime_prelude.go](file:///Users/felix/FelixProjects/hydrion/runtime_prelude.go) & [runtime_prelude_test.go](file:///Users/felix/FelixProjects/hydrion/runtime_prelude_test.go)
+- **后续变更（2026-12）**：该沙箱 `editFile` 助手已删除，编辑统一走一等公民 `edit_file` 工具。原因：助手参数是宿主语言字符串字面量，文件正文仍要穿过 JS 转义层；工具参数是 JSON，正文不经过任何宿主语言字符串。14 任务对照中，只留工具的配置为 0 次变更失败，只留助手为 5 次（其中 2 次是 `${...}` / 反引号转义）。本条保留为当时的决策记录。
 
 ### 3. 沙箱无关的 `PreludeCode` 与 `Sandbox` 关闭 Hook 扩展点
 - **核心设计**：

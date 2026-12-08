@@ -532,7 +532,7 @@ hydrion 已经做对了最难的几件事：
 - `inspect.go`：`InspectTrace` / `SessionInspection` / `host_call` / `llm_call` 聚合
 - `bridge.go`：`RiskReadOnly` / `RiskMutating` / `Approver` / `HostCallRecord`
 - `cmd/hydrion/approval.go`：终端人工审批实现
-- `sandbox.go` / `sandbox_bun.go` / `runtime_prelude.go`：执行缝、prelude、editFile helper
+- `sandbox.go` / `sandbox_bun.go` / `runtime_prelude.go`：执行缝、prelude、readSpan/runCmd helper（文件写入由 `edit_file` 工具承担）
 - `benchmarks/cheatbook-eval/types.ts`：`OracleResult` / `TaskSpec.verify`
 - `benchmarks/cheatbook-eval/tasks.ts`：read-only 校验、hash 校验、隐藏 oracle、确定性真值验收
 - `benchmarks/cheatbook-eval/run_bench.ts` / `score_bench.ts`：外部验证与战报闭环

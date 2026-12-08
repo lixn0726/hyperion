@@ -16,16 +16,16 @@ type guidelineTestExtension struct {
 	tools      []model.ToolDef
 }
 
-func (e guidelineTestExtension) Name() string                                             { return e.name }
-func (e guidelineTestExtension) Tools() []model.ToolDef                                   { return e.tools }
-func (e guidelineTestExtension) BeforeModelCall(context.Context, *OutboundCall) error     { return nil }
+func (e guidelineTestExtension) Name() string                                         { return e.name }
+func (e guidelineTestExtension) Tools() []model.ToolDef                               { return e.tools }
+func (e guidelineTestExtension) BeforeModelCall(context.Context, *OutboundCall) error { return nil }
 func (e guidelineTestExtension) AfterModelCall(context.Context, model.Response, time.Time) error {
 	return nil
 }
-func (e guidelineTestExtension) Close(context.Context) error        { return nil }
-func (e guidelineTestExtension) SystemPromptSection() string        { return e.section }
-func (e guidelineTestExtension) SessionEnvSection(string) string    { return "" }
-func (e guidelineTestExtension) SystemPromptGuidelines() []string   { return e.guidelines }
+func (e guidelineTestExtension) Close(context.Context) error      { return nil }
+func (e guidelineTestExtension) SystemPromptSection() string      { return e.section }
+func (e guidelineTestExtension) SessionEnvSection(string) string  { return "" }
+func (e guidelineTestExtension) SystemPromptGuidelines() []string { return e.guidelines }
 
 func TestBuildSystemPromptWithOptions_CapabilityDrivenRules(t *testing.T) {
 	t.Run("python writable sandbox omits JS helper ghost rules and keeps edit_file tool rule", func(t *testing.T) {
@@ -82,12 +82,13 @@ func TestBuildSystemPromptWithOptions_CapabilityDrivenRules(t *testing.T) {
 		if !strings.Contains(prompt, "Keep stdout concise.") {
 			t.Fatalf("expected fallback concise stdout rule:\n%s", prompt)
 		}
-		// Ensure editFile helper + edit_file tool do not duplicate editing guidelines.
-		if count := strings.Count(prompt, "batch related edits before building/testing"); count != 1 {
-			t.Fatalf("expected exactly 1 edit guideline, got %d:\n%s", count, prompt)
+		// The first-class edit_file guideline is the single editing rule; the removed
+		// in-sandbox editFile helper must not add a second, contradictory one.
+		if count := strings.Count(prompt, "carries file text verbatim"); count != 1 {
+			t.Fatalf("expected exactly 1 edit_file guideline, got %d:\n%s", count, prompt)
 		}
-		if !strings.Contains(prompt, "`editFile`/`edit_file`") {
-			t.Fatalf("expected combined editFile/edit_file guideline when both are active:\n%s", prompt)
+		if strings.Contains(prompt, "`editFile`") {
+			t.Fatalf("prompt must not reference the removed editFile helper:\n%s", prompt)
 		}
 	})
 
@@ -99,11 +100,13 @@ func TestBuildSystemPromptWithOptions_CapabilityDrivenRules(t *testing.T) {
 			RuntimeGuidelines: DefaultRuntimeHelperGuidelinesForSpec(spec),
 			ActiveTools:       []model.ToolDef{RunCodeToolDef()},
 		})
-		if !strings.Contains(prompt, "Prefer `editFile` over regex replace") {
-			t.Fatalf("expected editFile helper guideline:\n%s", prompt)
+		for _, forbidden := range []string{"edit_file", "editFile"} {
+			if strings.Contains(prompt, forbidden) {
+				t.Fatalf("must not mention inactive edit_file tool or removed editFile helper (%q):\n%s", forbidden, prompt)
+			}
 		}
-		if strings.Contains(prompt, "edit_file") {
-			t.Fatalf("must not mention inactive edit_file tool:\n%s", prompt)
+		if !strings.Contains(prompt, "Act primarily via `run_code`") {
+			t.Fatalf("expected run_code-first rule when no editing tool is active:\n%s", prompt)
 		}
 	})
 

@@ -22,20 +22,20 @@ const editFileToolName = "edit_file"
 func EditFileToolDef() model.ToolDef {
 	return model.ToolDef{
 		Name:        editFileToolName,
-		Description: "Atomically apply one or more exact text replacements to an existing UTF-8 file inside the workspace and return a unified diff.",
+		Description: "Atomically apply one or more exact text replacements to an existing UTF-8 file inside the workspace and return a unified diff. Also creates a new file when `path` does not exist and `edits` is exactly one entry with an empty `old_text` and the full content in `new_text`.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"path": map[string]any{"type": "string", "description": "Workspace-relative path to an existing UTF-8 file."},
+				"path": map[string]any{"type": "string", "description": "Workspace-relative path to a UTF-8 file. The file is created (with missing parent directories) when it does not exist."},
 				"edits": map[string]any{
 					"type":        "array",
-					"description": "Non-overlapping exact text replacements applied atomically.",
+					"description": "Non-overlapping exact text replacements applied atomically. To create a new file, pass exactly one edit with an empty old_text and the complete file content in new_text.",
 					"minItems":    1,
 					"items": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"old_text": map[string]any{"type": "string", "description": "Exact existing text to locate uniquely in the file."},
-							"new_text": map[string]any{"type": "string", "description": "Replacement text for old_text."},
+							"old_text": map[string]any{"type": "string", "description": "Exact existing text to locate uniquely in the file. Use \"\" only when creating a new file."},
+							"new_text": map[string]any{"type": "string", "description": "Replacement text for old_text, or the full file content when creating."},
 						},
 						"required":             []string{"old_text", "new_text"},
 						"additionalProperties": false,
@@ -65,10 +65,21 @@ type AppliedFileEdit struct {
 	Diff         string `json:"diff"`
 	EditsApplied int    `json:"edits_applied"`
 	BytesWritten int    `json:"bytes_written"`
+	// Created reports that the target did not exist and was written from scratch.
+	Created bool `json:"created,omitempty"`
 }
+
+// newFilePerm is the permission of a file created by edit_file. Existing files
+// keep their own mode; only new ones fall back to this.
+const newFilePerm os.FileMode = 0o644
 
 // ApplyAtomicFileEdits validates workspace confinement, resolves all edits in memory,
 // and replaces the target file atomically while preserving existing file permissions.
+//
+// When the target does not exist the call creates it (including missing parent
+// directories) from a single edit whose old_text is empty. Before this, creating a
+// file was only reachable through run_code, which made run_code the natural place
+// to keep editing afterwards.
 func ApplyAtomicFileEdits(workDir, targetPath string, edits []FileTextEdit) (AppliedFileEdit, error) {
 	if strings.TrimSpace(targetPath) == "" {
 		return AppliedFileEdit{}, errors.New("path is required")
@@ -78,24 +89,49 @@ func ApplyAtomicFileEdits(workDir, targetPath string, edits []FileTextEdit) (App
 		return AppliedFileEdit{}, err
 	}
 
-	writeTarget, _, err := resolveWriteTarget(workRoot, targetPath)
+	writeTarget, relPath, err := resolveWriteTarget(workRoot, targetPath)
 	if err != nil {
 		return AppliedFileEdit{}, err
 	}
-	readTarget, relPath, err := resolveReadTarget(workRoot, targetPath)
-	if err != nil {
-		return AppliedFileEdit{}, err
-	}
-	if readTarget != writeTarget {
-		return AppliedFileEdit{}, errors.New("target path changed concurrently")
+	slashRelPath := filepath.ToSlash(relPath)
+
+	fileStat, statErr := os.Stat(writeTarget)
+	switch {
+	case statErr == nil:
+		if !fileStat.Mode().IsRegular() {
+			return AppliedFileEdit{}, errors.New("path is not a regular file")
+		}
+	case errors.Is(statErr, os.ErrNotExist):
+		// Creation path: no file to read, no permissions to preserve.
+		content, unifiedDiff, err := computeFileCreateResult(slashRelPath, edits)
+		if err != nil {
+			return AppliedFileEdit{}, err
+		}
+		if err := os.MkdirAll(filepath.Dir(writeTarget), 0o755); err != nil {
+			return AppliedFileEdit{}, err
+		}
+		if err := writeAtomicallyWithPerm(writeTarget, []byte(content), newFilePerm); err != nil {
+			return AppliedFileEdit{}, err
+		}
+		return AppliedFileEdit{
+			RelPath:      slashRelPath,
+			Diff:         unifiedDiff,
+			EditsApplied: 1,
+			BytesWritten: len(content),
+			Created:      true,
+		}, nil
+	default:
+		return AppliedFileEdit{}, statErr
 	}
 
-	fileStat, err := os.Stat(readTarget)
+	// Existing file: re-resolve the read path so a symlink swapped in between the
+	// write-target and read-target resolutions cannot redirect the edit.
+	readTarget, readRelPath, err := resolveReadTarget(workRoot, targetPath)
 	if err != nil {
 		return AppliedFileEdit{}, err
 	}
-	if !fileStat.Mode().IsRegular() {
-		return AppliedFileEdit{}, errors.New("path is not a regular file")
+	if readTarget != writeTarget || filepath.ToSlash(readRelPath) != slashRelPath {
+		return AppliedFileEdit{}, errors.New("target path changed concurrently")
 	}
 
 	rawBytes, err := os.ReadFile(readTarget)
@@ -106,7 +142,6 @@ func ApplyAtomicFileEdits(workDir, targetPath string, edits []FileTextEdit) (App
 		return AppliedFileEdit{}, errors.New("file is not valid UTF-8")
 	}
 
-	slashRelPath := filepath.ToSlash(relPath)
 	updatedContent, unifiedDiff, err := computeAtomicEditResult(slashRelPath, string(rawBytes), edits)
 	if err != nil {
 		return AppliedFileEdit{}, err
@@ -122,6 +157,27 @@ func ApplyAtomicFileEdits(workDir, targetPath string, edits []FileTextEdit) (App
 		EditsApplied: len(edits),
 		BytesWritten: len(updatedContent),
 	}, nil
+}
+
+// computeFileCreateResult turns a single empty-old_text edit into new file content.
+// Requiring exactly one edit keeps creation unambiguous: a model that sent several
+// hunks against a missing file most likely misread the call, and silently writing
+// only some of them would hide that.
+func computeFileCreateResult(relPath string, edits []FileTextEdit) (string, string, error) {
+	if len(edits) != 1 {
+		return "", "", fmt.Errorf("cannot create %s: file does not exist; send exactly one edit with old_text \"\" and the full file content in new_text", relPath)
+	}
+	edit := edits[0]
+	if edit.OldText != "" {
+		return "", "", fmt.Errorf("cannot create %s: file does not exist; set old_text to \"\" and put the full file content in new_text", relPath)
+	}
+	if edit.NewText == "" {
+		return "", "", fmt.Errorf("cannot create %s: new_text is empty", relPath)
+	}
+	if !utf8.ValidString(edit.NewText) {
+		return "", "", fmt.Errorf("cannot create %s: new_text is not valid UTF-8", relPath)
+	}
+	return edit.NewText, buildUnifiedDiff(relPath, "", edit.NewText, defaultDiffContextLines), nil
 }
 
 func writeAtomicallyWithPerm(target string, content []byte, perm os.FileMode) error {

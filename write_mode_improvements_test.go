@@ -54,13 +54,18 @@ func TestWriteModePromptDisciplines(t *testing.T) {
 		"await runCmd(cmd)",
 		"timeout_sec",
 		"default 120, max 600",
-		"declare function editFile(path: string, edits: Array<{ oldText: string; newText: string }>)",
-		"batch related edits before building/testing",
-		"reuse/refactor existing core parsers/resolvers",
-		"real behavioral unit tests (never source-text grep tests)",
+		"edit_file",
 	} {
 		if !strings.Contains(rwPrompt, want) {
 			t.Fatalf("rw prompt missing %q:\n%s", want, rwPrompt)
+		}
+	}
+	for _, forbidden := range []string{
+		"declare function editFile",
+		"`editFile`",
+	} {
+		if strings.Contains(rwPrompt, forbidden) {
+			t.Fatalf("rw prompt must not mention the removed editFile helper (%q):\n%s", forbidden, rwPrompt)
 		}
 	}
 
@@ -139,33 +144,6 @@ let cmdErr = "";
 try { await runCmd("   "); } catch (e) { cmdErr = String(e); }
 if (!cmdErr.includes("RunCmdError")) throw new Error("expected RunCmdError, got: " + cmdErr);
 
-// 6. editFile multi-hunk atomic rollback when hunk #2 fails
-let atomicErr = "";
-try {
-  await editFile("multi.txt", [
-    { oldText: "alpha = 1", newText: "alpha = 99" },
-    { oldText: "dup = x", newText: "dup = y" },
-  ]);
-} catch (e) {
-  atomicErr = String(e);
-}
-if (!atomicErr.includes("EditFileError: hunk #2: oldText matched 2 times")) {
-  throw new Error("unexpected atomic rollback error: " + atomicErr);
-}
-const afterFail = await Bun.file("multi.txt").text();
-if (!afterFail.includes("alpha = 1")) {
-  throw new Error("failed multi-hunk edit mutated file on disk!");
-}
-
-// 7. editFile multi-hunk success + literal $& / $1 preservation
-const diff = await editFile("multi.txt", [
-  { oldText: "alpha = 1", newText: "alpha = 10 $&" },
-  { oldText: "gamma = 3", newText: "gamma = 30 $1" },
-]);
-if (!diff.includes("-alpha = 1") || !diff.includes("+alpha = 10 $&") || !diff.includes("-gamma = 3") || !diff.includes("+gamma = 30 $1")) {
-  throw new Error("unexpected multi-hunk diff:\n" + diff);
-}
-
 console.log("ALL_PRELUDE_CHECKS_OK");
 `
 	res, err := sb.Exec(ctx, ExecRequest{
@@ -179,6 +157,20 @@ console.log("ALL_PRELUDE_CHECKS_OK");
 	}
 	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "ALL_PRELUDE_CHECKS_OK") {
 		t.Fatalf("prelude checks failed: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+
+	// The in-sandbox editFile helper was removed in favour of the first-class
+	// edit_file tool, so the writable prelude must not define it.
+	helperRes, err := sb.Exec(ctx, ExecRequest{
+		Code:        `console.log(typeof readSpan, typeof runCmd, typeof editFile);`,
+		WorkDir:     workDir,
+		PreludeCode: prelude,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Exec helper check: %v", err)
+	}
+	if strings.TrimSpace(helperRes.Stdout) != "function function undefined" {
+		t.Fatalf("unexpected rw prelude types: %q", helperRes.Stdout)
 	}
 
 	// Verify read-only spec exposes runCmd and readSpan, but omits editFile.
@@ -273,7 +265,10 @@ func TestSessionWriteTraceRecordsGitHeadAndPerStepChangedFiles(t *testing.T) {
 	step1 := `const r = await runCmd("echo probe_ok"); console.log(r.output);`
 	// Step 2: modify tracked file, create untracked file, and write gitignored build/artifact.log.
 	step2 := `
-await editFile("main.txt", "line1", "line1_v2");
+{
+  const before = await Bun.file("main.txt").text();
+  await Bun.write("main.txt", before.replace("line1", "line1_v2"));
+}
 await Bun.write("added.txt", "brand new\n");
 const fs = await import("node:fs/promises");
 await fs.mkdir("build", { recursive: true });
@@ -283,7 +278,10 @@ console.log("step2_done");
 	// Step 3: re-modify already-dirty main.txt (must still be detected via mtime/size change).
 	step3 := `
 await new Promise((r) => setTimeout(r, 20));
-await editFile("main.txt", "line1_v2", "line1_v3_longer");
+{
+  const before = await Bun.file("main.txt").text();
+  await Bun.write("main.txt", before.replace("line1_v2", "line1_v3_longer"));
+}
 console.log("step3_done");
 `
 
@@ -346,16 +344,16 @@ console.log("step3_done");
 		t.Fatalf("step 3 (re-edit dirty file) ChangedFiles = %v, want [main.txt]", codeSteps[2].ChangedFiles)
 	}
 
-	// Standalone `bun run` of step 1 (which calls globalThis.runCmd) must succeed via steps/_prelude.ts.
-	step1Script := filepath.Join(insp.TraceDir, filepath.FromSlash(codeSteps[0].Script))
-	bunBin, err := exec.LookPath("bun")
-	if err == nil {
-		cmd := exec.Command(bunBin, "run", step1Script)
-		cmd.Dir = repo
-		out, err := cmd.CombinedOutput()
-		if err != nil || !strings.Contains(string(out), "probe_ok") {
-			t.Fatalf("standalone bun run of runCmd step failed: err=%v out=%s", err, string(out))
-		}
+	// Slim traces replay run_code source from trace.jsonl instead of executing a
+	// deleted steps/*.ts artifact directly.
+	replaySB, err := NewLocalBunSandbox("")
+	if err != nil {
+		t.Skipf("bun unavailable for replay: %v", err)
+	}
+	defer func() { _ = replaySB.Close(ctx) }()
+	replayed, err := ReplayTraceWithOptions(ctx, replaySB, traceRoot, sessionID, 1, ReplayOptions{AllowWrites: true, WorkDir: repo})
+	if err != nil || len(replayed) != 1 || !strings.Contains(replayed[0].Stdout, "probe_ok") {
+		t.Fatalf("ReplayTraceWithOptions of runCmd step failed: results=%+v err=%v", replayed, err)
 	}
 }
 
