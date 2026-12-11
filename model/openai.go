@@ -22,6 +22,7 @@ type OpenAIClient struct {
 	BaseURL           string
 	Headers           map[string]string
 	HTTPClient        *http.Client
+	FirstByteTimeout  time.Duration
 	StreamIdleTimeout time.Duration
 }
 
@@ -43,14 +44,26 @@ func (c *OpenAIClient) Stream(ctx context.Context, req Request, onEvent func(Str
 	}
 	headers := mergeRequestHeaders(req.SessionID, true, c.Headers, required)
 
-	resp, err := openSSEStream(ctx, c.HTTPClient, resolveOpenAIEndpoint(c.BaseURL), headers, payload)
+	firstByteTimeout := resolveFirstByteTimeout(c.FirstByteTimeout)
+	started := time.Now()
+	resp, err := openSSEStream(ctx, c.HTTPClient, resolveOpenAIEndpoint(c.BaseURL), headers, payload, firstByteTimeout)
 	if err != nil {
 		return Response{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	remainingFirstByte := firstByteTimeout
+	if firstByteTimeout > 0 {
+		remainingFirstByte -= time.Since(started)
+		if remainingFirstByte <= 0 {
+			return Response{}, &streamTransportError{
+				msg:   fmt.Sprintf("sse first byte timeout (%s) waiting for data event", firstByteTimeout),
+				cause: ErrFirstByteTimeout,
+			}
+		}
+	}
 
 	state := newOpenAIStreamState(onEvent)
-	if err := readSSEBody(ctx, resp.Body, resolveStreamIdleTimeout(c.StreamIdleTimeout), state.consumeEvent); err != nil {
+	if err := readSSEBody(ctx, resp.Body, resolveStreamIdleTimeout(c.StreamIdleTimeout), state.consumeEvent, remainingFirstByte); err != nil {
 		return Response{}, err
 	}
 	return state.finalize(), nil

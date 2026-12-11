@@ -23,6 +23,10 @@ const (
 
 	editFileToolGuideline      = "Prefer `edit_file` over regex replace and batch related edits before building/testing; reuse/refactor existing core parsers/resolvers rather than duplicating parallel logic, and write real behavioral unit tests (never source-text grep tests)."
 	searchHistoryToolGuideline = "Use `search_history` to inspect archived turns, past workspace sessions (`list_workspace_sessions` / `session_scope: \"workspace\"`), or `steps/*.out.txt` instead of re-running probes; keep stdout concise."
+
+	// subagentSpawnToolName is the direct LLM tool advertised by hosts that
+	// register intra-session subagents (e.g. Ion botbowl via DirectLLMTools).
+	subagentSpawnToolName = "subagent_spawn"
 )
 
 // SystemPromptOptions configures deterministic, capability-driven assembly of the
@@ -103,7 +107,7 @@ func buildDefaultSystemPrompt(opts SystemPromptOptions) string {
 	b.WriteString("You are a code-first engineering agent.\n\n")
 
 	// 第 1 节：Code-First 执行模型与按激活能力拼装的工程纪律：
-	//   - 核心规则固定绑定 run_code（5-20 行原生脚本、12 KiB 流上限、只读边界）；
+	//   - 核心规则固定绑定 run_code（5-20 行原生脚本、32 KiB 流上限、只读边界）；
 	//   - 沙箱助手规则（readSpan/runCmd）与 LLM 工具规则（edit_file/search_history/扩展工具）
 	//     严格跟随实际挂载能力拼装，避免跨语言或关闭工具后残留幽灵指令。
 	b.WriteString("## 1. Execution Model (Code-First)\n")
@@ -116,7 +120,7 @@ func buildDefaultSystemPrompt(opts SystemPromptOptions) string {
 
 	// 第 2 节：所有工具调用都携带简短 intent，作为 trace 里的「Why + What」。
 	b.WriteString("## 2. Executable Trace Contract (Why + What)\n")
-	b.WriteString("- Every advertised tool call must include a brief `intent` explaining why it runs and what it expects to observe or change. Write it in the user's language, using a concise form such as `Label: detail`; keep read-only probes separate from mutations.\n")
+	b.WriteString("- Every advertised tool call whose schema requires `intent` must include a brief `intent` explaining why it runs and what it expects to observe or change. Write it in the user's language, using a concise form such as `Label: detail`; keep read-only probes separate from mutations. Direct LLM tools (e.g. `subagent_*`) whose schemas carry no `intent` are called directly without one.\n")
 	b.WriteString("- Each `run_code` step is saved as a replayable trace script, so keep its intent sharp and single-sentence.\n\n")
 
 	// 沙箱内嵌 Runtime Helpers 与宿主 Host Capabilities 分节声明：
@@ -176,6 +180,7 @@ func assembleExecutionGuidelines(opts SystemPromptOptions) []string {
 			hasSearchHistoryTool = true
 		}
 	}
+	hasSubagentSpawn := hasSubagentSpawnTool(opts.ActiveTools)
 
 	sandboxClause := fmt.Sprintf(
 		"sandbox %q (language: %s; network=%s, filesystem=%s)",
@@ -191,7 +196,19 @@ func assembleExecutionGuidelines(opts SystemPromptOptions) []string {
 		addRule("Act primarily via `run_code` inside " + sandboxClause + ".")
 	}
 	addRule("Combine multi-step reads and analysis into the simplest 5-20 line script in the sandbox's native language.")
-	addRule("Each `run_code` stream is capped at `12 KiB` on the wire (full output in `steps/*.out.txt`).")
+	addRule("Each `run_code` stream is capped at `32 KiB` on the wire (first 24 KiB + last 8 KiB; full output in `steps/*.out.txt`).")
+	if hasSearchHistoryTool {
+		// 截断后重跑同一探测器只会被同一条 32 KiB 边界再截一次，必须原地翻页。
+		addRule("When a result is truncated and names `full_output_file`, page the omitted range with `search_history(ref=..., start_line=..., end_line=...)` instead of re-running the same probe (a re-run truncates at the same `32 KiB`).")
+	}
+
+	if hasSubagentSpawn {
+		// `subagent_spawn` 经 DirectLLMTools 注册为一等 LLM tool，不走沙箱
+		// run_code / host.mcp.* 通道；不在提示词里点明直调方式，模型会退回
+		// 在主会话 run_code 里串行硬扛多目标调研/实现。
+		addRule("`subagent_spawn` is a first-class direct LLM tool, not a `host.mcp.*` or `run_code` call: call it (and other direct tools such as `subagent_*` / `botbowl_*`) directly as LLM tools, while MCP tools and host SDK calls go via `run_code`.")
+		addRule("When work spans >= 2 independent files, subsystems, or questions, or exploration/implementation is expected to take > 3 steps, prefer `subagent_spawn` to delegate focused subagents in parallel and synthesize their results; do not serially grind through long `run_code` probe loops in the main session.")
+	}
 
 	hasEditHelperGuideline := false
 	hasTimeoutGuideline := false
@@ -231,10 +248,21 @@ func assembleExecutionGuidelines(opts SystemPromptOptions) []string {
 		addRule("Keep stdout concise.")
 	}
 
+	addRule("A text-only reply ends the current turn immediately: never end a turn on a bare progress/commitment sentence (e.g. \"正在…\", \"接下来…\", \"再核实…\") without a tool call — either call the announced tool in the same reply or give the complete final answer.")
+
 	for _, g := range opts.ExtraGuidelines {
 		addRule(g)
 	}
 	return rules
+}
+
+func hasSubagentSpawnTool(tools []model.ToolDef) bool {
+	for _, td := range tools {
+		if strings.TrimSpace(td.Name) == subagentSpawnToolName {
+			return true
+		}
+	}
+	return false
 }
 
 func writeSectionHeading(b *strings.Builder, num int, title string) {

@@ -89,6 +89,7 @@ type ModelRuntimeOptions struct {
 	DefaultRetryPolicy    *model.RetryPolicy
 	HTTPClient            *http.Client
 	StreamIdleTimeout     time.Duration
+	FirstByteTimeout      time.Duration
 	Middlewares           []model.Middleware
 	EnvLookup             func(string) string // Defaults to os.Getenv
 }
@@ -103,6 +104,7 @@ type ModelRuntime struct {
 	defaultRetry      *model.RetryPolicy
 	httpClient        *http.Client
 	streamIdleTimeout time.Duration
+	firstByteTimeout  time.Duration
 	middlewares       []model.Middleware
 
 	order          []string
@@ -132,6 +134,7 @@ func NewModelRuntime(opts ModelRuntimeOptions) (*ModelRuntime, []Diagnostic) {
 		defaultRetry:      retryCopy,
 		httpClient:        opts.HTTPClient,
 		streamIdleTimeout: opts.StreamIdleTimeout,
+		firstByteTimeout:  opts.FirstByteTimeout,
 		middlewares:       slices.Clone(opts.Middlewares),
 		specs:             make(map[string]ModelSpec),
 		runtimeKeys:       make(map[string]string),
@@ -188,6 +191,17 @@ func NewModelRuntime(opts ModelRuntimeOptions) (*ModelRuntime, []Diagnostic) {
 	}
 
 	return rt, diags
+}
+
+// SetFirstByteTimeout updates the maximum time to wait for the first model
+// stream event on clients built by this runtime.
+func (r *ModelRuntime) SetFirstByteTimeout(timeout time.Duration) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.firstByteTimeout = timeout
+	r.mu.Unlock()
 }
 
 // NewInMemoryModelRuntime creates an isolated ModelRuntime with local and environment
@@ -414,6 +428,7 @@ func (r *ModelRuntime) BuildClient(resolved ResolvedModel) (model.Client, error)
 	factory := r.lookupFactoryLocked(resolved.Provider, resolved.Spec.API)
 	httpClient := r.httpClient
 	idleTimeout := r.streamIdleTimeout
+	firstByteTimeout := r.firstByteTimeout
 	retryPolicy := model.RetryPolicy{}
 	if r.defaultRetry != nil {
 		retryPolicy = *r.defaultRetry
@@ -446,6 +461,7 @@ func (r *ModelRuntime) BuildClient(resolved ResolvedModel) (model.Client, error)
 				Headers:           headers,
 				HTTPClient:        httpClient,
 				StreamIdleTimeout: idleTimeout,
+				FirstByteTimeout:  firstByteTimeout,
 			}
 		case APIOpenAI:
 			base = &model.OpenAIClient{
@@ -454,6 +470,7 @@ func (r *ModelRuntime) BuildClient(resolved ResolvedModel) (model.Client, error)
 				Headers:           headers,
 				HTTPClient:        httpClient,
 				StreamIdleTimeout: idleTimeout,
+				FirstByteTimeout:  firstByteTimeout,
 			}
 		case APIOpenAIResponses:
 			base = &model.OpenAIResponsesClient{
@@ -462,6 +479,7 @@ func (r *ModelRuntime) BuildClient(resolved ResolvedModel) (model.Client, error)
 				Headers:           headers,
 				HTTPClient:        httpClient,
 				StreamIdleTimeout: idleTimeout,
+				FirstByteTimeout:  firstByteTimeout,
 			}
 		default:
 			return nil, fmt.Errorf("%w: %q", ErrProviderInvalid, resolved.Provider)

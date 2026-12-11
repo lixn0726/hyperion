@@ -26,6 +26,7 @@ type Options struct {
 	BaseURL, APIKey                   string
 	Headers                           map[string]string
 	MaxSteps, MaxTokens               int
+	FirstByteTimeout                  time.Duration
 	ReadOnly                          bool
 	SafetyMode                        hyperion.SafetyMode
 	SandboxRuntime                    hyperion.SandboxRuntime
@@ -44,28 +45,28 @@ type Options struct {
 	AllWorkspaces bool        // Include all workspaces when resolving SessionQuery
 
 	// Explicit DI overrides:
-	ModelClient       model.Client
-	ModelRuntime      *ModelRuntime
-	SessionManager    *SessionManager
-	SettingsStore     SettingsStore
-	ResourceLoader    ResourceLoader
-	Sandbox           hyperion.Sandbox
-	SandboxFactory    SandboxFactory
-	Approver          hyperion.Approver
-	RetryPolicy       *model.RetryPolicy
-	ContextPolicy     hyperion.ContextPolicy
-	Capabilities      []hyperion.Capability
-	MCPConfigs        []hyperion.MCPServerConfig
-	MCPConfigFile     string
-	MCPFlagSpecs      []string
+	ModelClient                model.Client
+	ModelRuntime               *ModelRuntime
+	SessionManager             *SessionManager
+	SettingsStore              SettingsStore
+	ResourceLoader             ResourceLoader
+	Sandbox                    hyperion.Sandbox
+	SandboxFactory             SandboxFactory
+	Approver                   hyperion.Approver
+	RetryPolicy                *model.RetryPolicy
+	ContextPolicy              hyperion.ContextPolicy
+	Capabilities               []hyperion.Capability
+	MCPConfigs                 []hyperion.MCPServerConfig
+	MCPConfigFile              string
+	MCPFlagSpecs               []string
 	MCPConnectTimeout          time.Duration // Default 15s
 	SystemPromptPrefixOverride string
 	AppendPrompt               []string
 	AppendSessionEnv           []string
-	Skills            []SkillDoc
-	Extensions        []hyperion.Extension
-	EventSinks        []func(hyperion.Event)
-	TraceObservers    []hyperion.TraceObserver
+	Skills                     []SkillDoc
+	Extensions                 []hyperion.Extension
+	EventSinks                 []func(hyperion.Event)
+	TraceObservers             []hyperion.TraceObserver
 
 	// Internal explicit-override flags so With*(false) overrides Settings true values cleanly.
 	providerSet        bool
@@ -205,6 +206,14 @@ func WithMaxSteps(n int) Option {
 func WithMaxTokens(n int) Option {
 	return func(o *Options) {
 		o.MaxTokens = n
+	}
+}
+
+// WithFirstByteTimeout configures the maximum time to wait for the first model
+// stream event before the request is considered stalled.
+func WithFirstByteTimeout(timeout time.Duration) Option {
+	return func(o *Options) {
+		o.FirstByteTimeout = timeout
 	}
 }
 

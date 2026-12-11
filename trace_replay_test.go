@@ -3,6 +3,7 @@ package hyperion
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,60 @@ import (
 
 	"hyperion/model"
 )
+
+func TestReplaySlimTraceMaterializesCodeFromAssistantMessage(t *testing.T) {
+	root := t.TempDir()
+	workDir := t.TempDir()
+	tw, err := NewTraceWriter(root, "slim-replay", SessionMeta{
+		SessionID: "slim-replay",
+		WorkDir:   workDir,
+		Sandbox:   SandboxSpec{Name: "fake", Language: "typescript", Filesystem: FilesystemWorkspaceRO},
+	})
+	if err != nil {
+		t.Fatalf("NewTraceWriter: %v", err)
+	}
+	for step, code := range []string{`console.log("one")`, `console.log("two")`} {
+		callID := fmt.Sprintf("call-%d", step+1)
+		input, _ := json.Marshal(runCodeArgs{Intent: fmt.Sprintf("step %d", step+1), Code: code})
+		if err := tw.RecordAssistantMessage(1, model.Message{Role: model.RoleAssistant, Blocks: []model.Block{{Kind: model.BlockToolCall, ID: callID, Name: runCodeToolName, Input: input}}}); err != nil {
+			t.Fatalf("RecordAssistantMessage: %v", err)
+		}
+		if err := tw.RecordCallStepResult(callID, 1, step+1, fmt.Sprintf("step %d", step+1), "", "", ExecResult{Stdout: "ok\n"}); err != nil {
+			t.Fatalf("RecordCallStepResult: %v", err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "slim-replay", "steps")); !os.IsNotExist(err) {
+		t.Fatalf("slim trace unexpectedly has steps directory, stat err=%v", err)
+	}
+
+	sb := &fakeSandbox{
+		spec: SandboxSpec{Name: "fake", Language: "typescript", Filesystem: FilesystemWorkspaceRO},
+		results: []func(ExecRequest) (ExecResult, []StreamChunk, error){
+			func(req ExecRequest) (ExecResult, []StreamChunk, error) {
+				if req.ScriptPath != "" || req.Code != `console.log("one")` {
+					t.Fatalf("unexpected first replay request: %+v", req)
+				}
+				return ExecResult{Stdout: "one\n"}, nil, nil
+			},
+			func(req ExecRequest) (ExecResult, []StreamChunk, error) {
+				if req.ScriptPath != "" || req.Code != `console.log("two")` {
+					t.Fatalf("unexpected second replay request: %+v", req)
+				}
+				return ExecResult{Stdout: "two\n"}, nil, nil
+			},
+		},
+	}
+	results, err := ReplayTrace(context.Background(), sb, root, "slim-replay", 0)
+	if err != nil {
+		t.Fatalf("ReplayTrace: %v", err)
+	}
+	if len(results) != 2 || results[0].Stdout != "one\n" || results[1].Stdout != "two\n" {
+		t.Fatalf("unexpected replay results: %+v", results)
+	}
+}
 
 func TestStepPreludeStandaloneBareBunRunAndBridgeCoexistence(t *testing.T) {
 	bunBin, err := resolveBunBinary("")
@@ -78,45 +133,11 @@ console.log(span + "\nTAG=" + hostTag);`
 		t.Fatalf("RunTurn: %v", err)
 	}
 	traceDir := sess.TraceDir()
-	// Closing session closes LocalBunSandbox and deletes its temporary --preload directory.
 	if err := sess.Close(ctx); err != nil {
 		t.Fatalf("sess.Close: %v", err)
 	}
-
-	preludePath := filepath.Join(traceDir, "steps", stepPreludeFileName)
-	preludeRaw, err := os.ReadFile(preludePath)
-	if err != nil {
-		t.Fatalf("expected persisted %s: %v", preludePath, err)
-	}
-	if !strings.Contains(string(preludeRaw), "__hyperionPreludeLoaded") || !strings.Contains(string(preludeRaw), "export {};") {
-		t.Fatalf("unexpected _prelude.ts contents:\n%s", string(preludeRaw))
-	}
-
-	scriptPath := singleGlobMatch(t, filepath.Join(traceDir, "steps", "001_*.ts"))
-	if !strings.Contains(filepath.Base(scriptPath), "读取配额账本-sql") {
-		t.Fatalf("expected Unicode CJK slug in script filename, got %q", filepath.Base(scriptPath))
-	}
-	scriptRaw, err := os.ReadFile(scriptPath)
-	if err != nil {
-		t.Fatalf("read step script: %v", err)
-	}
-	if !strings.Contains(string(scriptRaw), `import "./_prelude.ts";`) {
-		t.Fatalf("expected step script to import ./_prelude.ts:\n%s", string(scriptRaw))
-	}
-
-	// Execute bare `bun run <scriptPath>` WITHOUT `--preload` after sandbox teardown!
-	bareCmd := exec.CommandContext(ctx, bunBin, "run", scriptPath)
-	bareCmd.Dir = workDir
-	bareOut, err := bareCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("bare `bun run %s` failed (%v):\n%s", scriptPath, err, string(bareOut))
-	}
-	gotOut := string(bareOut)
-	if !strings.Contains(gotOut, "2: SELECT customer_id, balance FROM t_quota_account;") {
-		t.Fatalf("bare bun run missing readSpan output:\n%s", gotOut)
-	}
-	if strings.Contains(gotOut, "ReferenceError") {
-		t.Fatalf("bare bun run threw ReferenceError:\n%s", gotOut)
+	if _, err := os.Stat(filepath.Join(traceDir, "steps")); !os.IsNotExist(err) {
+		t.Fatalf("slim RunTurn should not persist steps directory, stat err=%v", err)
 	}
 }
 
@@ -580,7 +601,7 @@ func TestUnicodeSlugifyIntentAndRelativeTruncationGuidance(t *testing.T) {
 	}
 
 	// Verify FormatToolResult normalizes steps/<basename> and includes search_history(ref=...) hint.
-	bigStdout := strings.Repeat("line_payload_1234567890\n", 700)
+	bigStdout := strings.Repeat("line_payload_1234567890\n", 2100)
 	formatted := FormatToolResult(ExecResult{
 		Stdout:     bigStdout,
 		ExitCode:   0,
@@ -589,9 +610,9 @@ func TestUnicodeSlugifyIntentAndRelativeTruncationGuidance(t *testing.T) {
 
 	for _, want := range []string{
 		"full_output_file: steps/005_排查配额账本.out.txt",
-		// 700 rows * 24 B = 16,800 B: head cut at 9,216 B = 384 rows, tail starts at 13,728 B = 572 rows,
-		// plus the 6-line step-file header -> omitted file lines 391-579.
-		`call search_history(ref="steps/005_排查配额账本.out.txt", start_line=391, end_line=579) to inspect omitted lines (file line numbers)] ...`,
+		// 2,100 rows * 24 B = 50,400 B: head cut at 24,576 B = 1,024 rows, tail starts at 42,208 B
+		// (row 1,759), plus the 6-line step-file header -> omitted file lines 1,031-1,765.
+		`call search_history(ref="steps/005_排查配额账本.out.txt", start_line=1031, end_line=1765) to inspect omitted lines (file line numbers)] ...`,
 	} {
 		if !strings.Contains(formatted, want) {
 			t.Fatalf("FormatToolResult missing %q in:\n%s", want, formatted)

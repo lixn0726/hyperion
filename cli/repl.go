@@ -163,6 +163,14 @@ func renderEvent(state *turnRenderState, ev hyperion.Event) {
 
 func renderEventTo(out, errOut io.Writer, state *turnRenderState, ev hyperion.Event) {
 	switch ev.Kind {
+	case hyperion.EventModelRetry:
+		if ev.ModelRetry != nil {
+			fmt.Fprintf(errOut, "\n[model retry] attempt=%d/%d delay=%dms reason=%s\n",
+				ev.ModelRetry.Attempt,
+				ev.ModelRetry.MaxAttempts,
+				ev.ModelRetry.DelayMS,
+				hyperion.ScrubText(ev.ModelRetry.Reason))
+		}
 	case hyperion.EventTextDelta:
 		renderTextDelta(out, state, ev.Text)
 	case hyperion.EventThinkingDelta:
@@ -183,6 +191,34 @@ func renderEventTo(out, errOut io.Writer, state *turnRenderState, ev hyperion.Ev
 		}
 	case hyperion.EventHostCall:
 		renderLiveHostCall(errOut, ev.HostCall)
+	case hyperion.EventTurnEnd:
+		if ev.Meter != nil {
+			fmt.Fprintf(errOut, "\n[meter] %s\n", formatTurnMeter(ev.Meter))
+		}
+	}
+}
+
+// formatTurnMeter renders the one-line per-turn dashboard: how big the context
+// grew, how much of it came from cache, and what the turn cost in steps and time.
+func formatTurnMeter(m *hyperion.TurnMeter) string {
+	parts := []string{
+		fmt.Sprintf("steps=%d", m.Steps),
+		fmt.Sprintf("llm_calls=%d", m.LLMCalls),
+		fmt.Sprintf("ctx=%s", formatTokenCount(m.ContextTokens)),
+		fmt.Sprintf("elapsed=%s", formatDuration(time.Duration(m.ElapsedMS)*time.Millisecond)),
+		fmt.Sprintf("cache_hit=%.1f%%", m.CacheHitRatio*100),
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatTokenCount(n int64) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
 	}
 }
 

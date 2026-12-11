@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -74,8 +75,22 @@ console.error("err-line");
 	if res.Stderr != wantStderr {
 		t.Fatalf("Stderr = %q, want %q", res.Stderr, wantStderr)
 	}
-	if len(chunks) < 4 {
-		t.Fatalf("expected >=4 streamed chunks, got %d (%+v)", len(chunks), chunks)
+	// Output is coalesced, so the streamed text must reassemble byte-for-byte.
+	// Batching itself is covered by TestStreamCoalescingBatchesConsoleWrites.
+	var streamedStdout, streamedStderr strings.Builder
+	for _, c := range chunks {
+		switch c.Stream {
+		case "stdout":
+			streamedStdout.WriteString(c.Text)
+		case "stderr":
+			streamedStderr.WriteString(c.Text)
+		}
+	}
+	if streamedStdout.String() != wantStdout {
+		t.Fatalf("streamed stdout = %q, want %q (%d chunks)", streamedStdout.String(), wantStdout, len(chunks))
+	}
+	if streamedStderr.String() != wantStderr {
+		t.Fatalf("streamed stderr = %q, want %q (%d chunks)", streamedStderr.String(), wantStderr, len(chunks))
 	}
 }
 
@@ -587,6 +602,75 @@ for (let i = 0; i < 600; i++) {
 	}
 	if streamedBytes <= 512*1024 {
 		t.Fatalf("expected full streamed output > 512 KiB, got %d", streamedBytes)
+	}
+}
+
+// TestStreamCoalescingBatchesConsoleWrites verifies that chatty console output
+// is coalesced into far fewer frames than console.log calls, that the streamed
+// text reassembles byte-for-byte, and that no chunk arrives after Exec returns.
+func TestStreamCoalescingBatchesConsoleWrites(t *testing.T) {
+	sb, err := quickjs.NewSandbox(quickjs.Options{})
+	if err != nil {
+		t.Fatalf("NewSandbox: %v", err)
+	}
+	defer func() { _ = sb.Close(context.Background()) }()
+
+	const lines = 500
+	var mu sync.Mutex
+	var streamed strings.Builder
+	calls, stdoutChunks := 0, 0
+
+	res, err := sb.Exec(context.Background(), hyperion.ExecRequest{
+		StepID: "coalesce",
+		Code:   `for (let i = 0; i < 500; i++) console.log("行号-" + i);`,
+	}, func(c hyperion.StreamChunk) {
+		mu.Lock()
+		calls++
+		if c.Stream == "stdout" {
+			stdoutChunks++
+			streamed.WriteString(c.Text)
+		}
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("Exec returned unexpected error: %v", err)
+	}
+	if res.ExitCode != 0 || res.TimedOut || res.Truncated {
+		t.Fatalf("unexpected ExecResult: %+v", res)
+	}
+
+	mu.Lock()
+	callsAtReturn, gotChunks, gotText := calls, stdoutChunks, streamed.String()
+	mu.Unlock()
+
+	var want strings.Builder
+	for i := 0; i < lines; i++ {
+		fmt.Fprintf(&want, "行号-%d\n", i)
+	}
+	if gotText != want.String() {
+		t.Fatalf("streamed stdout mismatch: got %d bytes, want %d bytes", len(gotText), want.Len())
+	}
+	if res.Stdout != gotText {
+		t.Fatalf("retained Stdout differs from streamed text")
+	}
+	if !utf8.ValidString(gotText) {
+		t.Fatalf("streamed stdout is not valid UTF-8")
+	}
+	if gotChunks == 0 {
+		t.Fatalf("expected at least one streamed stdout chunk")
+	}
+	if gotChunks >= lines/5 {
+		t.Fatalf("expected coalescing: got %d chunks for %d console.log calls", gotChunks, lines)
+	}
+	t.Logf("coalesced %d console.log calls into %d streamed chunks", lines, gotChunks)
+
+	// The coalescing window is 16ms; well past it, zero callbacks may fire.
+	time.Sleep(150 * time.Millisecond)
+	mu.Lock()
+	late := calls - callsAtReturn
+	mu.Unlock()
+	if late != 0 {
+		t.Fatalf("got %d onChunk callbacks after Exec returned, want 0", late)
 	}
 }
 

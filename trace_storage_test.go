@@ -88,6 +88,17 @@ func readRawTraceRecords(t *testing.T, traceFile string) []rawTraceRecord {
 	return records
 }
 
+func sequencedMessagesContainText(msgs []SequencedMessage, substr string) bool {
+	for _, e := range msgs {
+		for _, blk := range e.Msg.Blocks {
+			if strings.Contains(blk.Text, substr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func messagesContainText(msgs []model.Message, substr string) bool {
 	for _, msg := range msgs {
 		for _, blk := range msg.Blocks {
@@ -980,5 +991,56 @@ func TestModelChangeTracking(t *testing.T) {
 	}
 	if len(summaries) != 1 || summaries[0].Model != "model-c" {
 		t.Fatalf("ListTraces got %+v, want Model=model-c", summaries)
+	}
+}
+
+func TestStepOutputStorageThresholdAndLazyStepsDirectory(t *testing.T) {
+	root := t.TempDir()
+	sessionID := "sess-step-storage"
+	tw, err := NewTraceWriter(root, sessionID, SessionMeta{SessionID: sessionID})
+	if err != nil {
+		t.Fatalf("NewTraceWriter: %v", err)
+	}
+	traceDir := filepath.Join(root, sessionID)
+	if _, err := os.Stat(traceDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("new writer created trace directory, stat err=%v", err)
+	}
+
+	smallPath := plannedStepOutputPath(traceDir, 1, "small result")
+	if err := tw.RecordCallStepResult("call-small", 1, 1, "small result", "", smallPath, ExecResult{Stdout: "ok\n"}); err != nil {
+		t.Fatalf("RecordCallStepResult small: %v", err)
+	}
+	if _, err := os.Stat(smallPath); err != nil {
+		t.Fatalf("explicit small output sidecar missing: %v", err)
+	}
+
+	largePath := plannedStepOutputPath(traceDir, 2, "large result")
+	if err := tw.RecordCallStepResult("call-large", 1, 2, "large result", "", largePath, ExecResult{Stdout: strings.Repeat("x", defaultStepOutputFileThresholdBytes+1)}); err != nil {
+		t.Fatalf("RecordCallStepResult large: %v", err)
+	}
+	if _, err := os.Stat(largePath); err != nil {
+		t.Fatalf("large output sidecar missing: %v", err)
+	}
+
+	truncatedPath := plannedStepOutputPath(traceDir, 3, "truncated result")
+	if err := tw.RecordCallStepResult("call-truncated", 1, 3, "truncated result", "", truncatedPath, ExecResult{Stdout: "ok\n", Truncated: true}); err != nil {
+		t.Fatalf("RecordCallStepResult truncated: %v", err)
+	}
+	if _, err := os.Stat(truncatedPath); err != nil {
+		t.Fatalf("truncated output sidecar missing: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestPlannedStepOutputPath(t *testing.T) {
+	if got := plannedStepOutputPath("", 1, "ignored"); got != "" {
+		t.Fatalf("plannedStepOutputPath empty trace dir = %q, want empty", got)
+	}
+	got := plannedStepOutputPath("/tmp/trace", 7, "Check workspace /tmp")
+	want := filepath.Join("/tmp/trace", "steps", "007_check-workspace-tmp.out.txt")
+	if got != want {
+		t.Fatalf("plannedStepOutputPath = %q, want %q", got, want)
 	}
 }

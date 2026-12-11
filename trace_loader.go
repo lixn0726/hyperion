@@ -28,8 +28,10 @@ const (
 type LoadedTrace struct {
 	Version           int
 	Meta              SessionMeta
-	Messages          []model.Message
-	SequencedMessages []SequencedMessage
+	Messages          []model.Message    // projected: compaction checkpoint + tail (legacy/inspect semantics)
+	Transcript        []SequencedMessage // full append-only history, never compacted away
+	Tail              []SequencedMessage // post-compaction tail only (alias of SequencedMessages)
+	SequencedMessages []SequencedMessage // post-compaction tail only (kept for compatibility)
 	LatestCompaction  *CompactionRecord
 	Compartments      []Compartment
 	SessionEnvHeader  string
@@ -166,6 +168,16 @@ func (p *traceProjection) buildTailSequencedMessages() []SequencedMessage {
 	return out
 }
 
+// buildTranscriptSequencedMessages returns every projected entry in seq order,
+// regardless of compaction watermarks.
+func (p *traceProjection) buildTranscriptSequencedMessages() []SequencedMessage {
+	out := make([]SequencedMessage, len(p.entries))
+	for i, e := range p.entries {
+		out[i] = SequencedMessage{Seq: e.seq, Msg: cloneMessage(e.msg)}
+	}
+	return out
+}
+
 func (p *traceProjection) keptEntriesAfterCompaction(c *CompactionRecord) []projectedMessageEntry {
 	retainNone := c.FirstKeptSeq <= 0 || c.FirstKeptSeq >= c.Seq
 	kept := make([]projectedMessageEntry, 0, len(p.entries))
@@ -252,12 +264,18 @@ func finalizeLoadedTrace(loaded *LoadedTrace, proj *traceProjection, sessionID s
 	}
 	loaded.Messages = proj.buildMessages()
 	loaded.SequencedMessages = proj.buildTailSequencedMessages()
+	loaded.Transcript = proj.buildTranscriptSequencedMessages()
+	loaded.Tail = CloneSequencedMessages(loaded.SequencedMessages)
 
 	if n := len(loaded.Messages); n > 0 && loaded.Messages[n-1].Role == model.RoleAssistant && hasToolCall(loaded.Messages[n-1]) {
 		loaded.Messages = loaded.Messages[:n-1]
 	}
 	if n := len(loaded.SequencedMessages); n > 0 && loaded.SequencedMessages[n-1].Msg.Role == model.RoleAssistant && hasToolCall(loaded.SequencedMessages[n-1].Msg) {
 		loaded.SequencedMessages = loaded.SequencedMessages[:n-1]
+		loaded.Tail = CloneSequencedMessages(loaded.SequencedMessages)
+	}
+	if n := len(loaded.Transcript); n > 0 && loaded.Transcript[n-1].Msg.Role == model.RoleAssistant && hasToolCall(loaded.Transcript[n-1].Msg) {
+		loaded.Transcript = loaded.Transcript[:n-1]
 	}
 }
 

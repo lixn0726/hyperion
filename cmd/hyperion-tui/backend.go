@@ -212,8 +212,15 @@ func (b *sdkBackend) State() tui.SessionState {
 
 	out.GitBranch = detectGitBranch(wd)
 
+	if st.ContextWindow > 0 {
+		out.ContextWindow = st.ContextWindow
+	}
+
 	b.mu.Lock()
 	promptTokens := b.latestPromptTokens
+	if st.PromptTokens > 0 {
+		promptTokens = st.PromptTokens
+	}
 	if sess != nil && st.PendingSteering == 0 {
 		b.pendingSteering = nil
 	}

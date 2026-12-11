@@ -83,6 +83,7 @@ type StateData struct {
 	PendingFollowUp int                     `json:"pending_follow_up"`
 	TotalUsage      model.Usage             `json:"total_usage"`
 	ContextWindow   int64                   `json:"context_window,omitempty"`
+	PromptTokens    int64                   `json:"prompt_tokens,omitempty"`
 	Sandbox         hyperion.SandboxSpec    `json:"sandbox"`
 }
 
@@ -124,13 +125,13 @@ type SessionInfo struct {
 
 // CompactionData is the wire payload for compact responses and compaction events.
 type CompactionData struct {
-	Performed     bool             `json:"performed"`
+	Performed     bool              `json:"performed"`
 	Kind          hyperion.PassKind `json:"kind"`
-	FirstKeptSeq  int              `json:"first_kept_seq"`
-	CompartmentID int              `json:"compartment_id"`
-	ArchivedCount int              `json:"archived_count"`
-	Summary       string           `json:"summary"`
-	Usage         model.Usage      `json:"usage"`
+	FirstKeptSeq  int               `json:"first_kept_seq"`
+	CompartmentID int               `json:"compartment_id"`
+	ArchivedCount int               `json:"archived_count"`
+	Summary       string            `json:"summary"`
+	Usage         model.Usage       `json:"usage"`
 }
 
 // CompactionDataFromResult converts a root hyperion.CompactionResult into CompactionData.
@@ -168,19 +169,21 @@ type ListSessionsParams struct {
 
 // SetModeParams carries stdin parameters for the set_mode command.
 type SetModeParams struct {
-	SafetyMode     hyperion.SafetyMode     `json:"safety_mode,omitempty"`
-	SandboxRuntime hyperion.SandboxRuntime `json:"sandbox_runtime,omitempty"`
+	SafetyMode     hyperion.SafetyMode       `json:"safety_mode,omitempty"`
+	SandboxRuntime hyperion.SandboxRuntime   `json:"sandbox_runtime,omitempty"`
+	OSSandbox      *hyperion.OSSandboxConfig `json:"os_sandbox,omitempty"`
 }
 
 // NewSessionParams carries stdin parameters for new_session.
 type NewSessionParams struct {
-	WorkDir          string                  `json:"work_dir,omitempty"`
-	Model            string                  `json:"model,omitempty"`
-	ReasoningEffort  string                  `json:"reasoning_effort,omitempty"`
-	ReadOnly         *bool                   `json:"read_only,omitempty"`
-	ApprovalForEdits *bool                   `json:"approval_for_edits,omitempty"`
-	SafetyMode       hyperion.SafetyMode     `json:"safety_mode,omitempty"`
-	SandboxRuntime   hyperion.SandboxRuntime `json:"sandbox_runtime,omitempty"`
+	WorkDir          string                    `json:"work_dir,omitempty"`
+	Model            string                    `json:"model,omitempty"`
+	ReasoningEffort  string                    `json:"reasoning_effort,omitempty"`
+	ReadOnly         *bool                     `json:"read_only,omitempty"`
+	ApprovalForEdits *bool                     `json:"approval_for_edits,omitempty"`
+	SafetyMode       hyperion.SafetyMode       `json:"safety_mode,omitempty"`
+	SandboxRuntime   hyperion.SandboxRuntime   `json:"sandbox_runtime,omitempty"`
+	OSSandbox        *hyperion.OSSandboxConfig `json:"os_sandbox,omitempty"`
 }
 
 // ForkParams carries stdin parameters for fork.

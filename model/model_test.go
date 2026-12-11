@@ -1424,3 +1424,75 @@ func mustMarshal(t *testing.T, value any) []byte {
 	}
 	return raw
 }
+
+func TestAnthropicMessageDeltaOverridesEstimatedUsage(t *testing.T) {
+	state := newAnthropicStreamState(nil)
+
+	// Gateway-translated message_start: estimated input, no cache reads.
+	if err := state.consumeEvent(sseEvent{
+		Event: "message_start",
+		Data:  `{"type":"message_start","message":{"usage":{"input_tokens":65513,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}`,
+	}); err != nil {
+		t.Fatalf("message_start: %v", err)
+	}
+
+	// Final real usage arrives in message_delta.
+	if err := state.consumeEvent(sseEvent{
+		Event: "message_delta",
+		Data:  `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":486,"cache_read_input_tokens":90752,"cache_creation_input_tokens":120,"output_tokens":15}}`,
+	}); err != nil {
+		t.Fatalf("message_delta: %v", err)
+	}
+
+	resp := state.finalize()
+	want := Usage{InputTokens: 486, OutputTokens: 15, CacheReadTokens: 90752, CacheWriteTokens: 120}
+	if resp.Usage != want {
+		t.Fatalf("Usage = %+v, want %+v", resp.Usage, want)
+	}
+}
+
+func TestAnthropicMessageDeltaPreservesInputUsageWhenOmitted(t *testing.T) {
+	state := newAnthropicStreamState(nil)
+
+	if err := state.consumeEvent(sseEvent{
+		Event: "message_start",
+		Data:  `{"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":800,"cache_creation_input_tokens":80,"output_tokens":1}}}`,
+	}); err != nil {
+		t.Fatalf("message_start: %v", err)
+	}
+
+	// Standard Anthropic message_delta only carries output_tokens.
+	if err := state.consumeEvent(sseEvent{
+		Event: "message_delta",
+		Data:  `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}`,
+	}); err != nil {
+		t.Fatalf("message_delta: %v", err)
+	}
+
+	resp := state.finalize()
+	want := Usage{InputTokens: 120, OutputTokens: 15, CacheReadTokens: 800, CacheWriteTokens: 80}
+	if resp.Usage != want {
+		t.Fatalf("Usage = %+v, want %+v", resp.Usage, want)
+	}
+}
+
+func TestAnthropicMessageDeltaZeroOutputTokensKeepsPriorValue(t *testing.T) {
+	state := newAnthropicStreamState(nil)
+
+	if err := state.consumeEvent(sseEvent{
+		Event: "message_start",
+		Data:  `{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":7}}}`,
+	}); err != nil {
+		t.Fatalf("message_start: %v", err)
+	}
+	if err := state.consumeEvent(sseEvent{
+		Event: "message_delta",
+		Data:  `{"type":"message_delta","delta":{},"usage":{"output_tokens":0}}`,
+	}); err != nil {
+		t.Fatalf("message_delta: %v", err)
+	}
+
+	if got := state.finalize().Usage.OutputTokens; got != 7 {
+		t.Fatalf("OutputTokens = %d, want 7 (0 must not wipe prior positive value)", got)
+	}
+}

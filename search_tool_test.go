@@ -134,6 +134,179 @@ func TestSearchTokenizerAndPhraseRanking(t *testing.T) {
 	}
 }
 
+func TestSearchHistoryStructuredFiltersAndArgumentValidation(t *testing.T) {
+	for _, tc := range []struct {
+		raw   string
+		valid bool
+	}{
+		{`{"intent":"find","event_type":"user_message","turn_range":"10-20"}`, true},
+		{`{"path_glob":"**/src/*.go","turn_range":">=10"}`, true},
+		{`{"query":"needle","turn_range":"12"}`, true},
+		{`{"event_type":"unknown"}`, false},
+		{`{"path_glob":"../secret"}`, false},
+		{`{"path_glob":"[bad"}`, false},
+		{`{"turn_range":"20-10"}`, false},
+		{`{"intent":"missing everything"}`, false},
+		{`{"query":"x","unexpected":true}`, false},
+	} {
+		if _, err := parseSearchHistoryArgs([]byte(tc.raw)); (err == nil) != tc.valid {
+			t.Fatalf("parseSearchHistoryArgs(%s) err=%v, valid=%t", tc.raw, err, tc.valid)
+		}
+	}
+
+	archived := []SequencedMessage{
+		{Seq: 1, Msg: textMessage(model.RoleUser, "first user marker")},
+		{Seq: 2, Msg: textMessage(model.RoleAssistant, "second assistant marker")},
+		{Seq: 3, Msg: textMessage(model.RoleUser, "third user marker")},
+	}
+	hits, err := SearchSessionHistory(HistorySearchInput{
+		EventType:         "user_message",
+		TurnRange:         ">=2",
+		CoveredThroughSeq: 3,
+		ArchivedMessages:  archived,
+	})
+	if err != nil || len(hits) != 1 || !strings.Contains(hits[0].Ref, "seq #3") {
+		t.Fatalf("queryless structured filter got hits=%+v err=%v", hits, err)
+	}
+	if _, err := SearchSessionHistory(HistorySearchInput{}); err == nil {
+		t.Fatal("expected queryless search without filters to fail")
+	}
+}
+
+func TestSearchHistoryPathGlobFilters(t *testing.T) {
+	traceDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(traceDir, "steps", "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rel := "steps/nested/build.out.txt"
+	if err := os.WriteFile(filepath.Join(traceDir, filepath.FromSlash(rel)), []byte("path filter marker\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := SearchSessionHistory(HistorySearchInput{
+		PathGlob:        "**/build.*.txt",
+		TraceDir:        traceDir,
+		HiddenStepFiles: map[string]bool{rel: true},
+	})
+	if err != nil || len(hits) != 1 || !strings.HasPrefix(hits[0].Ref, rel+":L") {
+		t.Fatalf("path glob filter got hits=%+v err=%v", hits, err)
+	}
+	misses, err := SearchSessionHistory(HistorySearchInput{
+		PathGlob:        "steps/*.go",
+		TraceDir:        traceDir,
+		HiddenStepFiles: map[string]bool{rel: true},
+	})
+	if err != nil || len(misses) != 0 {
+		t.Fatalf("path glob mismatch got hits=%+v err=%v", misses, err)
+	}
+}
+
+func TestSearchHistoryEventTypeFiltersCoverTraceEvents(t *testing.T) {
+	traceDir := t.TempDir()
+	traceFile := filepath.Join(traceDir, "trace.jsonl")
+	lines := []string{
+		`{"type":"user_message","seq":1,"turn":1,"text":"user marker"}`,
+		`{"type":"assistant_message","seq":2,"turn":1,"message":{"role":"assistant","blocks":[{"kind":"text","text":"assistant marker"}]}}`,
+		`{"type":"tool_results","seq":3,"turn":1,"blocks":[{"kind":"tool_result","text":"tool marker"}]}`,
+		`{"type":"code_step","turn":1,"step":1,"intent":"code marker","script":"go test","out_file":"steps/001.out.txt","exit_code":0,"changed_files":["pkg/main.go"]}`,
+		`{"type":"file_edit","turn":1,"step":1,"path":"pkg/edit.go","edits_applied":1,"bytes_written":12}`,
+		`{"type":"turn_summary","turn":1,"steps":1,"outcome":"ok"}`,
+		`{"type":"compaction","seq":7,"turn":1,"summary":"compaction marker","first_kept_seq":1}`,
+	}
+	if err := os.WriteFile(traceFile, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, eventType := range []string{"user_message", "assistant_message", "tool_results", "code_step", "file_edit", "turn_summary", "compaction"} {
+		hits, err := SearchSessionHistory(HistorySearchInput{
+			EventType:         eventType,
+			TraceFile:         traceFile,
+			CoveredThroughSeq: 7,
+		})
+		if err != nil || len(hits) == 0 {
+			t.Fatalf("event_type=%s hits=%+v err=%v", eventType, hits, err)
+		}
+	}
+	hits, err := SearchSessionHistory(HistorySearchInput{
+		EventType:         "code_step",
+		PathGlob:          "pkg/*.go",
+		TurnRange:         "1",
+		TraceFile:         traceFile,
+		CoveredThroughSeq: 7,
+	})
+	if err != nil || len(hits) != 1 || hits[0].Source != SearchSourceTraceEvent {
+		t.Fatalf("combined trace filters hits=%+v err=%v", hits, err)
+	}
+	if _, err := SearchSessionHistory(HistorySearchInput{EventType: "bad", TraceFile: traceFile, CoveredThroughSeq: 7}); err == nil {
+		t.Fatal("invalid event_type should fail validation")
+	}
+}
+
+func TestSearchHistoryStructuredFiltersThroughSessionRunTurn(t *testing.T) {
+	ctx := context.Background()
+	workDir, traceRoot := t.TempDir(), t.TempDir()
+	largeOutput := strings.Repeat("FILTER_STEP_MARKER archived code step output\n", 180)
+	sbx := &fakeSandbox{
+		spec: SandboxSpec{Name: "fake-bun", Language: "typescript", Filesystem: "workspace-rw"},
+		results: []func(ExecRequest) (ExecResult, []StreamChunk, error){
+			func(ExecRequest) (ExecResult, []StreamChunk, error) {
+				return ExecResult{Stdout: largeOutput, ExitCode: 0}, nil, nil
+			},
+		},
+	}
+	var filteredResult string
+	fm := &fakeModel{
+		provider: "anthropic",
+		responses: []func(model.Request) (model.Response, []model.StreamEvent, error){
+			func(model.Request) (model.Response, []model.StreamEvent, error) {
+				return makeToolCallResponse("filter-step", runCodeToolName, `{"intent":"filter step output","code":"console.log('filter')"}`), nil, nil
+			},
+			func(req model.Request) (model.Response, []model.StreamEvent, error) {
+				if res := lastToolResult(t, req.Messages, "filter-step"); res.IsError {
+					t.Fatalf("run_code failed: %+v", res)
+				}
+				return makeTextResponse("step captured"), nil, nil
+			},
+			func(model.Request) (model.Response, []model.StreamEvent, error) {
+				return makeTextResponse(makeCompartmentJSON(20, "## Goals\nArchive filter test", "- filter", "filter", "filter")), nil, nil
+			},
+			func(model.Request) (model.Response, []model.StreamEvent, error) {
+				return model.Response{
+					StopReason: "tool_use",
+					Message: model.Message{Role: model.RoleAssistant, Blocks: []model.Block{{
+						Kind:  model.BlockToolCall,
+						ID:    "filter-search",
+						Name:  searchHistoryToolName,
+						Input: json.RawMessage(`{"intent":"filter archived code steps","event_type":"code_step","path_glob":"steps/*.out.txt","turn_range":"1"}`),
+					}}},
+				}, nil, nil
+			},
+			func(req model.Request) (model.Response, []model.StreamEvent, error) {
+				filteredResult = findToolResultByID(req.Messages, "filter-search")
+				return makeTextResponse("filtered history inspected"), nil, nil
+			},
+		},
+	}
+	sess, err := NewSession(fm, sbx, Config{
+		Model: "claude-test", WorkDir: workDir, TraceDir: traceRoot, SessionID: "structured-filter-session",
+		Context: ContextPolicy{DisableAutoCompact: true, ProtectedTailTokens: 1, HistoryBudgetTokens: 1, ArchiveOutputBytes: 200},
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer func() { _ = sess.Close(ctx) }()
+	if _, err := sess.RunTurn(ctx, "Capture a step for structured history filtering.", nil); err != nil {
+		t.Fatalf("Turn 1: %v", err)
+	}
+	if compact, err := sess.Compact(ctx); err != nil || !compact.Performed {
+		t.Fatalf("Compact: result=%+v err=%v", compact, err)
+	}
+	if _, err := sess.RunTurn(ctx, "Find the archived step with structured filters.", nil); err != nil {
+		t.Fatalf("Turn 2: %v", err)
+	}
+	if !strings.Contains(filteredResult, "[trace_event] step #1 (turn 1") || !strings.Contains(filteredResult, "out_file: steps/001_filter-step-output.out.txt") {
+		t.Fatalf("structured filter search did not return the archived code step: %s", filteredResult)
+	}
+}
+
 func TestSearchUTF8SnippetWindowingAndLineRanges(t *testing.T) {
 	traceDir := t.TempDir()
 	stepsDir := filepath.Join(traceDir, "steps")
@@ -141,7 +314,7 @@ func TestSearchUTF8SnippetWindowingAndLineRanges(t *testing.T) {
 		t.Fatalf("mkdir steps: %v", err)
 	}
 
-	// 1. Multi-line UTF-8 (emoji + CJK) step output: verify <= 800 bytes, valid UTF-8, and exact 1-based L<start>-L<end>.
+	// 1. Multi-line UTF-8 (emoji + CJK) step output: verify <= snippet budget, valid UTF-8, and exact 1-based L<start>-L<end>.
 	var multiLines []string
 	for lineNum := 1; lineNum <= 25; lineNum++ {
 		if lineNum == 15 {
@@ -568,19 +741,19 @@ func TestSearchVisibilityExclusionStepOutputFiles(t *testing.T) {
 	frozenRawText := strings.Repeat("verbose diagnostics line\n", 12) + "ridefrozenstepsignal\n"
 	writeStep(frozenRel, frozenRawText)
 
-	// 3. >12 KiB truncated step output in active tail (contains "full_output_file:"): SEARCHABLE.
-	// Place sentinel in the omitted middle gap (after 9 KiB head and before 3 KiB tail).
+	// 3. >32 KiB truncated step output in active tail (contains "full_output_file:"): SEARCHABLE.
+	// Place sentinel in the omitted middle gap (after the 24 KiB head and before the 8 KiB tail).
 	truncatedRel := "steps/003_truncated.out.txt"
-	over12KiBStdout := strings.Repeat("padding_line_for_12kib_stream_cap\n", 300) +
-		"truncatedovertwelvekibsignal\n" +
-		strings.Repeat("padding_line_for_12kib_stream_cap\n", 200)
-	truncatedAbs := writeStep(truncatedRel, over12KiBStdout)
-	truncatedInlineResult := FormatToolResult(ExecResult{Stdout: over12KiBStdout, ExitCode: 0}, truncatedAbs)
+	over32KiBStdout := strings.Repeat("padding_line_for_32kib_stream_cap\n", 1200) +
+		"truncatedoverthirtytwokibsignal\n" +
+		strings.Repeat("padding_line_for_32kib_stream_cap\n", 800)
+	truncatedAbs := writeStep(truncatedRel, over32KiBStdout)
+	truncatedInlineResult := FormatToolResult(ExecResult{Stdout: over32KiBStdout, ExitCode: 0}, truncatedAbs)
 	if !strings.Contains(truncatedInlineResult, "full_output_file:") {
-		t.Fatalf("expected >12 KiB FormatToolResult to emit full_output_file:, got:\n%s", truncatedInlineResult)
+		t.Fatalf("expected >32 KiB FormatToolResult to emit full_output_file:, got:\n%s", truncatedInlineResult)
 	}
-	if strings.Contains(truncatedInlineResult, "truncatedovertwelvekibsignal") {
-		t.Fatalf("expected tail sentinel past 12 KiB to be truncated from inline tool result")
+	if strings.Contains(truncatedInlineResult, "truncatedoverthirtytwokibsignal") {
+		t.Fatalf("expected tail sentinel past 32 KiB to be truncated from inline tool result")
 	}
 
 	// 4. Active uncompacted, unfrozen, untruncated step output in live tail: STRICTLY EXCLUDED.
@@ -607,13 +780,13 @@ func TestSearchVisibilityExclusionStepOutputFiles(t *testing.T) {
 		map[string]ArchivedOutputRef{
 			"tool_compacted": {OutFile: compactedRel, ByteCount: len("compactedstepsignal\n")},
 			"tool_frozen":    {OutFile: frozenRel, ByteCount: len(frozenRawText)},
-			"tool_truncated": {OutFile: truncatedRel, ByteCount: len(over12KiBStdout)},
+			"tool_truncated": {OutFile: truncatedRel, ByteCount: len(over32KiBStdout)},
 			"tool_active":    {OutFile: activeVisibleRel, ByteCount: len(activeVisibleText)},
 		},
 	)
 
 	// Post-trim live tail (seq > 3): 3 tool steps; KeepRecentRawSteps=2 freezes the oldest live-tail step ("tool_frozen")
-	// while keeping "tool_truncated" (>12 KiB) and "tool_active" (<12 KiB, unfrozen) as recent steps.
+	// while keeping "tool_truncated" (>32 KiB) and "tool_active" (<32 KiB, unfrozen) as recent steps.
 	liveMessages := []SequencedMessage{
 		{Seq: 4, Msg: textMessage(model.RoleUser, "turn 2")},
 		{Seq: 5, Msg: toolCallMessage("tool_frozen", "run_code", `{"intent":"s2","code":"2"}`)},
@@ -644,7 +817,7 @@ func TestSearchVisibilityExclusionStepOutputFiles(t *testing.T) {
 	}{
 		{query: "compactedstepsignal", wantPrefix: compactedRel + ":L"},
 		{query: "ridefrozenstepsignal", wantPrefix: frozenRel + ":L"},
-		{query: "truncatedovertwelvekibsignal", wantPrefix: truncatedRel + ":L"},
+		{query: "truncatedoverthirtytwokibsignal", wantPrefix: truncatedRel + ":L"},
 	} {
 		hits := searchStep(searchable.query)
 		if len(hits) != 1 || hits[0].Source != SearchSourceStepOutput || !strings.HasPrefix(hits[0].Ref, searchable.wantPrefix) {
@@ -914,6 +1087,7 @@ func TestSearchEndToEndDiskSessionRecall(t *testing.T) {
 			DisableAutoCompact:  true,
 			ProtectedTailTokens: 1,
 			HistoryBudgetTokens: 60,
+			ArchiveOutputBytes:  200,
 		},
 	})
 	if err != nil {
@@ -1116,8 +1290,12 @@ func TestSearchEndToEndInMemorySessionRecall(t *testing.T) {
 	if err != nil || !compactRes.Performed {
 		t.Fatalf("in-memory Compact failed: res=%+v err=%v", compactRes, err)
 	}
-	if len(sess.archivedMessages) == 0 {
-		t.Fatalf("expected sess.Compact to populate sess.archivedMessages on in-memory session")
+	// Append-only transcript retains folded Turn 1; search derives covered history from it.
+	if len(sess.Messages()) == 0 || len(sess.snapshotArchivedMessages()) == 0 {
+		t.Fatalf("expected transcript to retain folded history after Compact: messages=%d archived=%d", len(sess.Messages()), len(sess.snapshotArchivedMessages()))
+	}
+	if len(sess.ProjectedMessages()) >= len(sess.Messages()) {
+		t.Fatalf("expected ProjectedMessages to be shorter than transcript after Compact: projected=%d transcript=%d", len(sess.ProjectedMessages()), len(sess.Messages()))
 	}
 
 	if _, err := sess.RunTurn(ctx, "Recall early notes; live prompt marker unseenlivetailzephyrmarker.", nil); err != nil {
@@ -1411,7 +1589,8 @@ func TestSearchRefReadThroughAndSecurityConfinement(t *testing.T) {
 	}
 	tiers := map[int]DecayTier{1: TierP5, 2: TierP1}
 
-	// 2. Default ref read-through (80 lines: L1..L80).
+	// 2. Default ref read-through: one page now carries up to 200 lines / 8 KiB
+	// (was 80 lines / 4 KiB); this fixture's ~47-byte lines stop at the byte cap (L171).
 	defaultHits, err := SearchSessionHistory(HistorySearchInput{
 		Ref:             hiddenRel,
 		TraceDir:        traceDir,
@@ -1420,13 +1599,13 @@ func TestSearchRefReadThroughAndSecurityConfinement(t *testing.T) {
 	if err != nil || len(defaultHits) != 1 {
 		t.Fatalf("default ref inspect hits=%+v err=%v", defaultHits, err)
 	}
-	if defaultHits[0].Source != SearchSourceStepOutput || defaultHits[0].Score != 1.0 || defaultHits[0].Ref != hiddenRel+":L1-L80" {
+	if defaultHits[0].Source != SearchSourceStepOutput || defaultHits[0].Score != 1.0 || defaultHits[0].Ref != hiddenRel+":L1-L171" {
 		t.Fatalf("unexpected default ref hit metadata: %+v", defaultHits[0])
 	}
-	if !strings.HasPrefix(defaultHits[0].Snippet, "// steps/018_dispatch_rules.out.txt (lines 1-80 of 260)\nL1: dispatch rule line 001") ||
-		!strings.Contains(defaultHits[0].Snippet, "\nL80: dispatch rule line 080") ||
-		strings.Contains(defaultHits[0].Snippet, "L81:") {
-		t.Fatalf("unexpected default 80-line ref snippet:\n%s", defaultHits[0].Snippet)
+	if !strings.HasPrefix(defaultHits[0].Snippet, "// steps/018_dispatch_rules.out.txt (lines 1-171 of 260)\nL1: dispatch rule line 001") ||
+		!strings.Contains(defaultHits[0].Snippet, "\nL171: dispatch rule line 171") ||
+		strings.Contains(defaultHits[0].Snippet, "\nL172:") {
+		t.Fatalf("unexpected default ref snippet (want one >80-line page within %d bytes):\n%s", maxRefInspectBytes, defaultHits[0].Snippet)
 	}
 
 	// 3. Parsing ":L199-L220" suffix when StartLine == 0, and overriding when StartLine > 0.
@@ -1455,7 +1634,7 @@ func TestSearchRefReadThroughAndSecurityConfinement(t *testing.T) {
 		t.Fatalf("explicit StartLine override failed: hits=%+v err=%v", overrideHits, err)
 	}
 
-	// 4. Max 200-line cap and 4,096-byte scrubbed UTF-8 cap.
+	// 4. Line cap (256) and 8,192-byte scrubbed UTF-8 cap.
 	maxLineHits, err := SearchSessionHistory(HistorySearchInput{
 		Ref:             largeSecretRel,
 		StartLine:       1,
@@ -1464,7 +1643,7 @@ func TestSearchRefReadThroughAndSecurityConfinement(t *testing.T) {
 		HiddenStepFiles: hiddenMap,
 	})
 	if err != nil || len(maxLineHits) != 1 {
-		t.Fatalf("4KiB cap ref inspect hits=%+v err=%v", maxLineHits, err)
+		t.Fatalf("8KiB cap ref inspect hits=%+v err=%v", maxLineHits, err)
 	}
 	if len(maxLineHits[0].Snippet) > maxRefInspectBytes || !utf8.ValidString(maxLineHits[0].Snippet) {
 		t.Fatalf("ref snippet len=%d validUTF8=%v, want <= %d valid UTF-8", len(maxLineHits[0].Snippet), utf8.ValidString(maxLineHits[0].Snippet), maxRefInspectBytes)
@@ -1473,7 +1652,7 @@ func TestSearchRefReadThroughAndSecurityConfinement(t *testing.T) {
 		t.Fatalf("ref snippet failed secret scrubbing:\n%s", maxLineHits[0].Snippet)
 	}
 
-	// Also verify 200-line cap on short lines that stay under 4,096 B? Even if 200 lines > 4,096 B, test short lines too:
+	// Also verify the 256-line cap on short lines that stay under the byte cap:
 	short250Rel := "steps/022_short_lines.out.txt"
 	shortLines := make([]string, 250)
 	for i := range shortLines {
@@ -1490,8 +1669,8 @@ func TestSearchRefReadThroughAndSecurityConfinement(t *testing.T) {
 		TraceDir:        traceDir,
 		HiddenStepFiles: hiddenMap,
 	})
-	if err != nil || len(capped200Hits) != 1 || capped200Hits[0].Ref != short250Rel+":L1-L200" {
-		t.Fatalf("expected 200-line cap on short lines, got hits=%+v err=%v", capped200Hits, err)
+	if err != nil || len(capped200Hits) != 1 || capped200Hits[0].Ref != short250Rel+":L1-L250" {
+		t.Fatalf("expected explicit 250-line short-line page within the 256-line cap, got hits=%+v err=%v", capped200Hits, err)
 	}
 
 	// 5. Compartment ref inspection ("C1" and full ref string) + TierP1 active compartment rejection.
@@ -1686,6 +1865,7 @@ func TestSearchEndToEndSessionRefReadThrough(t *testing.T) {
 			DisableAutoCompact:  true,
 			ProtectedTailTokens: 1,
 			HistoryBudgetTokens: 55,
+			ArchiveOutputBytes:  200,
 		},
 	})
 	if err != nil {
@@ -1729,15 +1909,15 @@ func TestSearchActiveTurnTruncatedRefReadThroughAndAbsNormalization(t *testing.T
 	sessionID := "active_turn_truncated_ref"
 	sessTraceDir := filepath.Join(traceRoot, sessionID)
 
-	// Build a ~22 KiB stdout where HAIER_CUSTOMER_ID = 12503 sits in the omitted middle gap (after 9 KiB head, before 3 KiB tail).
+	// Build a ~47 KiB stdout where HAIER_CUSTOMER_ID = 12503 sits in the omitted middle gap (after the 24 KiB head, before the 8 KiB tail).
 	var stepOutLines []string
-	for idx := 1; idx <= 260; idx++ {
-		stepOutLines = append(stepOutLines, fmt.Sprintf("head-pad-%03d: tenant_audit_record_padding_for_nine_kib_head_window", idx))
+	for idx := 1; idx <= 500; idx++ {
+		stepOutLines = append(stepOutLines, fmt.Sprintf("head-pad-%03d: tenant_audit_record_padding_for_32kib_head_window", idx))
 	}
 	omittedTargetLineIdx := len(stepOutLines) + 1
 	stepOutLines = append(stepOutLines, "MIDDLE_GAP_SENTINEL: HAIER_CUSTOMER_ID = 12503 (verified campaign isolation)")
-	for idx := 1; idx <= 120; idx++ {
-		stepOutLines = append(stepOutLines, fmt.Sprintf("tail-pad-%03d: tenant_audit_record_padding_for_three_kib_tail_window", idx))
+	for idx := 1; idx <= 200; idx++ {
+		stepOutLines = append(stepOutLines, fmt.Sprintf("tail-pad-%03d: tenant_audit_record_padding_for_8kib_tail_window", idx))
 	}
 	largeStdout := strings.Join(stepOutLines, "\n") + "\n"
 
@@ -1768,7 +1948,7 @@ func TestSearchActiveTurnTruncatedRefReadThroughAndAbsNormalization(t *testing.T
 
 	fm := &fakeModel{
 		responses: []func(req model.Request) (model.Response, []model.StreamEvent, error){
-			// 1. Same active Turn 1, Step 1: run >12 KiB step + small step.
+			// 1. Same active Turn 1, Step 1: run >32 KiB step + small step.
 			func(model.Request) (model.Response, []model.StreamEvent, error) {
 				return model.Response{
 					StopReason: "tool_use",
@@ -1865,7 +2045,7 @@ func TestSearchActiveTurnTruncatedRefReadThroughAndAbsNormalization(t *testing.T
 		t.Fatalf("expected small un-truncated active step abs ref to be rejected, got %+v", smallAbsRefErrBlk)
 	}
 
-	// Direct SearchSessionHistory with HiddenStepFiles==nil also allows >12 KiB confined step ref while rejecting external symlinks.
+	// Direct SearchSessionHistory with HiddenStepFiles==nil also allows >32 KiB confined step ref while rejecting external symlinks.
 	directHits, err := SearchSessionHistory(HistorySearchInput{
 		Ref:       absStep1Out,
 		StartLine: targetOutLine - 1,
@@ -1873,7 +2053,7 @@ func TestSearchActiveTurnTruncatedRefReadThroughAndAbsNormalization(t *testing.T
 		TraceDir:  sessTraceDir,
 	})
 	if err != nil || len(directHits) != 1 || !strings.Contains(directHits[0].Snippet, "HAIER_CUSTOMER_ID = 12503") {
-		t.Fatalf("direct SearchSessionHistory on >12KiB step without HiddenStepFiles failed: hits=%+v err=%v", directHits, err)
+		t.Fatalf("direct SearchSessionHistory on >32KiB step without HiddenStepFiles failed: hits=%+v err=%v", directHits, err)
 	}
 	extDir := t.TempDir()
 	extLink := filepath.Join(extDir, "sneaky.out.txt")
@@ -1881,6 +2061,133 @@ func TestSearchActiveTurnTruncatedRefReadThroughAndAbsNormalization(t *testing.T
 		if _, symErr := SearchSessionHistory(HistorySearchInput{Ref: extLink, TraceDir: sessTraceDir}); symErr == nil {
 			t.Fatalf("expected external symlink pointing into traceDir to be rejected")
 		}
+	}
+}
+
+func TestExactSeqRefReturnsOnlyThatSeqByDefault(t *testing.T) {
+	var archived []SequencedMessage
+	for seq := 1; seq <= 9; seq++ {
+		role := model.RoleAssistant
+		if seq%2 == 1 {
+			role = model.RoleUser
+		}
+		archived = append(archived, SequencedMessage{Seq: seq, Msg: textMessage(role, fmt.Sprintf("SEQTOK_%02d unique body for seq %d", seq, seq))})
+	}
+	searchSeq := func(input HistorySearchInput) string {
+		t.Helper()
+		input.CoveredThroughSeq = 9
+		input.ArchivedMessages = archived
+		hits, err := SearchSessionHistory(input)
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("seq search %+v hits=%+v err=%v", input, hits, err)
+		}
+		return hits[0].Snippet
+	}
+
+	// Exact seq:N returns only seq N — no neighbouring tool_call JSON dumps.
+	exact := searchSeq(HistorySearchInput{Ref: "seq:5"})
+	if !strings.Contains(exact, "SEQTOK_05") || strings.Contains(exact, "SEQTOK_03") || strings.Contains(exact, "SEQTOK_04") || strings.Contains(exact, "SEQTOK_06") || strings.Contains(exact, "SEQTOK_07") {
+		t.Fatalf("exact seq:5 leaked neighbours:\n%s", exact)
+	}
+	if !strings.HasPrefix(exact, "// seq 5..5 ") {
+		t.Fatalf("exact seq:5 header = %q, want seq 5..5", exact)
+	}
+
+	// context_seqs opts into neighbours explicitly (old +/-2 behaviour on demand).
+	withContext := searchSeq(HistorySearchInput{Ref: "seq:5", ContextSeqs: 2})
+	for _, want := range []string{"SEQTOK_03", "SEQTOK_04", "SEQTOK_05", "SEQTOK_06", "SEQTOK_07"} {
+		if !strings.Contains(withContext, want) {
+			t.Fatalf("seq:5 context_seqs=2 missing %q:\n%s", want, withContext)
+		}
+	}
+	if strings.Contains(withContext, "SEQTOK_02") || strings.Contains(withContext, "SEQTOK_08") {
+		t.Fatalf("seq:5 context_seqs=2 over-expanded:\n%s", withContext)
+	}
+
+	// Explicit ranges keep their exact semantics and ignore context_seqs.
+	ranged := searchSeq(HistorySearchInput{Ref: "seq:4-6", ContextSeqs: 2})
+	for _, want := range []string{"SEQTOK_04", "SEQTOK_05", "SEQTOK_06"} {
+		if !strings.Contains(ranged, want) {
+			t.Fatalf("seq:4-6 missing %q:\n%s", want, ranged)
+		}
+	}
+	if strings.Contains(ranged, "SEQTOK_03") || strings.Contains(ranged, "SEQTOK_07") {
+		t.Fatalf("seq:4-6 range expanded by context_seqs:\n%s", ranged)
+	}
+
+	// Tool schema + JSON args surface the opt-in and validate its bound.
+	props, _ := SearchHistoryToolDef().Parameters["properties"].(map[string]any)
+	if _, ok := props["context_seqs"]; !ok {
+		t.Fatalf("SearchHistoryToolDef missing context_seqs property: %+v", props)
+	}
+	args, err := parseSearchHistoryArgs([]byte(`{"intent":"read seq","ref":"seq:5","context_seqs":2}`))
+	if err != nil || args.ContextSeqs != 2 {
+		t.Fatalf("parse context_seqs args=%+v err=%v", args, err)
+	}
+	if _, err := parseSearchHistoryArgs([]byte(`{"intent":"read seq","ref":"seq:5","context_seqs":99}`)); err == nil {
+		t.Fatalf("context_seqs=99 unexpectedly accepted")
+	}
+}
+
+func TestExactSeqRefReads200LineMessageInOnePage(t *testing.T) {
+	var bodyLines []string
+	for i := 1; i <= 200; i++ {
+		bodyLines = append(bodyLines, fmt.Sprintf("plan %03d xxxxxxxxxx", i))
+	}
+	input := HistorySearchInput{
+		Ref: "seq:10", CoveredThroughSeq: 10,
+		ArchivedMessages: []SequencedMessage{{Seq: 10, Msg: textMessage(model.RoleAssistant, strings.Join(bodyLines, "\n"))}},
+	}
+	hits, err := SearchSessionHistory(input)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("200-line seq read hits=%+v err=%v", hits, err)
+	}
+	// Transcript adds one [seq=...] header line, so 201 numbered lines total.
+	if !strings.Contains(hits[0].Snippet, "(lines 1-201 of 201)") || !strings.Contains(hits[0].Snippet, "plan 200 xxxxxxxxxx") {
+		t.Fatalf("200-line message was paged/truncated in one default read:\n%.200s...", hits[0].Snippet)
+	}
+	if len(hits[0].Snippet) > maxRefInspectBytes || !utf8.ValidString(hits[0].Snippet) {
+		t.Fatalf("ref page len=%d validUTF8=%v, want <= %d valid UTF-8", len(hits[0].Snippet), utf8.ValidString(hits[0].Snippet), maxRefInspectBytes)
+	}
+	if maxRefInspectBytes < 6000 || maxRefInspectBytes > 9000 || maxRefInspectLines < 200 {
+		t.Fatalf("ref page budget = %d bytes/%d lines, want ~6-8KiB/~200 lines", maxRefInspectBytes, maxRefInspectLines)
+	}
+}
+
+func TestKeywordSearchSnippetAndTotalBudgetTightened(t *testing.T) {
+	var archived []SequencedMessage
+	for seq := 1; seq <= 12; seq++ {
+		lines := []string{fmt.Sprintf("BUDGETTOKEN seqmarker%02d", seq)}
+		for k := 1; k <= 20; k++ {
+			lines = append(lines, fmt.Sprintf("filler_%02d_%02d_%s", seq, k, strings.Repeat("y", 48)))
+		}
+		archived = append(archived, SequencedMessage{Seq: seq, Msg: textMessage(model.RoleAssistant, strings.Join(lines, "\n"))})
+	}
+	hits, err := SearchSessionHistory(HistorySearchInput{
+		Query: "BUDGETTOKEN seqmarker", Limit: 10, CoveredThroughSeq: 12, ArchivedMessages: archived,
+	})
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("keyword budget search hits=%+v err=%v", hits, err)
+	}
+	total := 0
+	for _, hit := range hits {
+		if len(hit.Snippet) > maxHistorySnippetBytes {
+			t.Fatalf("per-hit snippet len=%d exceeds tightened default %d: %q", len(hit.Snippet), maxHistorySnippetBytes, hit.Snippet)
+		}
+		if strings.Contains(hit.Snippet, "filler_") && strings.Contains(hit.Snippet, "_20_") {
+			t.Fatalf("snippet dumped whole message instead of core window: %q", hit.Snippet)
+		}
+		total += len(hit.Ref) + len(hit.Snippet) + historyHitFormatOverheadBytes
+	}
+	if total > maxHistorySearchTotalBytes {
+		t.Fatalf("total search payload=%d bytes exceeds budget %d (hits=%d)", total, maxHistorySearchTotalBytes, len(hits))
+	}
+	if maxHistorySearchTotalBytes < 3000 || maxHistorySearchTotalBytes > 5000 {
+		t.Fatalf("total budget=%d, want ~3-4KiB", maxHistorySearchTotalBytes)
+	}
+	formatted := FormatHistorySearchResults("BUDGETTOKEN", hits)
+	if len(formatted) > maxHistorySearchTotalBytes+len(hits)*16 {
+		t.Fatalf("formatted result len=%d too large for %d hits", len(formatted), len(hits))
 	}
 }
 

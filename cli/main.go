@@ -48,6 +48,7 @@ type options struct {
 	safetyMode, sandboxRuntime                        string
 	systemPromptFile, systemPromptPrefix              string
 	mcpSpecs, appendSystemPromptFiles                 repeatableArgs
+	extraWritableDirs, denyReadDirs                   repeatableArgs
 	appendSystemPrompts                               []string
 	extraArgs                                         []string
 	maxSteps                                          int
@@ -132,6 +133,14 @@ func (o options) sdkOptions(approver hyperion.Approver, requireApprovalForEdits 
 	}
 	if o.sandboxRuntimeSet || strings.TrimSpace(o.sandboxRuntime) != "" {
 		opts = append(opts, sdk.WithSandboxRuntime(hyperion.SandboxRuntime(o.sandboxRuntime)))
+	}
+	if len(o.extraWritableDirs) > 0 || len(o.denyReadDirs) > 0 {
+		// NetworkAccess left empty on purpose: NormalizeOSSandboxConfig fills
+		// "full", and a nil DenyReadDirs becomes the default credential dirs.
+		opts = append(opts, sdk.WithOSSandbox(hyperion.OSSandboxConfig{
+			ExtraWritableDirs: append([]string(nil), o.extraWritableDirs...),
+			DenyReadDirs:      append([]string(nil), o.denyReadDirs...),
+		}))
 	}
 	if o.noWorkspaceCaps {
 		opts = append(opts, sdk.WithWorkspaceCaps(false))
@@ -409,6 +418,8 @@ func parseOptions(args []string) (options, error) {
 	fs.BoolVar(&opts.readOnly, "read-only", false, "Enforce OS-level read-only sandbox and disable edit_file")
 	fs.StringVar(&opts.safetyMode, "safety-mode", "", "Safety mode: readonly, request, auto, or turbo")
 	fs.StringVar(&opts.sandboxRuntime, "sandbox-runtime", "", "Sandbox runtime: bun or quickjs")
+	fs.Var(&opts.extraWritableDirs, "extra-writable-dir", "Allow OS-sandboxed steps to write this extra file/directory (repeatable; e.g. ~/.betterwright/browser)")
+	fs.Var(&opts.denyReadDirs, "deny-read-dir", "Deny OS-sandboxed steps read access to this path (repeatable; overrides default ~/.ssh, ~/.aws, ~/.gnupg deny list)")
 	fs.BoolVar(&opts.workspaceCaps, "workspace-caps", false, "Mount built-in host.workspace.* RPC capabilities even when local-bun has direct filesystem access")
 	fs.BoolVar(&opts.noWorkspaceCaps, "no-workspace-caps", false, "Disable built-in host.workspace.* capabilities (override; skipped by default in local-bun)")
 	fs.StringVar(&opts.systemPromptFile, "system-prompt-file", "", "Replace default system prompt prefix from file (preserves runtime helpers, host capabilities, and appended sections)")

@@ -101,10 +101,10 @@ func (b *sdkRuntimeBackend) SetMode(ctx context.Context, req SetModeParams) (Sta
 	if err != nil {
 		return StateData{}, NewRPCError(ErrCodeInvalidArgs, err.Error())
 	}
-	if mode == "" && runtime == "" {
+	if req.SafetyMode == "" && req.SandboxRuntime == "" && req.OSSandbox == nil {
 		return StateData{}, NewRPCError(ErrCodeInvalidArgs, "safety_mode or sandbox_runtime is required")
 	}
-	if err := sess.SetSandboxConfig(ctx, mode, runtime); err != nil {
+	if err := sess.SetSandboxConfigWithOSSandbox(ctx, mode, runtime, req.OSSandbox); err != nil {
 		return StateData{}, wrapSDKError(err)
 	}
 	return stateDataForRuntime(b.rt, sess.State()), nil
@@ -169,6 +169,9 @@ func (b *sdkRuntimeBackend) NewSession(ctx context.Context, req NewSessionParams
 	if runtime != "" {
 		opts = append(opts, sdk.WithSandboxRuntime(runtime))
 	}
+	if req.OSSandbox != nil {
+		opts = append(opts, sdk.WithOSSandbox(*req.OSSandbox))
+	}
 
 	sess, err := b.rt.NewSession(ctx, opts...)
 	if err != nil {
@@ -213,6 +216,9 @@ func (b *sdkRuntimeBackend) SwitchSessionWithParams(ctx context.Context, req Swi
 	}
 	if runtime != "" {
 		opts = append(opts, sdk.WithSandboxRuntime(runtime))
+	}
+	if req.OSSandbox != nil {
+		opts = append(opts, sdk.WithOSSandbox(*req.OSSandbox))
 	}
 	sess, err := b.rt.SwitchSession(ctx, req.SessionID, opts...)
 	if err != nil {
@@ -339,6 +345,13 @@ func (s *sdkSessionBackend) Messages() []hyperion.SequencedMessage {
 	return s.sess.Messages()
 }
 
+func (s *sdkSessionBackend) ProjectedMessages() []hyperion.SequencedMessage {
+	if s == nil || s.sess == nil {
+		return nil
+	}
+	return s.sess.ProjectedMessages()
+}
+
 func (s *sdkSessionBackend) State() StateData {
 	if s == nil || s.sess == nil {
 		return StateData{ProtocolVersion: ProtocolVersion}
@@ -427,6 +440,8 @@ func stateDataFromSDK(st sdk.SessionState) StateData {
 		PendingSteering: st.PendingSteering,
 		PendingFollowUp: st.PendingFollowUp,
 		TotalUsage:      st.TotalUsage,
+		ContextWindow:   st.ContextWindow,
+		PromptTokens:    st.PromptTokens,
 		Sandbox:         st.Sandbox,
 	}
 }
@@ -434,11 +449,11 @@ func stateDataFromSDK(st sdk.SessionState) StateData {
 func modelInfoFromSDK(spec sdk.ModelSpec) ModelInfo {
 	// Explicitly project only public metadata so APIKey and Headers can never cross the wire.
 	return ModelInfo{
-		Provider:       spec.Provider,
-		ID:             spec.ID,
-		DisplayName:    spec.DisplayName,
-		API:            spec.API,
-		Source:         spec.Source,
+		Provider:        spec.Provider,
+		ID:              spec.ID,
+		DisplayName:     spec.DisplayName,
+		API:             spec.API,
+		Source:          spec.Source,
 		Reasoning:       len(spec.ThinkingLevels) > 0 || strings.TrimSpace(spec.DefaultThinking) != "",
 		ThinkingLevels:  slices.Clone(spec.ThinkingLevels),
 		DefaultThinking: spec.DefaultThinking,

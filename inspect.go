@@ -69,6 +69,7 @@ type InspectedEvent struct {
 	ExitCode            int                `json:"exit_code,omitempty"`
 	InnerExitCode       *int               `json:"inner_exit_code,omitempty"`
 	InnerExitCodeSource string             `json:"inner_exit_code_source,omitempty"`
+	InnerTimedOut       bool               `json:"inner_timed_out,omitempty"`
 	DurationMS          int64              `json:"duration_ms,omitempty"`
 	TimedOut            bool               `json:"timed_out,omitempty"`
 	Truncated           bool               `json:"truncated,omitempty"`
@@ -157,6 +158,7 @@ func scanInspectTrace(f *os.File, dir string, out *SessionInspection) error {
 	scanner.Buffer(make([]byte, traceScanInitBytes), traceScanMaxBytes)
 
 	proj := newTraceProjection()
+	var runCodeSources runCodeSourceMatcher
 	var pendingErr error
 	for lineNum := 1; scanner.Scan(); lineNum++ {
 		raw := bytes.TrimSpace(scanner.Bytes())
@@ -167,7 +169,7 @@ func scanInspectTrace(f *os.File, dir string, out *SessionInspection) error {
 		if pendingErr != nil {
 			return pendingErr
 		}
-		if err := applyInspectLine(dir, raw, out, proj); err != nil {
+		if err := applyInspectLineWithSources(dir, raw, out, proj, &runCodeSources); err != nil {
 			pendingErr = fmt.Errorf("parse trace line %d: %w", lineNum, err)
 		}
 	}
@@ -178,6 +180,10 @@ func scanInspectTrace(f *os.File, dir string, out *SessionInspection) error {
 }
 
 func applyInspectLine(dir string, raw []byte, out *SessionInspection, proj *traceProjection) error {
+	return applyInspectLineWithSources(dir, raw, out, proj, nil)
+}
+
+func applyInspectLineWithSources(dir string, raw []byte, out *SessionInspection, proj *traceProjection, runCodeSources *runCodeSourceMatcher) error {
 	var env traceLineEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return err
@@ -195,6 +201,13 @@ func applyInspectLine(dir string, raw []byte, out *SessionInspection, proj *trac
 	case "user_message":
 		return applyInspectUserMessage(raw, out, proj)
 	case "assistant_message":
+		if runCodeSources != nil {
+			calls, _, err := parseAssistantRunCodeLine(raw)
+			if err != nil {
+				return err
+			}
+			runCodeSources.add(calls)
+		}
 		return applyInspectAssistantMessage(raw, out, proj)
 	case "tool_results":
 		return applyInspectToolResults(raw, out, proj)
@@ -205,7 +218,7 @@ func applyInspectLine(dir string, raw []byte, out *SessionInspection, proj *trac
 	case "model_change":
 		return applyInspectModelChange(raw, out)
 	case "code_step":
-		return applyInspectCodeStep(dir, raw, out)
+		return applyInspectCodeStep(dir, raw, out, runCodeSources)
 	case "file_edit":
 		return applyInspectFileEdit(raw, out)
 	case "turn_summary":
@@ -367,10 +380,16 @@ func applyInspectTurnSummary(raw []byte, out *SessionInspection, proj *traceProj
 	return nil
 }
 
-func applyInspectCodeStep(dir string, raw []byte, out *SessionInspection) error {
+func applyInspectCodeStep(dir string, raw []byte, out *SessionInspection, runCodeSources *runCodeSourceMatcher) error {
 	var ev codeStepEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
 		return err
+	}
+	scriptContent := readTraceArtifact(dir, ev.Script)
+	if scriptContent == "" && runCodeSources != nil {
+		if source, ok := runCodeSources.match(replayStepTarget{intent: ev.Intent, toolUseID: ev.ToolUseID}); ok {
+			scriptContent = source.code
+		}
 	}
 	out.Events = append(out.Events, InspectedEvent{
 		Type:                ev.Type,
@@ -379,12 +398,13 @@ func applyInspectCodeStep(dir string, raw []byte, out *SessionInspection) error 
 		Step:                ev.Step,
 		Intent:              ev.Intent,
 		Script:              ev.Script,
-		ScriptContent:       readTraceArtifact(dir, ev.Script),
+		ScriptContent:       scriptContent,
 		OutFile:             ev.OutFile,
 		OutputContent:       readTraceArtifact(dir, ev.OutFile),
 		ExitCode:            ev.ExitCode,
 		InnerExitCode:       ev.InnerExitCode,
 		InnerExitCodeSource: ev.InnerExitCodeSource,
+		InnerTimedOut:       ev.InnerTimedOut,
 		DurationMS:          ev.DurationMS,
 		TimedOut:            ev.TimedOut,
 		Truncated:           ev.Truncated,

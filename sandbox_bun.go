@@ -203,7 +203,11 @@ func (s *LocalBunSandbox) execWithMode(ctx context.Context, req ExecRequest, onC
 		}
 		bunArgs = []string{"run", "--preload", preludePath, scriptPath}
 	}
-	cmd, err := s.buildExecCommand(req, bunArgs, readOnly)
+	// Pass the materialized temporary path to the OS sandbox so read-only
+	// runtimes can mount it even though the public request had no ScriptPath.
+	sandboxReq := req
+	sandboxReq.ScriptPath = scriptPath
+	cmd, err := s.buildExecCommand(sandboxReq, bunArgs, readOnly)
 	if err != nil {
 		return ExecResult{}, err
 	}
@@ -428,21 +432,16 @@ func prepareScript(req ExecRequest) (string, func(), error) {
 	if req.ScriptPath != "" {
 		return req.ScriptPath, nil, nil
 	}
-	f, err := os.CreateTemp("", "hyperion-*.ts")
+	tempDir, err := os.MkdirTemp("", "hyperion-bun-*")
 	if err != nil {
-		return "", nil, fmt.Errorf("create temp script: %w", err)
+		return "", nil, fmt.Errorf("create temp script directory: %w", err)
 	}
-	path := f.Name()
-	cleanup := func() { _ = os.Remove(path) }
+	path := filepath.Join(tempDir, "step.ts")
+	cleanup := func() { _ = os.RemoveAll(tempDir) }
 
-	if _, err := f.WriteString(req.Code); err != nil {
-		_ = f.Close()
+	if err := os.WriteFile(path, []byte(req.Code), 0o600); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("write temp script: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("close temp script: %w", err)
 	}
 	return path, cleanup, nil
 }
@@ -508,11 +507,17 @@ func readStream(r io.Reader, streamName string, onChunk func(StreamChunk), mu *s
 	buf := make([]byte, streamReadChunk)
 	truncated := false
 
+	// Coalesce chunk emission so a chatty step does not produce one wire frame
+	// per 4 KiB read. close() below drains synchronously, guaranteeing every
+	// step_chunk is emitted before this function returns (i.e. before step_end).
+	coalescer := newStreamCoalescer(streamName, onChunk, mu)
+	defer coalescer.close()
+
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
 			truncated = appendCapped(&retained, buf[:n]) || truncated
-			emitStreamChunk(onChunk, mu, streamName, buf[:n])
+			coalescer.write(buf[:n])
 		}
 		if err != nil {
 			break
@@ -526,13 +531,116 @@ func readStream(r io.Reader, streamName string, onChunk func(StreamChunk), mu *s
 	return clean + retainedCapNotice, true
 }
 
-func emitStreamChunk(onChunk func(StreamChunk), mu *sync.Mutex, streamName string, chunk []byte) {
-	if onChunk == nil {
+// Stream coalescing thresholds: emit when the pending buffer reaches
+// streamCoalesceBytes, or when streamCoalesceWindow elapses since the window
+// opened (so a burst followed by silence still reaches the client promptly).
+const (
+	streamCoalesceBytes  = 16 * 1024
+	streamCoalesceWindow = 16 * time.Millisecond
+)
+
+// streamCoalescer buffers stdout/stderr bytes read from a running step and
+// forwards them to onChunk in larger batches. It is safe for one writer plus a
+// timer, and guarantees zero callbacks after close() returns.
+//
+// Lock ordering: c.mu is held while calling onChunk, and onChunk is serialized
+// against the peer stream through chunkMu. Nothing re-enters a coalescer, so
+// this cannot deadlock.
+type streamCoalescer struct {
+	streamName string
+	onChunk    func(StreamChunk)
+	chunkMu    *sync.Mutex
+
+	mu      sync.Mutex
+	pending []byte
+	timer   *time.Timer
+	closed  bool
+}
+
+func newStreamCoalescer(streamName string, onChunk func(StreamChunk), chunkMu *sync.Mutex) *streamCoalescer {
+	return &streamCoalescer{streamName: streamName, onChunk: onChunk, chunkMu: chunkMu}
+}
+
+func (c *streamCoalescer) write(chunk []byte) {
+	if c == nil || c.onChunk == nil || len(chunk) == 0 {
 		return
 	}
-	mu.Lock()
-	onChunk(StreamChunk{Stream: streamName, Text: string(chunk)})
-	mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	c.pending = append(c.pending, chunk...)
+	if len(c.pending) >= streamCoalesceBytes {
+		c.flushLocked(false)
+		return
+	}
+	if c.timer == nil {
+		c.timer = time.AfterFunc(streamCoalesceWindow, c.flushTimer)
+	}
+}
+
+// flushTimer enforces the maximum latency invariant: bytes sitting in a silent
+// stream are flushed when the window elapses rather than waiting for more reads.
+func (c *streamCoalescer) flushTimer() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.timer = nil
+	if c.closed {
+		return
+	}
+	c.flushLocked(false)
+}
+
+// close flushes everything still pending and permanently silences the coalescer.
+func (c *streamCoalescer) close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	c.closed = true
+	c.flushLocked(true)
+}
+
+// flushLocked emits the pending batch. Non-final flushes hold back a trailing
+// incomplete multi-byte rune (at most utf8.UTFMax-1 bytes) so a rune split
+// across reads is never emitted half-formed; the final flush sanitizes.
+func (c *streamCoalescer) flushLocked(final bool) {
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	if len(c.pending) == 0 || c.onChunk == nil {
+		c.pending = nil
+		return
+	}
+	data := c.pending
+	if !final {
+		complete := trimTrailingIncompleteUTF8(data)
+		held := append([]byte(nil), data[len(complete):]...)
+		data = complete
+		c.pending = held
+	} else {
+		c.pending = nil
+	}
+	if len(data) == 0 {
+		return
+	}
+	text := string(data)
+	if final {
+		text = strings.ToValidUTF8(text, "")
+	}
+	if c.chunkMu != nil {
+		c.chunkMu.Lock()
+		c.onChunk(StreamChunk{Stream: c.streamName, Text: text})
+		c.chunkMu.Unlock()
+		return
+	}
+	c.onChunk(StreamChunk{Stream: c.streamName, Text: text})
 }
 
 func trimTrailingIncompleteUTF8(raw []byte) []byte {

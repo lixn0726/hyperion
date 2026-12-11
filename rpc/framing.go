@@ -6,6 +6,7 @@ package rpc
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,11 +109,17 @@ func finalizeFrame(buf []byte, maxLineLen int) ([]byte, error) {
 	return buf, nil
 }
 
+// frameWriterMaxRetainedBuffer is the capacity above which the reusable frame
+// buffer is dropped after a write so one oversized frame cannot pin memory for
+// the lifetime of the writer.
+const frameWriterMaxRetainedBuffer = 64 << 10
+
 // FrameWriter serializes LF-terminated JSON frames to an io.Writer under a mutex
 // so concurrent emitters never interleave partial lines.
 type FrameWriter struct {
-	mu sync.Mutex
-	w  io.Writer
+	mu  sync.Mutex
+	w   io.Writer
+	buf bytes.Buffer // reusable encode buffer, guarded by mu
 }
 
 // NewFrameWriter constructs a mutex-serialized LF-JSONL writer over w.
@@ -126,14 +133,22 @@ func (fw *FrameWriter) WriteJSON(v any) error {
 	if fw == nil || fw.w == nil {
 		return errors.New("rpc: frame writer is not initialized")
 	}
-	data, err := json.Marshal(v)
-	if err != nil {
-		return fmt.Errorf("rpc: marshal frame: %w", err)
-	}
-	data = append(data, '\n')
 
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
-	_, err = fw.w.Write(data)
-	return err
+
+	// Reuse fw.buf so per-frame marshaling allocates nothing. json.Encoder
+	// appends the trailing '\n' itself and escapes identically to json.Marshal,
+	// so the produced line is byte-identical to the previous implementation.
+	fw.buf.Reset()
+	if err := json.NewEncoder(&fw.buf).Encode(v); err != nil {
+		return fmt.Errorf("rpc: marshal frame: %w", err)
+	}
+	if _, err := fw.w.Write(fw.buf.Bytes()); err != nil {
+		return err
+	}
+	if fw.buf.Cap() > frameWriterMaxRetainedBuffer {
+		fw.buf = bytes.Buffer{}
+	}
+	return nil
 }

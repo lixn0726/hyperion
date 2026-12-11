@@ -444,25 +444,24 @@ func verifyTraceArtifacts(t *testing.T, traceDir, traceFile string) {
 		}
 	}
 
-	step1Script := singleGlobMatch(t, filepath.Join(traceDir, "steps", "001_*.ts"))
-	step1Out := singleGlobMatch(t, filepath.Join(traceDir, "steps", "001_*.out.txt"))
-	step2Script := singleGlobMatch(t, filepath.Join(traceDir, "steps", "002_*.ts"))
-	step2Out := singleGlobMatch(t, filepath.Join(traceDir, "steps", "002_*.out.txt"))
-
-	checkFileContains(t, step1Script, "// step: 001 | turn: 1", "// intent: Run initial check")
-	checkFileContains(t, step1Out, "exit_code: 1", "syntax oops")
-	checkFileContains(t, step2Script, "// step: 002 | turn: 1", "// intent: Fix syntax and re-run")
-
-	out2Bytes, err := os.ReadFile(step2Out)
-	if err != nil {
-		t.Fatalf("read %s: %v", step2Out, err)
+	if _, err := os.Stat(filepath.Join(traceDir, "steps")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("small run_code outputs should not create steps directory, stat err=%v", err)
 	}
-	out2 := string(out2Bytes)
-	if !strings.Contains(out2, "all good") || !strings.Contains(out2, "[REDACTED]") {
-		t.Fatalf("expected scrubbed output in %s, got:\n%s", step2Out, out2)
+	if !strings.Contains(string(rawTrace), "[REDACTED]") || strings.Contains(string(rawTrace), "sk-ant-1234567890") {
+		t.Fatalf("trace output was not scrubbed as expected")
 	}
-	if strings.Contains(out2, "sk-ant-1234567890") {
-		t.Fatalf("unredacted secret found in %s", step2Out)
+	for _, line := range strings.Split(strings.TrimSpace(string(rawTrace)), "\n") {
+		var rec struct {
+			Type   string `json:"type"`
+			Script string `json:"script"`
+			Out    string `json:"out_file"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.Type != "code_step" {
+			continue
+		}
+		if rec.Script != "" || rec.Out != "" {
+			t.Fatalf("slim code_step unexpectedly references sidecars: %+v", rec)
+		}
 	}
 }
 
@@ -889,10 +888,34 @@ func TestSessionResumeRoundtripAndCrashSafety(t *testing.T) {
 		t.Fatalf("expected Turn 1 reply at index 3, got %+v", req2.Messages[3])
 	}
 
-	step1File := singleGlobMatch(t, filepath.Join(traceDir, "steps", "001_*.ts"))
-	step2File := singleGlobMatch(t, filepath.Join(traceDir, "steps", "002_*.ts"))
-	checkFileContains(t, step1File, "// step: 001 | turn: 1", "Inspect workspace")
-	checkFileContains(t, step2File, "// step: 002 | turn: 2", "Run second step")
+	if matches, _ := filepath.Glob(filepath.Join(traceDir, "steps", "*.ts")); len(matches) != 0 {
+		t.Fatalf("slim trace unexpectedly materialized step scripts: %v", matches)
+	}
+	insp, err := InspectTrace(traceRoot, sessionID)
+	if err != nil {
+		t.Fatalf("InspectTrace slim trace: %v", err)
+	}
+	var inspectedScripts []string
+	for _, ev := range insp.Events {
+		if ev.Type == "code_step" {
+			inspectedScripts = append(inspectedScripts, ev.ScriptContent)
+		}
+	}
+	if len(inspectedScripts) != 2 || !strings.Contains(inspectedScripts[0], `console.log("step1-ok");`) || !strings.Contains(inspectedScripts[1], `console.log("step2-ok");`) {
+		t.Fatalf("InspectTrace did not reconstruct slim step code: %q", inspectedScripts)
+	}
+	replaySB := &fakeSandbox{spec: spec, results: []func(ExecRequest) (ExecResult, []StreamChunk, error){
+		func(req ExecRequest) (ExecResult, []StreamChunk, error) {
+			if req.ScriptPath != "" || !strings.Contains(req.Code, `console.log("step1-ok");`) {
+				t.Errorf("slim replay did not materialize inline step code: %+v", req)
+			}
+			return ExecResult{Stdout: "replayed-step1\n", ExitCode: 0}, nil, nil
+		},
+	}}
+	replayed, err := ReplayTraceWithOptions(ctx, replaySB, traceRoot, sessionID, 1, ReplayOptions{AllowWrites: true})
+	if err != nil || len(replayed) != 1 || replayed[0].Stdout != "replayed-step1\n" {
+		t.Fatalf("ReplayTrace slim step failed: results=%+v err=%v", replayed, err)
+	}
 
 	// Simulate a mid-turn crash: append an unpaired assistant tool_call plus a truncated JSON tail.
 	dangling, err := json.Marshal(assistantMessageEvent{

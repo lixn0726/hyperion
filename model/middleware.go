@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"syscall"
 	"time"
+
+	"hyperion/internal/scrub"
 )
 
 const (
@@ -91,7 +93,9 @@ func (r *retryClient) Stream(ctx context.Context, req Request, onEvent func(Stre
 	for attempt := 1; attempt <= r.maxAttempts; attempt++ {
 		emittedDelta := false
 		resp, err := r.next.Stream(ctx, req, func(ev StreamEvent) {
-			emittedDelta = true
+			if ev.Kind != StreamRetry {
+				emittedDelta = true
+			}
 			if onEvent != nil {
 				onEvent(ev)
 			}
@@ -108,6 +112,17 @@ func (r *retryClient) Stream(ctx context.Context, req Request, onEvent func(Stre
 		delay := computeRetryDelay(attempt, r.baseDelay, r.maxDelay, retryAfter)
 		if r.onRetry != nil {
 			r.onRetry(attempt, err, delay)
+		}
+		if onEvent != nil {
+			onEvent(StreamEvent{
+				Kind: StreamRetry,
+				Retry: &StreamRetryInfo{
+					Attempt:     attempt,
+					MaxAttempts: r.maxAttempts,
+					DelayMS:     delay.Milliseconds(),
+					Reason:      scrub.ScrubText(err.Error()),
+				},
+			})
 		}
 		if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
 			return Response{}, sleepErr

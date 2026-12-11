@@ -27,7 +27,7 @@ func translateEvent(ev hyperion.Event, latestPromptTokens int64) (tui.Event, boo
 	case hyperion.EventTurnEnd:
 		turnUsage := toTUIUsage(ev.TurnUsage, latestPromptTokens)
 		totalUsage := toTUIUsage(ev.TotalUsage, latestPromptTokens)
-		return tui.Event{
+		out := tui.Event{
 			Kind:       tui.EventTurnEnd,
 			TurnID:     ev.TurnID,
 			Outcome:    string(ev.Outcome),
@@ -36,7 +36,17 @@ func translateEvent(ev hyperion.Event, latestPromptTokens int64) (tui.Event, boo
 			Error:      ev.Error,
 			Usage:      &turnUsage,
 			TotalUsage: &totalUsage,
-		}, true
+		}
+		if m := ev.Meter; m != nil {
+			out.Meter = &tui.TurnMeter{
+				ContextTokens: m.ContextTokens,
+				Steps:         m.Steps,
+				LLMCalls:      m.LLMCalls,
+				ElapsedMS:     m.ElapsedMS,
+				CacheHitRatio: m.CacheHitRatio,
+			}
+		}
+		return out, true
 
 	case hyperion.EventTextDelta:
 		return tui.Event{

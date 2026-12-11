@@ -372,6 +372,9 @@ func renderCodeStepEvent(w io.Writer, ev hyperion.InspectedEvent) {
 			fmt.Fprint(w, " (from stdout)")
 		}
 	}
+	if ev.InnerTimedOut {
+		fmt.Fprint(w, " inner_timed_out=true")
+	}
 	fmt.Fprintln(w)
 	if ev.ScriptContent != "" {
 		fmt.Fprintln(w, "  --- script ---")

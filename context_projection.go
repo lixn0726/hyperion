@@ -57,16 +57,29 @@ func normalizeContextPolicy(p ContextPolicy, modelName string) resolvedContextPo
 	return resolvedContextPolicy{ContextPolicy: p, softTokens: softTokens, forceTokens: forceTokens}
 }
 
+// maxFirstSoftHardFoldTokens caps the estimated prompt size for which the
+// very first compaction (no m[0] baseline yet) may still HardFold directly.
+// Establishing m[0] in one fold preserves the stable cache-breakpoint prefix
+// that PassSoftDelta relies on, but only while the single summarizer call over
+// the evicted slice stays modest. Above this budget the first soft touch
+// routes to PassSoftDelta instead, minting m[1] compartments incrementally
+// (and summarizeCompartment additionally shards oversized slices), so a
+// 100K+ token evicted slice never becomes one giant summarizer request.
+const maxFirstSoftHardFoldTokens int64 = 32_768
+
 func classifyPass(policy resolvedContextPolicy, estimatedTotal int64, hasM0 bool, m1Body string, expired, modelSwitched bool) PassKind {
 	if policy.DisableAutoCompact {
 		return PassSteadyHit
 	}
 	m1Tokens := estimateTokensWith(m1Body, policy.TokenEstimator)
 	if (m1Body != "" && (expired || modelSwitched || m1Tokens > policy.ContextWindowTokens/20)) ||
-		estimatedTotal >= policy.forceTokens || (estimatedTotal >= policy.softTokens && !hasM0) {
+		estimatedTotal >= policy.forceTokens {
 		return PassHardFold
 	}
 	if estimatedTotal >= policy.softTokens {
+		if !hasM0 && estimatedTotal <= maxFirstSoftHardFoldTokens {
+			return PassHardFold
+		}
 		return PassSoftDelta
 	}
 	return PassSteadyHit
@@ -107,9 +120,21 @@ func estimateCallTokens(system string, messages []SequencedMessage) int64 {
 }
 
 func estimateCallTokensWith(system string, messages []SequencedMessage, estimator func(string) int64) int64 {
+	return estimateCallTokensWithTools(system, messages, nil, estimator)
+}
+
+// estimateCallTokensWithTools is estimateCallTokensWith plus the serialized
+// tool schemas, counted at (bytes+3)/4 so a large tools[] payload cannot
+// hide from compaction watermarks.
+func estimateCallTokensWithTools(system string, messages []SequencedMessage, tools []model.ToolDef, estimator func(string) int64) int64 {
 	total := estimateTokensWith(system, estimator)
 	for _, entry := range messages {
 		total = saturatingAddTokens(total, estimateMessageTokensWith(entry.Msg, nil, estimator))
+	}
+	for _, td := range tools {
+		if encoded, err := json.Marshal(td); err == nil && len(encoded) > 0 {
+			total = saturatingAddTokens(total, int64((len(encoded)+3)/4))
+		}
 	}
 	return total
 }
@@ -211,7 +236,17 @@ func buildArchivedMessageCandidate(seq, turn int, msg model.Message) (searchCand
 		return searchCandidate{}, false
 	}
 	ref := fmt.Sprintf("seq #%d (turn %d, %s)", seq, max(1, turn), roleLabel)
-	return searchCandidate{source: string(SearchSourceArchivedMessage), ref: ref, body: body, termFreq: freqs, docLen: docLen}, true
+	eventType := "assistant_message"
+	if isToolResult {
+		eventType = "tool_results"
+	} else if msg.Role == model.RoleUser {
+		eventType = "user_message"
+	}
+	return searchCandidate{
+		source: string(SearchSourceArchivedMessage), ref: ref, body: body,
+		eventType: eventType, turn: max(1, turn), seq: seq,
+		termFreq: freqs, docLen: docLen,
+	}, true
 }
 
 func countTermFreqs(text string) (map[string]int, int) {
@@ -459,16 +494,6 @@ func (s *traceArchiveScanner) consumeLine(rawLine []byte, lineNum int, evType st
 		seq := s.resolveSeq(ev.Seq)
 		s.unansweredCut, s.lastToolCallCut = -1, -1
 		s.appendIndexedMessage(seq, ev.Turn, model.Message{Role: model.RoleUser, Blocks: ev.Blocks})
-	case "compaction":
-		ev, err := decodeTraceEvent[compactionEvent](rawLine, lineNum)
-		if err != nil {
-			return err
-		}
-		seq := s.resolveSeq(cmp.Or(ev.Seq, rawSeq))
-		if s.unansweredCut >= 0 && (ev.FirstKeptSeq <= 0 || ev.FirstKeptSeq >= seq || s.unansweredSeq < ev.FirstKeptSeq) {
-			s.unansweredCut = -1
-		}
-		s.lastToolCallCut = -1
 	case "compartment":
 		ev, err := decodeTraceEvent[compartmentEvent](rawLine, lineNum)
 		if err != nil {
@@ -480,10 +505,34 @@ func (s *traceArchiveScanner) consumeLine(rawLine []byte, lineNum int, evType st
 		if err != nil {
 			return err
 		}
+		seq := max(1, s.autoSeq)
+		body := fmt.Sprintf(
+			"turn: %d\nsteps: %d\nstop_reason: %s\noutcome: %s\nerror: %s",
+			ev.Turn, ev.Steps, ev.StopReason, ev.Outcome, ev.Error,
+		)
+		ref := fmt.Sprintf("turn_summary (turn %d, seq #%d)", ev.Turn, seq)
 		if ev.Error != "" && s.unansweredCut >= 0 && s.unansweredCut <= len(s.entries) {
 			s.entries = s.entries[:s.unansweredCut]
 			s.unansweredCut = -1
 		}
+		s.appendIndexedEvent(seq, cmp.Or(ev.Type, "turn_summary"), ev.Turn, nil, ref, scrub.ScrubText(body), true)
+		s.lastToolCallCut = -1
+	case "compaction":
+		ev, err := decodeTraceEvent[compactionEvent](rawLine, lineNum)
+		if err != nil {
+			return err
+		}
+		seq := s.resolveSeq(cmp.Or(ev.Seq, rawSeq))
+		body := fmt.Sprintf(
+			"summary: %s\nfirst_kept_seq: %d\nbaseline_compartment_id: %d\ntokens_before: %d",
+			ev.Summary, ev.FirstKeptSeq, ev.BaselineCompartmentID, ev.TokensBefore,
+		)
+		ref := fmt.Sprintf("compaction (turn %d, seq #%d)", ev.Turn, seq)
+		s.appendIndexedEvent(seq, cmp.Or(ev.Type, "compaction"), ev.Turn, nil, ref, scrub.ScrubText(body), true)
+		if s.unansweredCut >= 0 && (ev.FirstKeptSeq <= 0 || ev.FirstKeptSeq >= seq || s.unansweredSeq < ev.FirstKeptSeq) {
+			s.unansweredCut = -1
+		}
+		s.lastToolCallCut = -1
 	case "code_step":
 		ev, err := decodeTraceEvent[codeStepEvent](rawLine, lineNum)
 		if err != nil {
@@ -500,7 +549,9 @@ func (s *traceArchiveScanner) consumeLine(rawLine []byte, lineNum int, evType st
 			strings.Join(ev.ChangedFiles, "\n"),
 		)
 		ref := fmt.Sprintf("step #%d (turn %d, seq #%d, exit=%d)", ev.Step, ev.Turn, seq, ev.ExitCode)
-		s.appendIndexedEvent(seq, ref, scrub.ScrubText(body))
+		paths := append([]string(nil), ev.ChangedFiles...)
+		paths = append(paths, ev.OutFile)
+		s.appendIndexedEvent(seq, cmp.Or(ev.Type, "code_step"), ev.Turn, paths, ref, scrub.ScrubText(body), false)
 	case "file_edit":
 		ev, err := decodeTraceEvent[fileEditEvent](rawLine, lineNum)
 		if err != nil {
@@ -510,7 +561,7 @@ func (s *traceArchiveScanner) consumeLine(rawLine []byte, lineNum int, evType st
 		path := scrub.ScrubText(ev.Path)
 		body := fmt.Sprintf("path: %s\nedits_applied: %d\nbytes_written: %d", path, ev.EditsApplied, ev.BytesWritten)
 		ref := fmt.Sprintf("file_edit %s (turn %d, step %d, seq #%d)", path, ev.Turn, ev.Step, seq)
-		s.appendIndexedEvent(seq, ref, scrub.ScrubText(body))
+		s.appendIndexedEvent(seq, cmp.Or(ev.Type, "file_edit"), ev.Turn, []string{path}, ref, scrub.ScrubText(body), false)
 	}
 	return nil
 }
@@ -524,7 +575,7 @@ func (s *traceArchiveScanner) appendIndexedMessage(seq, turn int, msg model.Mess
 	}
 }
 
-func (s *traceArchiveScanner) appendIndexedEvent(seq int, ref, body string) {
+func (s *traceArchiveScanner) appendIndexedEvent(seq int, eventType string, turn int, paths []string, ref, body string, filterOnly bool) {
 	if !s.collectEntries {
 		return
 	}
@@ -533,11 +584,16 @@ func (s *traceArchiveScanner) appendIndexedEvent(seq int, ref, body string) {
 		return
 	}
 	candidate := searchCandidate{
-		source:   string(SearchSourceTraceEvent),
-		ref:      scrub.ScrubText(ref),
-		body:     body,
-		termFreq: freqs,
-		docLen:   docLen,
+		source:     string(SearchSourceTraceEvent),
+		ref:        scrub.ScrubText(ref),
+		body:       body,
+		eventType:  eventType,
+		turn:       turn,
+		seq:        seq,
+		paths:      append([]string(nil), paths...),
+		filterOnly: filterOnly,
+		termFreq:   freqs,
+		docLen:     docLen,
 	}
 	s.entries = append(s.entries, indexedTraceCandidate{seq: seq, candidate: candidate})
 }

@@ -65,11 +65,17 @@ func inspectSeqRange(input HistorySearchInput, requestedStart, requestedEnd int,
 		return nil, fmt.Errorf("requested seq %d is in the active live tail (covered through seq %d)", requestedStart, input.CoveredThroughSeq)
 	}
 	if around {
-		requestedStart = max(1, requestedStart-2)
-		if requestedEnd > math.MaxInt-2 {
-			requestedEnd = math.MaxInt
-		} else {
-			requestedEnd += 2
+		// An exact seq:N returns only seq N by default; callers opt into
+		// neighbouring seqs explicitly via context_seqs (seq:A-B ranges
+		// never expand).
+		contextSeqs := min(max(input.ContextSeqs, 0), maxContextSeqs)
+		if contextSeqs > 0 {
+			requestedStart = max(1, requestedStart-contextSeqs)
+			if requestedEnd > math.MaxInt-contextSeqs {
+				requestedEnd = math.MaxInt
+			} else {
+				requestedEnd += contextSeqs
+			}
 		}
 	}
 	if input.CoveredThroughSeq > 0 {

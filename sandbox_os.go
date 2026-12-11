@@ -126,13 +126,15 @@ func buildDarwinSeatbeltProfile(req osSandboxRequest) (string, error) {
 			fmt.Fprintf(&b, "(allow file-write* (subpath \"%s\"))\n", escapeSBPLString(realWorkDir))
 		}
 		for _, extra := range expandSandboxPaths(req.Config.ExtraWritableDirs) {
-			fmt.Fprintf(&b, "(allow file-write* (subpath \"%s\"))\n", escapeSBPLString(extra))
+			b.WriteString(buildExtraWritableSeatbeltRule(extra))
 		}
 	}
 
 	// Block reading configured sensitive credential directories (e.g. ~/.ssh, ~/.aws, ~/.gnupg).
 	for _, denyDir := range expandSandboxPaths(req.Config.DenyReadDirs) {
-		fmt.Fprintf(&b, "(deny file-read-data (subpath \"%s\"))\n", escapeSBPLString(denyDir))
+		for _, variant := range sandboxPathVariants(denyDir) {
+			fmt.Fprintf(&b, "(deny file-read-data (subpath \"%s\"))\n", escapeSBPLString(variant))
+		}
 	}
 
 	if req.Config.NetworkAccess == NetworkAccessBridgeOnly {
@@ -164,15 +166,40 @@ func buildLinuxBwrapArgs(req osSandboxRequest, bin string, args []string) ([]str
 		"--tmpfs", "/tmp",
 		"--die-with-parent",
 	}
+	// In read-only mode /tmp is replaced with an isolated tmpfs. Re-bind the
+	// short-lived script directory read-only so the child can still read the
+	// script created before bubblewrap starts.
+	if req.Mode == SafetyModeReadOnly && strings.TrimSpace(req.ScriptPath) != "" {
+		if realScript, evalErr := filepath.EvalSymlinks(req.ScriptPath); evalErr == nil {
+			scriptDir := filepath.Dir(realScript)
+			for _, tmpDir := range resolveTempWritableDirs() {
+				if _, within := relWithinRoot(tmpDir, scriptDir); within {
+					bwrapArgs = append(bwrapArgs, "--ro-bind", scriptDir, scriptDir)
+					break
+				}
+			}
+		}
+	}
+	// A Go test workspace can itself live below /tmp. Since the read-only
+	// namespace masks /tmp with a tmpfs, re-bind that workspace read-only so
+	// its input files remain visible to the step.
+	if req.Mode == SafetyModeReadOnly && realWorkDir != "" {
+		for _, tmpDir := range resolveTempWritableDirs() {
+			if realWorkDir != filepath.Clean(tmpDir) {
+				if _, within := relWithinRoot(tmpDir, realWorkDir); within {
+					bwrapArgs = append(bwrapArgs, "--ro-bind", realWorkDir, realWorkDir)
+					break
+				}
+			}
+		}
+	}
 
 	if req.Mode != SafetyModeReadOnly {
 		if realWorkDir != "" {
 			bwrapArgs = append(bwrapArgs, "--bind", realWorkDir, realWorkDir)
 		}
 		for _, extra := range expandSandboxPaths(req.Config.ExtraWritableDirs) {
-			if _, statErr := os.Stat(extra); statErr == nil {
-				bwrapArgs = append(bwrapArgs, "--bind", extra, extra)
-			}
+			appendLinuxExtraWritableBind(&bwrapArgs, extra)
 		}
 	}
 
@@ -193,6 +220,118 @@ func buildLinuxBwrapArgs(req osSandboxRequest, bin string, args []string) ([]str
 	bwrapArgs = append(bwrapArgs, "--", bin)
 	bwrapArgs = append(bwrapArgs, args...)
 	return bwrapArgs, nil
+}
+
+// buildExtraWritableSeatbeltRule renders the Seatbelt allow rule for one
+// ExtraWritableDirs entry. Directories use (subpath ...) so everything below
+// them is writable. Files — including not-yet-created socket/log/json/pid
+// files such as betterwright's daemon.sock and daemon.log — use
+// (literal ...): empirically (sandbox-exec, macOS) a literal rule permits
+// creating the named file, appending to it, binding/unlinking a unix socket
+// at it, and renaming it (daemon.log -> daemon.log.1 rotation), while a
+// sibling file in the same parent directory stays denied. Emitting both the
+// path as given and its canonical form matters for not-yet-existing paths:
+// Seatbelt matches against the canonical path (e.g. /tmp -> /private/tmp),
+// and EvalSymlinks fails outright on a missing leaf.
+func buildExtraWritableSeatbeltRule(extra string) string {
+	variants := sandboxPathVariants(extra)
+	if len(variants) == 0 {
+		return ""
+	}
+	isDir := false
+	for _, variant := range variants {
+		if info, err := os.Stat(variant); err == nil && info.IsDir() {
+			isDir = true
+			break
+		}
+	}
+	filter := "subpath"
+	if !isDir && isSandboxFileLikePath(extra) {
+		filter = "literal"
+	}
+	var b strings.Builder
+	for _, variant := range variants {
+		fmt.Fprintf(&b, "(allow file-write* (%s \"%s\"))\n", filter, escapeSBPLString(variant))
+	}
+	return b.String()
+}
+
+// isSandboxFileLikePath reports whether a (possibly not yet existing) path
+// names a single file rather than a directory: any extension (.sock, .log,
+// .json, .1, ...) or a well-known extensionless file name.
+func isSandboxFileLikePath(p string) bool {
+	base := filepath.Base(strings.TrimSpace(p))
+	if base == "" || base == "." || base == "/" {
+		return false
+	}
+	if filepath.Ext(base) != "" {
+		return true
+	}
+	switch base {
+	case "daemon.sock", "daemon.pid":
+		return true
+	}
+	return strings.HasSuffix(base, ".sock") || strings.HasSuffix(base, ".pid")
+}
+
+// sandboxPathVariants returns the path plus its canonical form (deepest
+// existing ancestor resolved through symlinks, missing tail re-appended),
+// deduplicated. This is what lets Seatbelt rules for not-yet-created files
+// (daemon.sock, daemon.log) match even under a symlinked parent directory.
+func sandboxPathVariants(p string) []string {
+	cleaned := filepath.Clean(strings.TrimSpace(p))
+	if cleaned == "" || cleaned == "." {
+		return nil
+	}
+	out := []string{cleaned}
+	if canonical := canonicalizeSandboxPath(cleaned); canonical != cleaned {
+		out = append(out, canonical)
+	}
+	return out
+}
+
+func canonicalizeSandboxPath(p string) string {
+	head := filepath.Clean(p)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(head); err == nil {
+			head = resolved
+			break
+		}
+		parent := filepath.Dir(head)
+		if parent == head {
+			break
+		}
+		tail = append([]string{filepath.Base(head)}, tail...)
+		head = parent
+	}
+	parts := append([]string{head}, tail...)
+	return filepath.Join(parts...)
+}
+
+// appendLinuxExtraWritableBind adds bwrap bind mounts for one extra writable
+// path. Existing dirs/files bind directly. A not-yet-existing directory is
+// created (00600/0755 as the daemon itself would) and a not-yet-existing
+// file-like path gets an empty placeholder when its parent directory exists,
+// so the bind mount has a source; a missing parent is left unbound rather
+// than exposing the whole parent tree writable.
+func appendLinuxExtraWritableBind(bwrapArgs *[]string, extra string) {
+	if _, err := os.Stat(extra); err != nil {
+		if isSandboxFileLikePath(extra) {
+			parent := filepath.Dir(extra)
+			if info, statErr := os.Stat(parent); statErr != nil || !info.IsDir() {
+				return
+			}
+			f, createErr := os.OpenFile(extra, os.O_CREATE, 0o600)
+			if createErr != nil {
+				return
+			}
+			_ = f.Close()
+		} else if mkdirErr := os.MkdirAll(extra, 0o755); mkdirErr != nil {
+			return
+		}
+	}
+	*bwrapArgs = append(*bwrapArgs, "--bind", extra, extra)
 }
 
 func resolveTempWritableDirs() []string {

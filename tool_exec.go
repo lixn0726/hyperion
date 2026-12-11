@@ -1,6 +1,6 @@
 // tool_exec.go dispatches model tool batches while preserving the 1:1 tool_call <-> tool_result protocol invariant:
 //   - executeToolBatch: runs steering/ctx checks, dispatches ToolCallInterceptor middleware, and forward-completes 1:1 tool_results.
-//   - executeRunCodeCall: write-before-run trace scripts, per-step HostBridge token lifecycle, and step artifact registration.
+//   - executeRunCodeCall: short-lived sandbox execution, per-step HostBridge token lifecycle, and step artifact registration.
 //   - executeEditFileCall / executeSearchHistoryCall / extension tools: workspace-confined edits, archived history search, and custom extensions.
 package hyperion
 
@@ -203,7 +203,7 @@ func (s *Session) executeToolCall(ctx context.Context, turn int, call model.Bloc
 
 func (s *Session) executeExtensionOrUnknownTool(ctx context.Context, call model.Block) (model.Block, error) {
 	if s.extensions != nil {
-		if extensionHasTool(s.extensions, call.Name) {
+		if extensionHasTool(s.extensions, call.Name) && !s.isIntentExemptTool(call.Name) {
 			if _, err := validateToolIntent(call.Input); err != nil {
 				return toolErrBlock(call.ID, err.Error()), nil
 			}
@@ -252,10 +252,14 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 	}
 	timeout := resolveStepTimeout(args.TimeoutSec)
 
-	// Persist steps/NNN_<slug>.ts before running so timeouts or crashes still leave an auditable script.
-	scriptPath, outPath, relScript, err := s.trace.PrepareStepScript(turn, step, args.Intent, args.Code)
-	if err != nil {
-		return model.Block{}, err
+	// The sandbox owns the short-lived execution script. Trace storage keeps the
+	// source in assistant_message and only materializes large output sidecars.
+	relScript := ""
+	threshold := defaultStepOutputFileThresholdBytes
+	if s.contextMgr != nil {
+		if configured := s.contextMgr.stepOutputPersistThreshold(); configured > 0 && configured < threshold {
+			threshold = configured
+		}
 	}
 
 	turnID := formatTurnID(turn)
@@ -267,7 +271,7 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 		ToolCallID: call.ID,
 		Intent:     args.Intent,
 		Code:       args.Code,
-		ScriptPath: scriptPath,
+		ScriptPath: "",
 	})
 
 	// Pass PreludeCode even when HostBridge is nil so local runtime helpers like readSpan stay available.
@@ -276,7 +280,7 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 		Intent:      args.Intent,
 		Code:        args.Code,
 		WorkDir:     s.cfg.WorkDir,
-		ScriptPath:  scriptPath,
+		ScriptPath:  "",
 		PreludeCode: s.prelude.Code,
 		Timeout:     timeout,
 	}
@@ -314,13 +318,20 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 	if beforeSnap != nil {
 		res.ChangedFiles = diffWorkspaceSnapshots(beforeSnap, captureWorkspaceSnapshot(ctx, s.cfg.WorkDir))
 	}
-	if res.ScriptPath == "" && relScript != "" {
-		res.ScriptPath = relScript
+	scrubbedOut := scrub.ScrubText(res.Stdout)
+	scrubbedErr := scrub.ScrubText(res.Stderr)
+	outPath := ""
+	if shouldPersistStepOutput(scrubbedOut, scrubbedErr, res.Truncated, threshold) {
+		outPath = plannedStepOutputPath(s.TraceDir(), step, args.Intent)
 	}
 	_ = s.trace.RecordCallStepResult(call.ID, turn, step, args.Intent, relScript, outPath, res)
-	if outPath != "" && s.contextMgr != nil {
-		relOut := filepath.ToSlash(filepath.Join("steps", filepath.Base(outPath)))
-		outputBytes := len(scrub.ScrubText(res.Stdout)) + len(scrub.ScrubText(res.Stderr))
+	persistedOutPath := ""
+	if outPath != "" {
+		persistedOutPath = outPath
+	}
+	if persistedOutPath != "" && s.contextMgr != nil {
+		relOut := filepath.ToSlash(filepath.Join("steps", filepath.Base(persistedOutPath)))
+		outputBytes := len(scrubbedOut) + len(scrubbedErr)
 		s.contextMgr.RegisterToolArtifact(call.ID, ArchivedOutputRef{
 			OutFile:   relOut,
 			ByteCount: outputBytes,
@@ -335,14 +346,14 @@ func (s *Session) executeRunCodeCall(ctx context.Context, turn int, call model.B
 		Step:       step,
 		ToolCallID: call.ID,
 		Intent:     args.Intent,
-		ScriptPath: scriptPath,
+		ScriptPath: "",
 		Result:     &resCopy,
 	})
 
 	return model.Block{
 		Kind:      model.BlockToolResult,
 		ToolUseID: call.ID,
-		Text:      FormatToolResult(res, outPath),
+		Text:      FormatToolResult(res, persistedOutPath),
 		IsError:   res.ExitCode != 0 || res.TimedOut,
 	}, nil
 }
@@ -416,12 +427,9 @@ func (s *Session) executeEditFileCall(ctx context.Context, turn int, call model.
 }
 
 func (s *Session) executeSearchHistoryCall(ctx context.Context, call model.Block) (model.Block, error) {
-	var args searchHistoryArgs
-	if err := json.Unmarshal(call.Input, &args); err != nil {
-		return toolErrBlock(call.ID, fmt.Sprintf("invalid %s JSON arguments: %v", searchHistoryToolName, err)), nil
-	}
-	if strings.TrimSpace(args.Query) == "" && strings.TrimSpace(args.Ref) == "" && !args.ListWorkspaceSessions {
-		return toolErrBlock(call.ID, "missing required argument: query or ref"), nil
+	args, err := parseSearchHistoryArgs(call.Input)
+	if err != nil {
+		return toolErrBlock(call.ID, err.Error()), nil
 	}
 
 	s.incrementStep()
@@ -443,10 +451,13 @@ func (s *Session) executeSearchHistoryCall(ctx context.Context, call model.Block
 			TraceDir:  s.TraceDir(),
 		}
 	}
-	input.Ref, input.StartLine, input.EndLine = args.Ref, args.StartLine, args.EndLine
+	input.Ref, input.ContextSeqs, input.StartLine, input.EndLine = args.Ref, args.ContextSeqs, args.StartLine, args.EndLine
 	input.SessionScope = args.SessionScope
 	input.TargetSessionID = args.SessionID
 	input.ListWorkspaceSessions = args.ListWorkspaceSessions
+	input.EventType = args.EventType
+	input.PathGlob = args.PathGlob
+	input.TurnRange = args.TurnRange
 	input.WorkspaceTraceRoot = s.cfg.TraceDir
 	input.WorkspaceDir = s.cfg.WorkDir
 	input.CurrentSessionID = s.cfg.SessionID
@@ -464,6 +475,9 @@ func (s *Session) executeSearchHistoryCall(ctx context.Context, call model.Block
 	}
 	if args.ListWorkspaceSessions {
 		label = "workspace sessions"
+	}
+	if strings.TrimSpace(label) == "" {
+		label = "filtered history"
 	}
 	return model.Block{
 		Kind:      model.BlockToolResult,
@@ -522,11 +536,13 @@ func scrubToolInputJSON(raw json.RawMessage) json.RawMessage {
 
 func formatAppliedEditResult(applied AppliedFileEdit) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "path: %s\n", applied.RelPath)
 	if applied.Created {
-		fmt.Fprintf(&b, "created: true\nbytes_written: %d", applied.BytesWritten)
+		fmt.Fprintf(&b, "path: %s\ncreated: true\nbytes_written: %d", applied.RelPath, applied.BytesWritten)
+		if applied.CreatedParentDir != "" {
+			fmt.Fprintf(&b, "\n(created new directory %s)", applied.CreatedParentDir)
+		}
 	} else {
-		fmt.Fprintf(&b, "edits_applied: %d\nbytes_written: %d", applied.EditsApplied, applied.BytesWritten)
+		fmt.Fprintf(&b, "path: %s\nedits_applied: %d\nbytes_written: %d", applied.RelPath, applied.EditsApplied, applied.BytesWritten)
 	}
 	if strings.TrimSpace(applied.Diff) != "" {
 		b.WriteString("\n\n")

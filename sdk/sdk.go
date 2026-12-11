@@ -113,9 +113,24 @@ func createSessionWithOptions(
 		modelHint = strings.TrimSpace(target.ResumeMeta.Model)
 	}
 
-	client, modelRT, provider, displayModel, requestModel, modelFallback, err := resolveSessionModel(svc, o, modelHint)
+	client, modelRT, provider, displayModel, requestModel, modelSpec, modelFallback, err := resolveSessionModel(svc, o, modelHint)
 	if err != nil {
 		return nil, err
+	}
+	// Seed the compaction window from the resolved catalog spec so thresholds track the
+	// model that is actually serving the session instead of a name-based guess. An explicit
+	// ContextPolicy window still wins.
+	if contextPolicy.ContextWindowTokens <= 0 && modelSpec.ContextWindow > 0 {
+		contextPolicy.ContextWindowTokens = modelSpec.ContextWindow
+	} else if contextPolicy.ContextWindowTokens <= 0 && modelSpec.ContextWindow <= 0 && o.ModelClient == nil {
+		// No catalog window and no explicit policy: compaction falls back to the
+		// name-based 200K heuristic in normalizeContextPolicy. Surface that so a
+		// wrongly seeded threshold (e.g. a 1M model compacting at 150K) is diagnosable instead of silent.
+		diags = append(diags, Diagnostic{
+			Severity: SeverityWarning,
+			Source:   "model-runtime",
+			Message:  fmt.Sprintf("hyperion/sdk: model %q has no catalog context window; compaction will use the name-based fallback window (200K heuristic) — set a catalog ContextWindow or an explicit ContextPolicy to override", cmp.Or(requestModel, displayModel)),
+		})
 	}
 	if modelFallback != "" {
 		diags = append(diags, Diagnostic{
@@ -336,7 +351,7 @@ func resolveSessionModel(
 	svc *Services,
 	o Options,
 	modelHint string,
-) (client model.Client, modelRT *ModelRuntime, provider, displayModel, requestModel, fallbackMsg string, err error) {
+) (client model.Client, modelRT *ModelRuntime, provider, displayModel, requestModel string, spec ModelSpec, fallbackMsg string, err error) {
 	modelRT = o.ModelRuntime
 	if modelRT == nil {
 		modelRT = svc.ModelRuntime
@@ -348,11 +363,11 @@ func resolveSessionModel(
 		if modelName == "" {
 			modelName = resolveDefaultModelName(provider, "")
 		}
-		return o.ModelClient, modelRT, provider, modelName, modelName, "", nil
+		return o.ModelClient, modelRT, provider, modelName, modelName, ModelSpec{}, "", nil
 	}
 
 	if modelRT == nil {
-		return nil, nil, "", "", "", "", errors.New("hyperion/sdk: model runtime or explicit model client is required")
+		return nil, nil, "", "", "", ModelSpec{}, "", errors.New("hyperion/sdk: model runtime or explicit model client is required")
 	}
 
 	reqProvider := strings.TrimSpace(o.Provider)
@@ -373,13 +388,13 @@ func resolveSessionModel(
 		APIKeySet:  o.apiKeySet || strings.TrimSpace(o.APIKey) != "",
 	})
 	if err != nil {
-		return nil, nil, "", "", "", "", err
+		return nil, nil, "", "", "", ModelSpec{}, "", err
 	}
 	client, err = modelRT.BuildClient(resolved)
 	if err != nil {
-		return nil, nil, "", "", "", "", err
+		return nil, nil, "", "", "", ModelSpec{}, "", err
 	}
-	return client, modelRT, resolved.Provider, resolved.DisplayModel, resolved.RequestModel, resolved.FallbackMessage, nil
+	return client, modelRT, resolved.Provider, resolved.DisplayModel, resolved.RequestModel, resolved.Spec, resolved.FallbackMessage, nil
 }
 
 func combineSessionResources(

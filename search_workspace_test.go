@@ -758,3 +758,86 @@ func TestReadOnlyRunTurnRecallsAcrossWorkspaceSessions(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceSummaryTriageRanksMetadataAndBackfillsRecentSessions(t *testing.T) {
+	root, work := t.TempDir(), t.TempDir()
+	for index := 0; index < maxWorkspaceSearchSessions+4; index++ {
+		id := fmt.Sprintf("session-%02d", index)
+		writer := createWorkspaceTrace(t, root, id, work, "ordinary prompt")
+		if index == maxWorkspaceSearchSessions+3 {
+			if err := writer.RecordFileEdit(FileEditRecord{Turn: 1, Step: 1, Path: "src/needle.go"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		closeTrace(t, writer)
+	}
+	summaries, err := listWorkspaceSummaries(root, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	triaged := triageWorkspaceSummaries(summaries, HistorySearchInput{Query: "needle", WorkspaceDir: work})
+	if len(triaged) != maxWorkspaceSearchSessions {
+		t.Fatalf("triage returned %d sessions, want %d", len(triaged), maxWorkspaceSearchSessions)
+	}
+	if triaged[0].summary.SessionID != "session-35" {
+		t.Fatalf("metadata match should be scanned first, got %q", triaged[0].summary.SessionID)
+	}
+	seen := make(map[string]bool, len(triaged))
+	for _, candidate := range triaged {
+		seen[candidate.summary.SessionID] = true
+	}
+	if len(seen) != maxWorkspaceSearchSessions {
+		t.Fatalf("triage returned duplicate sessions: %+v", triaged)
+	}
+}
+
+func TestWorkspaceStructuredFiltersPropagateToPersistedSessions(t *testing.T) {
+	root, work := t.TempDir(), t.TempDir()
+	writer := createWorkspaceTrace(t, root, "filtered-session", work, "unrelated prompt")
+	if err := writer.RecordFileEdit(FileEditRecord{Turn: 1, Step: 1, Path: "src/filtered.go", EditsApplied: 1}); err != nil {
+		t.Fatal(err)
+	}
+	closeTrace(t, writer)
+	hits, err := SearchSessionHistory(HistorySearchInput{
+		SessionScope: "workspace", WorkspaceTraceRoot: root, WorkspaceDir: work,
+		CurrentSessionID: "current-session", EventType: "file_edit", PathGlob: "src/*.go", TurnRange: "1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) == 0 || hits[0].Source != SearchSourceTraceEvent || !strings.Contains(hits[0].Ref, "filtered-session") {
+		t.Fatalf("query-less structured workspace filter did not reach persisted trace candidates: %+v", hits)
+	}
+}
+
+func TestWorkspaceSummaryTriageRecallsOldSessionForQueryAndPath(t *testing.T) {
+	root, work := t.TempDir(), t.TempDir()
+	matchingID := "session-03"
+	for index := 0; index < maxWorkspaceSearchSessions+12; index++ {
+		id := fmt.Sprintf("session-%02d", index)
+		prompt := "ordinary workspace prompt"
+		if id == matchingID {
+			prompt = "deep triage needle"
+		}
+		writer := createWorkspaceTrace(t, root, id, work, prompt)
+		if id == matchingID {
+			if err := writer.RecordFileEdit(FileEditRecord{Turn: 1, Step: 1, Path: "src/old-match.go", EditsApplied: 1}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		closeTrace(t, writer)
+	}
+
+	queryHits, err := SearchSessionHistory(HistorySearchInput{
+		Query: "deep triage needle", SessionScope: "workspace", WorkspaceTraceRoot: root, WorkspaceDir: work,
+	})
+	if err != nil || len(queryHits) == 0 || !strings.Contains(queryHits[0].Ref, matchingID) {
+		t.Fatalf("old summary match was not recalled by query triage: hits=%+v err=%v", queryHits, err)
+	}
+	pathHits, err := SearchSessionHistory(HistorySearchInput{
+		SessionScope: "workspace", WorkspaceTraceRoot: root, WorkspaceDir: work, PathGlob: "**/old-match.go",
+	})
+	if err != nil || len(pathHits) == 0 || !strings.Contains(pathHits[0].Ref, matchingID) {
+		t.Fatalf("old summary match was not recalled by path triage: hits=%+v err=%v", pathHits, err)
+	}
+}

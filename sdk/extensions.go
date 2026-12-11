@@ -24,7 +24,11 @@ type ToolSpec struct {
 	Description      string
 	Parameters       map[string]any
 	PromptGuidelines []string
-	Execute          ToolHandler
+	// Direct marks the tool as a first-class direct LLM tool (e.g. from
+	// ManagedBridge.DirectLLMTools): hyperion then skips required-`intent`
+	// injection/enforcement and the host schema is advertised verbatim.
+	Direct  bool
+	Execute ToolHandler
 }
 
 type toolExtension struct {
@@ -32,12 +36,14 @@ type toolExtension struct {
 	defs       []model.ToolDef
 	handlers   map[string]ToolHandler
 	guidelines []string
+	direct     []string
 }
 
 var (
 	_ hyperion.Extension                  = (*toolExtension)(nil)
 	_ hyperion.ToolExecutor               = (*toolExtension)(nil)
 	_ hyperion.PromptGuidelineContributor = (*toolExtension)(nil)
+	_ hyperion.IntentExemptToolProvider   = (*toolExtension)(nil)
 )
 
 // NewToolExtension bundles one or more ToolSpecs into a single hyperion.Extension
@@ -64,6 +70,9 @@ func NewToolExtension(name string, tools ...ToolSpec) hyperion.Extension {
 		})
 		if toolName != "" {
 			ext.handlers[toolName] = spec.Execute
+			if spec.Direct {
+				ext.direct = append(ext.direct, toolName)
+			}
 		}
 		for _, g := range spec.PromptGuidelines {
 			if trimmed := strings.TrimSpace(g); trimmed != "" {
@@ -93,6 +102,12 @@ func (e *toolExtension) Name() string { return e.name }
 
 func (e *toolExtension) SystemPromptGuidelines() []string {
 	return slices.Clone(e.guidelines)
+}
+
+// IntentExemptToolNames implements hyperion.IntentExemptToolProvider:
+// direct tools keep their host schema and need no required `intent`.
+func (e *toolExtension) IntentExemptToolNames() []string {
+	return slices.Clone(e.direct)
 }
 
 func (e *toolExtension) Tools() []model.ToolDef {

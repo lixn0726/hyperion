@@ -12,22 +12,42 @@ import (
 )
 
 func freezeStaleToolOutputs(messages []SequencedMessage, coveredThroughSeq int, artifacts map[string]ArchivedOutputRef, frozen map[string]string, archiveOutputBytes, keepRecentRawSteps int) {
+	toolNameByID := make(map[string]string)
 	var toolResultIndices []int
 	for idx, entry := range messages {
-		if len(artifacts) > 0 && entry.Seq > coveredThroughSeq && hasToolResultBlock(entry.Msg) {
+		for _, blk := range entry.Msg.Blocks {
+			if blk.Kind == model.BlockToolCall && blk.ID != "" {
+				toolNameByID[blk.ID] = blk.Name
+			}
+		}
+		if entry.Seq > coveredThroughSeq && hasToolResultBlock(entry.Msg) {
 			toolResultIndices = append(toolResultIndices, idx)
 		}
 	}
-	var staleBlocks []model.Block
-	for i := 0; i < len(toolResultIndices)-keepRecentRawSteps; i++ {
-		staleBlocks = append(staleBlocks, messages[toolResultIndices[i]].Msg.Blocks...)
-	}
-	for _, blk := range staleBlocks {
-		ref, registered := artifacts[blk.ToolUseID]
-		if _, exists := frozen[blk.ToolUseID]; exists || blk.Kind != model.BlockToolResult || blk.ToolUseID == "" || !registered || ref.OutFile == "" || len(blk.Text) < archiveOutputBytes {
-			continue
+	for pos, idx := range toolResultIndices {
+		stepsSince := len(toolResultIndices) - 1 - pos // 0 = most recent tool step
+		for _, blk := range messages[idx].Msg.Blocks {
+			if _, exists := frozen[blk.ToolUseID]; exists || blk.Kind != model.BlockToolResult || blk.ToolUseID == "" {
+				continue
+			}
+			if toolNameByID[blk.ToolUseID] == searchHistoryToolName {
+				// search_history payloads are re-derivable via query/ref, so
+				// decay large ones aggressively (see decay.go) regardless of
+				// whether any step-output artifacts are registered.
+				if stepsSince >= searchHistoryDecayKeepRecentSteps && len(blk.Text) >= searchHistoryDecayMinBytes {
+					frozen[blk.ToolUseID] = searchHistoryResultStub(blk.Text)
+				}
+				continue
+			}
+			if pos >= len(toolResultIndices)-keepRecentRawSteps {
+				continue
+			}
+			ref, registered := artifacts[blk.ToolUseID]
+			if !registered || ref.OutFile == "" || len(blk.Text) < archiveOutputBytes {
+				continue
+			}
+			frozen[blk.ToolUseID] = fmt.Sprintf("[step output archived (%d bytes) -> %s; inspect via search_history or run_code if needed]", cmp.Or(ref.ByteCount, len(blk.Text)), ref.OutFile)
 		}
-		frozen[blk.ToolUseID] = fmt.Sprintf("[step output archived (%d bytes) -> %s; inspect via search_history or run_code if needed]", cmp.Or(ref.ByteCount, len(blk.Text)), ref.OutFile)
 	}
 }
 
@@ -79,7 +99,7 @@ func renderProjectedMessages(sessionEnvHeader, m0Body, m1Body string, coveredThr
 	for i := range cloned {
 		applyFrozenBlocks(cloned[i].Msg.Blocks, frozen)
 	}
-	if m0Body == "" && m1Body == "" {
+	if m0Body == "" && m1Body == "" && coveredThroughSeq <= 0 {
 		return cloned
 	}
 	var out []SequencedMessage
@@ -242,7 +262,7 @@ func (cm *ContextManager) BuildHistorySearchInput(
 	if cm == nil {
 		return HistorySearchInput{Query: query, Limit: limit, TraceFile: traceFile, TraceDir: traceDir}
 	}
-	policy := normalizeContextPolicy(cm.policy, cm.lastRenderedModel)
+	policy := normalizeContextPolicy(cm.contextPolicy(), cm.lastRenderedModel)
 	activeTiers, _ := ComputeCompartmentTiersWithEstimator(cm.m0Compartments, policy.HistoryBudgetTokens, policy.TokenEstimator)
 	for _, seg := range cm.m1Compartments {
 		activeTiers[seg.ID] = TierP1

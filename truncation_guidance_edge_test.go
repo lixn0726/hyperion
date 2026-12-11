@@ -39,7 +39,7 @@ func truncEdgeFixture(t *testing.T, stdout, stderr string) (preview, onDisk, tra
 
 func truncNoticeCoords(preview, stream string) (rel string, start, end int, ok bool) {
 	for _, line := range strings.Split(preview, "\n") {
-		if !strings.Contains(line, "... ["+stream+" truncated at 12 KiB") {
+		if !strings.Contains(line, "... ["+stream+" truncated at 32 KiB") {
 			continue
 		}
 		m := truncHintCoordsRe.FindStringSubmatch(line)
@@ -104,11 +104,11 @@ func TestTruncationHintCoordinatesEdgeCases(t *testing.T) {
 		stdoutRows, stderrRows int
 		stdoutNoTrailingNL     bool
 	}{
-		{"stderr_truncated_short_stdout", 5, 1000, false},
-		{"both_streams_truncated", 1000, 1000, false},
-		{"stdout_without_trailing_newline", 1000, 1000, true},
-		{"empty_stdout_stderr_truncated", 0, 1000, false},
-		{"stdout_truncated_short_stderr", 1000, 3, false},
+		{"stderr_truncated_short_stdout", 5, 1500, false},
+		{"both_streams_truncated", 1500, 1500, false},
+		{"stdout_without_trailing_newline", 1500, 1500, true},
+		{"empty_stdout_stderr_truncated", 0, 1500, false},
+		{"stdout_truncated_short_stderr", 1500, 3, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stdout := truncRows("OUT", tc.stdoutRows, tc.stdoutNoTrailingNL)
@@ -121,7 +121,7 @@ func TestTruncationHintCoordinatesEdgeCases(t *testing.T) {
 				if s.bytes > maxToolStreamBytes {
 					truncCheckStream(t, preview, onDisk, traceDir, s.stream, s.prefix, s.rows)
 				} else if _, _, _, ok := truncNoticeCoords(preview, s.stream); ok {
-					t.Fatalf("%s is under 12 KiB but has a truncation notice", s.stream)
+					t.Fatalf("%s is under 32 KiB but has a truncation notice", s.stream)
 				}
 			}
 		})

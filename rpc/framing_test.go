@@ -131,6 +131,66 @@ func TestFrameWriterConcurrentSerializationAndCompaction(t *testing.T) {
 	}
 }
 
+// TestFrameWriterReusedBufferMatchesMarshal pins the reusable encode buffer to
+// the exact bytes json.Marshal would produce, with no leakage between frames.
+func TestFrameWriterReusedBufferMatchesMarshal(t *testing.T) {
+	var buf bytes.Buffer
+	fw := NewFrameWriter(&buf)
+
+	frames := []any{
+		TextDeltaEvent{Type: EventTypeTextDelta, TS: "2026-11-29T13:15:00Z", TurnID: "t1", Turn: 1, Delta: "a<b>&c"},
+		NoticeEvent{Type: EventTypeNotice, Text: "line\nbreak \u2028 sep"},
+		map[string]string{"type": "protocol_frame"},
+		Response{ID: "r1", Type: EventTypeResponse, Command: CmdGetState, Success: true},
+	}
+	for i, frame := range frames {
+		if err := fw.WriteJSON(frame); err != nil {
+			t.Fatalf("frame %d: WriteJSON: %v", i, err)
+		}
+		want, err := json.Marshal(frame)
+		if err != nil {
+			t.Fatalf("frame %d: json.Marshal: %v", i, err)
+		}
+		remaining := buf.Bytes()
+		if len(remaining) == 0 || remaining[len(remaining)-1] != '\n' {
+			t.Fatalf("frame %d: frame is not newline terminated", i)
+		}
+		// The newest frame starts right after the previous terminating newline.
+		start := bytes.LastIndexByte(remaining[:len(remaining)-1], '\n') + 1
+		line := remaining[start:]
+		if !bytes.Equal(line, append(want, '\n')) {
+			t.Fatalf("frame %d mismatch:\n got: %q\nwant: %q", i, line, append(want, '\n'))
+		}
+		if !bytes.Equal(fw.buf.Bytes(), line) {
+			t.Fatalf("frame %d: reusable buffer holds %d bytes, want exactly this frame (%d)", i, fw.buf.Len(), len(line))
+		}
+	}
+}
+
+// TestFrameWriterDropsOversizedBuffer proves a single huge frame does not pin
+// its capacity for the lifetime of the writer.
+func TestFrameWriterDropsOversizedBuffer(t *testing.T) {
+	var buf bytes.Buffer
+	fw := NewFrameWriter(&buf)
+
+	big := TextDeltaEvent{Type: EventTypeTextDelta, Delta: strings.Repeat("x", 200<<10)}
+	if err := fw.WriteJSON(big); err != nil {
+		t.Fatalf("WriteJSON(big): %v", err)
+	}
+	if fw.buf.Cap() > frameWriterMaxRetainedBuffer {
+		t.Fatalf("reusable buffer kept %d bytes of capacity after oversized frame", fw.buf.Cap())
+	}
+	if err := fw.WriteJSON(map[string]string{"type": "small"}); err != nil {
+		t.Fatalf("WriteJSON(small): %v", err)
+	}
+	fr := NewFrameReader(&buf, DefaultMaxLineLen)
+	for i := 0; i < 2; i++ {
+		if _, err := fr.ReadFrame(); err != nil {
+			t.Fatalf("frame %d: ReadFrame: %v", i, err)
+		}
+	}
+}
+
 func TestStdoutGuardRedirectsStdoutToStderr(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix fd dup behavior tested on unix")

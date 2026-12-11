@@ -55,6 +55,16 @@ type CompactionRecord struct {
 	Usage                 *model.Usage `json:"usage,omitempty"`
 }
 
+// NoticeRecord captures a lightweight user-facing notice persisted to trace.jsonl
+// so history replay can render it as a muted notice row (e.g. a text-only
+// continuation fuse stop). It never enters model context.
+type NoticeRecord struct {
+	Seq  int    `json:"seq,omitempty"`
+	Turn int    `json:"turn,omitempty"`
+	Code string `json:"code,omitempty"`
+	Text string `json:"text"`
+}
+
 // ModelChangeRecord captures a mid-session or resume-time model/reasoning override.
 type ModelChangeRecord struct {
 	Turn            int    `json:"turn,omitempty"`
@@ -163,9 +173,6 @@ func OpenTraceWriter(rootDir, sessionID string) (*TraceWriter, error) {
 	if fileStat.IsDir() {
 		return nil, fmt.Errorf("trace path %q is a directory", filePath)
 	}
-	if err := os.MkdirAll(stepsDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create trace steps dir: %w", err)
-	}
 	if err := sanitizeTraceTail(filePath); err != nil {
 		return nil, err
 	}
@@ -248,6 +255,16 @@ func (w *TraceWriter) SetDumpLLMRequests(enabled bool) {
 	w.dumpLLMRequests = enabled
 }
 
+// plannedStepOutputPath returns the sidecar path reserved for a step's output.
+// The caller decides whether the result is large enough to materialize there.
+func plannedStepOutputPath(traceDir string, step int, intent string) string {
+	if strings.TrimSpace(traceDir) == "" {
+		return ""
+	}
+	name := fmt.Sprintf("%03d_%s.out.txt", step, slugifyIntent(intent))
+	return filepath.Join(traceDir, "steps", name)
+}
+
 // PrepareStepScript writes a numbered, replayable TypeScript file for a code
 // step and returns its full script path, output file path, and relative script path.
 func (w *TraceWriter) PrepareStepScript(turn, step int, intent, code string) (scriptPath, outPath, relScript string, err error) {
@@ -261,6 +278,9 @@ func (w *TraceWriter) PrepareStepScript(turn, step int, intent, code string) (sc
 	defer w.mu.Unlock()
 	if err := w.ensureFlushedLocked(); err != nil {
 		return "", "", "", err
+	}
+	if err := os.MkdirAll(w.stepsDir, 0o700); err != nil {
+		return "", "", "", fmt.Errorf("create trace steps dir: %w", err)
 	}
 	hasPrelude, err := w.ensureStepPreludeLocked()
 	if err != nil {
@@ -287,24 +307,28 @@ func (w *TraceWriter) RecordCallStepResult(toolUseID string, turn, step int, int
 	for i := range changedFiles {
 		changedFiles[i] = scrub.ScrubText(strings.TrimSpace(changedFiles[i]))
 	}
+	persistedOutPath := ""
 	if outPath != "" {
 		if err := w.writeStepOutput(outPath, formatStepOutputFile(res, scrubbedOut, scrubbedErr)); err != nil {
 			return err
 		}
+		persistedOutPath = outPath
 	}
 
 	ts := time.Now().UTC()
 	innerExitCode, innerSource, cmdCount := resolveInnerExitCode(res, scrubbedOut)
+	innerTimedOut := resolveInnerTimedOut(res, scrubbedOut)
 	ev := codeStepEvent{
 		Type: "code_step", TS: ts.Format(time.RFC3339Nano), Turn: turn, Step: step,
 		ToolUseID:           scrub.ScrubText(strings.TrimSpace(toolUseID)),
 		Intent:              scrub.ScrubText(singleLine(intent)),
 		Script:              relScript,
-		OutFile:             w.relativeTracePath(outPath),
+		OutFile:             w.relativeTracePath(persistedOutPath),
 		OutputBytes:         len(scrubbedOut) + len(scrubbedErr),
 		ExitCode:            res.ExitCode,
 		InnerExitCode:       innerExitCode,
 		InnerExitCodeSource: innerSource,
+		InnerTimedOut:       innerTimedOut,
 		CmdCount:            cmdCount,
 		DurationMS:          res.Duration.Milliseconds(),
 		TimedOut:            res.TimedOut,
@@ -319,6 +343,19 @@ func (w *TraceWriter) RecordCallStepResult(toolUseID string, turn, step int, int
 		}
 		return ev, nil
 	}, false)
+}
+
+// shouldPersistStepOutput keeps short successful results inline while retaining
+// a searchable sidecar for large or truncated streams.
+//
+// The sidecar is not only read back by search_history: it is the target a stale
+// tool result's placeholder points at, so any output that may later be frozen
+// needs one on disk. See defaultStepOutputFileThresholdBytes.
+func shouldPersistStepOutput(scrubbedOut, scrubbedErr string, truncated bool, thresholdBytes int) bool {
+	if thresholdBytes <= 0 {
+		thresholdBytes = defaultStepOutputFileThresholdBytes
+	}
+	return truncated || len(scrubbedOut)+len(scrubbedErr) > thresholdBytes
 }
 
 // resolveInnerExitCode determines the inner runCmd exit code for a code step.
@@ -345,6 +382,37 @@ func resolveInnerExitCode(res ExecResult, scrubbedOut string) (inner *int, sourc
 		return code, "stdout", 0
 	}
 	return nil, "", 0
+}
+
+// resolveInnerTimedOut reports whether an inner runCmd call hit its own
+// `timeoutMs` deadline while the outer script still exited normally, so the
+// trace distinguishes "step timed out" from "one command inside the step timed
+// out". The structured HYPERION_CMD_LOG side-channel wins; stdout scraping is
+// only the fallback for sandboxes without it.
+func resolveInnerTimedOut(res ExecResult, scrubbedOut string) bool {
+	for _, cmd := range res.CmdResults {
+		if cmd.TimedOut {
+			return true
+		}
+	}
+	if len(res.CmdResults) > 0 {
+		return false
+	}
+	return parseInnerTimedOut(scrubbedOut)
+}
+
+// parseInnerTimedOut looks for runCmd's own "[cmd] exit_code=... timed_out=true"
+// header at a line start. Best-effort: a script that never printed a runCmd
+// result (or that cats an old .out.txt) yields no signal, never a false positive
+// from truncated mid-line text.
+func parseInnerTimedOut(stdout string) bool {
+	const marker = "[cmd] "
+	for _, line := range strings.Split(stdout, "\n") {
+		if strings.HasPrefix(line, marker) && strings.Contains(line, " timed_out=true") {
+			return true
+		}
+	}
+	return false
 }
 
 // parseInnerExitCode extracts the exit code of the last runCmd invocation from
@@ -416,6 +484,9 @@ func (w *TraceWriter) writeStepOutput(outPath, body string) error {
 	defer w.mu.Unlock()
 	if err := w.ensureFlushedLocked(); err != nil {
 		return err
+	}
+	if err := os.MkdirAll(w.stepsDir, 0o700); err != nil {
+		return fmt.Errorf("create trace steps dir: %w", err)
 	}
 	if err := os.WriteFile(outPath, []byte(body), 0o600); err != nil {
 		return fmt.Errorf("write step output: %w", err)
@@ -637,6 +708,26 @@ func (w *TraceWriter) RecordCompaction(rec CompactionRecord) error {
 	}, true)
 }
 
+// RecordNotice appends a lightweight notice event to trace.jsonl for history replay.
+func (w *TraceWriter) RecordNotice(rec NoticeRecord) error {
+	if strings.TrimSpace(rec.Text) == "" {
+		return errors.New("notice text is required")
+	}
+	ts := time.Now().UTC()
+	rec.Text = scrub.ScrubText(rec.Text)
+	rec.Code = scrub.ScrubText(rec.Code)
+	return w.appendEvent(func() (any, error) {
+		if rec.Seq <= 0 {
+			rec.Seq = w.nextSeq
+			w.nextSeq++
+		} else if rec.Seq >= w.nextSeq {
+			w.nextSeq = rec.Seq + 1
+		}
+		w.turns, w.updatedAt = max(w.turns, rec.Turn), ts
+		return noticeEvent{Type: "notice", TS: ts.Format(time.RFC3339Nano), NoticeRecord: rec}, nil
+	}, false)
+}
+
 // RecordCompartment scrubs fidelity tiers, appends a compartment event to trace.jsonl,
 // and refreshes summary.json immediately when summarizer token usage is recorded.
 func (w *TraceWriter) RecordCompartment(seg Compartment) error {
@@ -724,8 +815,8 @@ func (w *TraceWriter) ensureFlushedLocked() error {
 	if w.flushed {
 		return nil
 	}
-	if err := os.MkdirAll(w.stepsDir, 0o700); err != nil {
-		return fmt.Errorf("create trace steps dir: %w", err)
+	if err := os.MkdirAll(w.dir, 0o700); err != nil {
+		return fmt.Errorf("create trace dir: %w", err)
 	}
 	if len(w.pendingPrompt) > 0 {
 		promptPath := filepath.Join(w.dir, promptSnapshotFile)

@@ -29,6 +29,7 @@ type AnthropicClient struct {
 	BaseURL           string
 	Headers           map[string]string
 	HTTPClient        *http.Client
+	FirstByteTimeout  time.Duration
 	StreamIdleTimeout time.Duration
 }
 
@@ -49,14 +50,26 @@ func (c *AnthropicClient) Stream(ctx context.Context, req Request, onEvent func(
 	}
 	headers := mergeRequestHeaders(req.SessionID, false, c.Headers, required)
 
-	resp, err := openSSEStream(ctx, c.HTTPClient, resolveAnthropicEndpoint(c.BaseURL), headers, payload)
+	firstByteTimeout := resolveFirstByteTimeout(c.FirstByteTimeout)
+	started := time.Now()
+	resp, err := openSSEStream(ctx, c.HTTPClient, resolveAnthropicEndpoint(c.BaseURL), headers, payload, firstByteTimeout)
 	if err != nil {
 		return Response{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	remainingFirstByte := firstByteTimeout
+	if firstByteTimeout > 0 {
+		remainingFirstByte -= time.Since(started)
+		if remainingFirstByte <= 0 {
+			return Response{}, &streamTransportError{
+				msg:   fmt.Sprintf("sse first byte timeout (%s) waiting for data event", firstByteTimeout),
+				cause: ErrFirstByteTimeout,
+			}
+		}
+	}
 
 	state := newAnthropicStreamState(onEvent)
-	if err := readSSEBody(ctx, resp.Body, resolveStreamIdleTimeout(c.StreamIdleTimeout), state.consumeEvent); err != nil {
+	if err := readSSEBody(ctx, resp.Body, resolveStreamIdleTimeout(c.StreamIdleTimeout), state.consumeEvent, remainingFirstByte); err != nil {
 		return Response{}, err
 	}
 	return state.finalize(), nil
@@ -552,7 +565,10 @@ func (s *anthropicStreamState) onMessageDelta(rawJSON string) error {
 			StopReason string `json:"stop_reason"`
 		} `json:"delta"`
 		Usage struct {
-			OutputTokens int64 `json:"output_tokens"`
+			InputTokens              *int64 `json:"input_tokens"`
+			CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+			OutputTokens             *int64 `json:"output_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal([]byte(rawJSON), &ev); err != nil {
@@ -561,8 +577,19 @@ func (s *anthropicStreamState) onMessageDelta(rawJSON string) error {
 	if ev.Delta.StopReason != "" {
 		s.stopReason = ev.Delta.StopReason
 	}
-	if ev.Usage.OutputTokens > 0 {
-		s.usage.OutputTokens = ev.Usage.OutputTokens
+	// Gateways translating /v1/chat/completions -> /v1/messages report the real usage here,
+	// overriding message_start estimates; standard Anthropic streams omit these fields.
+	if ev.Usage.InputTokens != nil {
+		s.usage.InputTokens = *ev.Usage.InputTokens
+	}
+	if ev.Usage.CacheReadInputTokens != nil {
+		s.usage.CacheReadTokens = *ev.Usage.CacheReadInputTokens
+	}
+	if ev.Usage.CacheCreationInputTokens != nil {
+		s.usage.CacheWriteTokens = *ev.Usage.CacheCreationInputTokens
+	}
+	if ev.Usage.OutputTokens != nil && *ev.Usage.OutputTokens > 0 {
+		s.usage.OutputTokens = *ev.Usage.OutputTokens
 	}
 	return nil
 }

@@ -176,7 +176,7 @@ func TestRuntimePreludeLanguageScopingAndPromptDisciplines(t *testing.T) {
 	for _, want := range []string{
 		"Sandbox Runtime Helpers",
 		"declare function readSpan",
-		"capped at `12 KiB` on the wire",
+		"capped at `32 KiB` on the wire",
 		"readSpan(path, startLine, endLine)",
 		"simplest 5-20 line script",
 		"fails twice",
@@ -221,7 +221,7 @@ func TestRuntimePreludeReadSpanInRealBunSandbox(t *testing.T) {
 
 	workDir := t.TempDir()
 	var largeLines []string
-	for i := 1; i <= 260; i++ {
+	for i := 1; i <= 460; i++ {
 		largeLines = append(largeLines, "line_"+strings.Repeat("x", 8)+"_"+itoaTest(i))
 	}
 	largeContent := strings.Join(largeLines, "\n") + "\n"
@@ -241,25 +241,22 @@ func TestRuntimePreludeReadSpanInRealBunSandbox(t *testing.T) {
 	roPrelude := BuildRuntimePrelude(roSpec, nil, "")
 
 	script := `
-const defaultSpan = await readSpan("large.txt");
+	const defaultSpan = await readSpan("large.txt");
 const defaultOutLines = defaultSpan.split("\n");
-if (defaultOutLines[0] !== "// large.txt (lines 1-200 of 260, " + Buffer.byteLength(` + "`" + `` + "`" + ` + "") + "") {
-  // Checked explicitly below with exact expected header.
+if (!defaultOutLines[0].startsWith("// large.txt (lines 1-400 of 460, ") || defaultOutLines.length !== 401) {
+  throw new Error("unexpected default 400-line span header/count: " + defaultOutLines[0] + " len=" + defaultOutLines.length);
 }
-if (!defaultOutLines[0].startsWith("// large.txt (lines 1-200 of 260, ") || defaultOutLines.length !== 201) {
-  throw new Error("unexpected default span header/count: " + defaultOutLines[0] + " len=" + defaultOutLines.length);
-}
-if (defaultOutLines[1] !== "1: line_xxxxxxxx_1" || defaultOutLines[200] !== "200: line_xxxxxxxx_200") {
-  throw new Error("unexpected boundary lines: " + defaultOutLines[1] + " / " + defaultOutLines[200]);
+if (defaultOutLines[1] !== "1: line_xxxxxxxx_1" || defaultOutLines[400] !== "400: line_xxxxxxxx_400") {
+  throw new Error("unexpected boundary lines: " + defaultOutLines[1] + " / " + defaultOutLines[400]);
 }
 
-const tailClamp = await readSpan("large.txt", 258, 999);
-if (!tailClamp.includes("// large.txt (lines 258-260 of 260,") || !tailClamp.endsWith("260: line_xxxxxxxx_260")) {
+const tailClamp = await readSpan("large.txt", 458, 999);
+if (!tailClamp.includes("// large.txt (lines 458-460 of 460,") || !tailClamp.endsWith("460: line_xxxxxxxx_460")) {
   throw new Error("unexpected tail clamp:\n" + tailClamp);
 }
 
 const inverted = await readSpan("large.txt", 5.9, 2.1);
-if (!inverted.includes("(lines 5-5 of 260,") || !inverted.endsWith("\n5: line_xxxxxxxx_5")) {
+if (!inverted.includes("(lines 5-5 of 460,") || !inverted.endsWith("\n5: line_xxxxxxxx_5")) {
   throw new Error("unexpected inverted range:\n" + inverted);
 }
 
@@ -293,6 +290,98 @@ console.log("RO_CHECK|" + typeof readSpan + "|" + typeof editFile);
 	if res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "RO_CHECK|function|undefined" {
 		t.Fatalf("unexpected readSpan Bun result: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
 	}
+}
+
+// TestRuntimePreludeReadSpanByteCapInRealBunSandbox covers the 28 KiB per-call
+// UTF-8 byte budget added so a readSpan page never gets middle-truncated by the
+// 32 KiB inline wire cap: the cap must stop on a line boundary, the header must
+// report the range actually emitted, and the trailer must carry a copy-pasteable
+// cursor that resumes the file.
+func TestRuntimePreludeReadSpanByteCapInRealBunSandbox(t *testing.T) {
+	sb, err := NewLocalBunSandbox("")
+	if err != nil {
+		t.Skipf("bun unavailable: %v", err)
+	}
+	ctx := context.Background()
+	defer func() { _ = sb.Close(ctx) }()
+
+	workDir := t.TempDir()
+	var wideLines []string
+	for i := 1; i <= 250; i++ {
+		wideLines = append(wideLines, padLeftTest(i, 4)+" "+strings.Repeat("w", 195)) // 200 bytes per line
+	}
+	wideContent := strings.Join(wideLines, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(workDir, "wide.txt"), []byte(wideContent), 0o600); err != nil {
+		t.Fatalf("write wide.txt: %v", err)
+	}
+	hugeContent := "HUGE_LINE_HEAD " + strings.Repeat("h", 40000) + " HUGE_LINE_TAIL\n"
+	if err := os.WriteFile(filepath.Join(workDir, "oneline.txt"), []byte(hugeContent), 0o600); err != nil {
+		t.Fatalf("write oneline.txt: %v", err)
+	}
+
+	spec := sb.Spec()
+	spec.Filesystem = "workspace-ro"
+	prelude := BuildRuntimePrelude(spec, nil, "")
+
+	script := `
+const capped = await readSpan("wide.txt", 1, 250);
+const cappedLines = capped.split("\n");
+const hm = /^\/\/ wide\.txt \(lines 1-(\d+) of 250, (\d+) bytes\)$/.exec(cappedLines[0]);
+if (!hm) throw new Error("unexpected capped header: " + cappedLines[0]);
+const actualEnd = Number(hm[1]);
+if (actualEnd >= 250) throw new Error("expected the 28 KiB cap to stop before line 250, got " + actualEnd);
+const cappedBytes = Buffer.byteLength(capped, "utf8");
+if (cappedBytes > 28 * 1024 + 1024) throw new Error("capped page not bounded by 28 KiB: " + cappedBytes);
+
+const trailer = cappedLines[cappedLines.length - 1];
+const wantTrailer = "// ... [readSpan capped at 28 KiB (stopped at line " + actualEnd + " of 250); next: await readSpan(\"wide.txt\", " + (actualEnd + 1) + ", 250)]";
+if (trailer !== wantTrailer) throw new Error("unexpected cap trailer:\n" + trailer + "\nwant:\n" + wantTrailer);
+
+// The header range must be honest: the last numbered line is exactly actualEnd.
+const lastNumbered = cappedLines[cappedLines.length - 2];
+if (!lastNumbered.startsWith(actualEnd + ": ")) throw new Error("header overstates the page, last line: " + lastNumbered);
+const bodyBytes = Buffer.byteLength(cappedLines.slice(1, -1).join("\n"), "utf8");
+if (bodyBytes > 28 * 1024) throw new Error("body exceeds the 28 KiB budget: " + bodyBytes);
+
+// The cursor must be copy-pasteable and finish the file in one more call.
+const cursor = /next: await readSpan\("wide\.txt", (\d+), (\d+)\)/.exec(trailer);
+if (!cursor) throw new Error("cap trailer has no cursor: " + trailer);
+const nextPage = await readSpan("wide.txt", Number(cursor[1]), Number(cursor[2]));
+const nextLines = nextPage.split("\n");
+if (!nextLines[0].startsWith("// wide.txt (lines " + (actualEnd + 1) + "-250 of 250,")) {
+  throw new Error("cursor did not resume at the next line: " + nextLines[0]);
+}
+if (!nextLines[nextLines.length - 1].startsWith("250: ")) throw new Error("cursor did not reach the last line: " + nextLines[nextLines.length - 1]);
+if (nextPage.includes("readSpan capped at")) throw new Error("continuation should fit in one page:\n" + nextLines[0]);
+
+// A single line above the budget is still emitted instead of returning an empty page.
+const huge = await readSpan("oneline.txt", 1, 1);
+const hugeLines = huge.split("\n");
+if (hugeLines.length !== 2) throw new Error("huge single line should be header + one line, got " + hugeLines.length);
+if (!hugeLines[0].startsWith("// oneline.txt (lines 1-1 of 1, ")) throw new Error("unexpected huge header: " + hugeLines[0]);
+if (!hugeLines[1].startsWith("1: HUGE_LINE_HEAD ") || !hugeLines[1].endsWith("HUGE_LINE_TAIL")) {
+  throw new Error("huge single line was clipped or dropped");
+}
+if (huge.includes("readSpan capped at")) throw new Error("single-line page must not emit a cap trailer");
+
+console.log("SPAN_CAP_OK|" + actualEnd);
+`
+	res, err := sb.Exec(ctx, ExecRequest{Code: script, WorkDir: workDir, PreludeCode: prelude.Code}, nil)
+	if err != nil {
+		t.Fatalf("Exec readSpan byte cap: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.HasPrefix(strings.TrimSpace(res.Stdout), "SPAN_CAP_OK|") {
+		t.Fatalf("readSpan byte cap failed: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+}
+
+// padLeftTest zero-pads n to width digits (test helper for stable line byte sizes).
+func padLeftTest(n, width int) string {
+	s := itoaTest(n)
+	for len(s) < width {
+		s = "0" + s
+	}
+	return s
 }
 
 func itoaTest(n int) string {

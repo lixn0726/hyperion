@@ -16,6 +16,20 @@ import (
 	"hyperion/model"
 )
 
+func TestFirstByteTimeoutOptionFlowsIntoServices(t *testing.T) {
+	services, err := CreateServices(context.Background(),
+		WithWorkDir(t.TempDir()),
+		WithOptions(Options{DisableLocalDiscovery: true, DisableEnvDiscovery: true}),
+		WithFirstByteTimeout(37*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("CreateServices: %v", err)
+	}
+	if services.ModelRuntime.firstByteTimeout != 37*time.Millisecond {
+		t.Fatalf("runtime firstByteTimeout = %v, want 37ms", services.ModelRuntime.firstByteTimeout)
+	}
+}
+
 func TestOpenHappyPathZeroConfigDiscoveryAndEndToEndPrompt(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -56,8 +70,10 @@ func TestOpenHappyPathZeroConfigDiscoveryAndEndToEndPrompt(t *testing.T) {
 	}
 	defer func() { _ = sess.Close(ctx) }()
 
-	if len(diags) != 0 {
-		t.Fatalf("expected 0 diagnostics, got %+v", diags)
+	// The discovery fixture declares no catalog context window, so opening the
+	// session emits exactly one warning about the 200K name-heuristic fallback.
+	if len(diags) != 1 || diags[0].Severity != SeverityWarning || !strings.Contains(diags[0].Message, "no catalog context window") {
+		t.Fatalf("expected 1 context-window fallback warning diagnostic, got %+v", diags)
 	}
 	res, err := sess.Prompt(ctx, "Say hi", nil)
 	if err != nil {

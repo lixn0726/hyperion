@@ -664,9 +664,9 @@ func TestCompactionPassSoftDeltaPreservesM0AndArchivesStaleRunCodeOnly(t *testin
 		TraceDir:  traceRoot,
 		SessionID: "sess-soft-delta",
 		Context: ContextPolicy{
-			ContextWindowTokens: 4000,
-			SoftThresholdRatio:  0.75,
-			ForceThresholdRatio: 0.85,
+			ContextWindowTokens: 5113, // +1113 for tool-schema tokens now counted in estimates; ratios below preserve original absolute soft/force thresholds +1113
+			SoftThresholdRatio:  0.8044,
+			ForceThresholdRatio: 0.8827,
 			ProtectedTailTokens: 1080,
 			CacheTTL:            5 * time.Minute,
 			ArchiveOutputBytes:  200,
@@ -691,7 +691,9 @@ func TestCompactionPassSoftDeltaPreservesM0AndArchivesStaleRunCodeOnly(t *testin
 	}
 
 	clock.Advance(20 * time.Second)
-	if _, err := sess.RunTurn(ctx, padCompactionTokens("turn-2-trigger-initial-m0", 380), nil); err != nil {
+	// 380 - 140 tokens now in the system prompt keeps the Turn-3 projection on its
+	// original absolute budget.
+	if _, err := sess.RunTurn(ctx, padCompactionTokens("turn-2-trigger-initial-m0", 240), nil); err != nil {
 		t.Fatalf("RunTurn 2: %v", err)
 	}
 	if len(client.snapshotSummaryRequests()) != 1 {
@@ -846,9 +848,9 @@ func TestCompactionOpportunisticHardFoldAndResumeFidelity(t *testing.T) {
 		}
 
 		policy := ContextPolicy{
-			ContextWindowTokens: 4000,
-			SoftThresholdRatio:  0.75,
-			ForceThresholdRatio: 0.85,
+			ContextWindowTokens: 5113, // +1113 for tool-schema tokens now counted in estimates; ratios below preserve original absolute soft/force thresholds +1113
+			SoftThresholdRatio:  0.8044,
+			ForceThresholdRatio: 0.8827,
 			ProtectedTailTokens: 1000,
 			CacheTTL:            5 * time.Minute,
 			ArchiveOutputBytes:  200,
@@ -1396,9 +1398,9 @@ func TestCompactionMidTurnMultiStepToolLoop(t *testing.T) {
 		TraceDir:  traceRoot,
 		SessionID: "sess-mid-turn-loop",
 		Context: ContextPolicy{
-			ContextWindowTokens: 4000,
-			SoftThresholdRatio:  0.70,
-			ForceThresholdRatio: 0.85,
+			ContextWindowTokens: 5177, // +1113 for tool-schema tokens now counted in estimates; ratios below preserve original absolute soft/force thresholds +1113; +64 more for the search_history context_seqs schema added later
+			SoftThresholdRatio:  0.7653,
+			ForceThresholdRatio: 0.8827,
 			ProtectedTailTokens: 700,
 			ArchiveOutputBytes:  200,
 			KeepRecentRawSteps:  1,
@@ -1410,7 +1412,9 @@ func TestCompactionMidTurnMultiStepToolLoop(t *testing.T) {
 	defer func() { _ = sess.Close(ctx) }()
 
 	var compactionEvents []Event
-	res, err := sess.RunTurn(ctx, padCompactionTokens("turn-1-multi-step-goal", 550), func(ev Event) {
+	// 550 - 140 tokens now consumed by the read-throughput prompt rules (32 KiB wire
+	// cap + readSpan/runCmd guidelines), keeping the mid-turn fold boundary unchanged.
+	res, err := sess.RunTurn(ctx, padCompactionTokens("turn-1-multi-step-goal", 410), func(ev Event) {
 		if ev.Kind == EventCompaction {
 			compactionEvents = append(compactionEvents, ev)
 		}
@@ -1473,9 +1477,9 @@ func TestCompactionSoftDeltaRetryAfterStreamErrorIgnoresStaleInputTokens(t *test
 	client := &compactionModelClient{
 		provider: "anthropic",
 		mainResponses: []compactionResponder{
-			testTextResponse(padCompactionTokens("turn-1-seed-reply", 950), model.Usage{InputTokens: 2700, OutputTokens: 60}),
-			testTextResponse(padCompactionTokens("turn-2-evictable-reply", 900), model.Usage{InputTokens: 1900, OutputTokens: 60}),
-			testTextResponse("turn-3-short-ack", model.Usage{InputTokens: 3150, OutputTokens: 20}),
+			testTextResponse(padCompactionTokens("turn-1-seed-reply", 950), model.Usage{InputTokens: 3813, OutputTokens: 60}), // +1113 tool-schema tokens, mirrors bumped thresholds
+			testTextResponse(padCompactionTokens("turn-2-evictable-reply", 900), model.Usage{InputTokens: 3013, OutputTokens: 60}),
+			testTextResponse("turn-3-short-ack", model.Usage{InputTokens: 4263, OutputTokens: 20}),
 			func(req model.Request) (model.Response, []model.StreamEvent, error) {
 				if len(req.Messages) < 2 || !strings.Contains(extractText(req.Messages[1]), "<context_delta>") {
 					t.Fatalf("expected PassSoftDelta m[1] on first Turn 4 attempt, got %+v", req.Messages)
@@ -1508,9 +1512,9 @@ func TestCompactionSoftDeltaRetryAfterStreamErrorIgnoresStaleInputTokens(t *test
 		TraceDir:  traceRoot,
 		SessionID: "sess-soft-delta-retry",
 		Context: ContextPolicy{
-			ContextWindowTokens: 4000,
-			SoftThresholdRatio:  0.75,
-			ForceThresholdRatio: 0.85,
+			ContextWindowTokens: 5113, // +1113 for tool-schema tokens now counted in estimates; ratios below preserve original absolute soft/force thresholds +1113
+			SoftThresholdRatio:  0.8044,
+			ForceThresholdRatio: 0.8827,
 			ProtectedTailTokens: 120,
 			CacheTTL:            5 * time.Minute,
 			Clock:               clock.Now,
@@ -1643,8 +1647,12 @@ func TestCompactionHardFoldStreamErrorRollsBackUnansweredPromptAcrossResume(t *t
 		if _, err := sess.RunTurn(ctx, padCompactionTokens("DOOMED_UNANSWERED_PROMPT", 420), nil); !errors.Is(err, streamErr) {
 			t.Fatalf("expected streamErr on Turn 2, got %v", err)
 		}
-		if len(sess.messages) != 0 {
-			t.Fatalf("expected in-memory messages to roll back unanswered prompt and trim folded baseline, got %+v", sess.messages)
+		// Append-only: Turn 1 (folded) retained in transcript, doomed Turn 2 rolled back by seq.
+		if len(sess.messages) != 2 || sequencedMessagesContainText(sess.messages, "DOOMED_UNANSWERED_PROMPT") {
+			t.Fatalf("expected transcript to retain Turn 1 and roll back unanswered prompt, got %+v", sess.messages)
+		}
+		if msgs := sess.ProjectedMessages(); len(msgs) != 1 {
+			t.Fatalf("expected projected view [m0] after rollback, got %+v", msgs)
 		}
 
 		retryTurn, err := sess.RunTurn(ctx, "clean-in-memory-retry", nil)
@@ -2081,4 +2089,313 @@ func TestCompactionM0TwoBlockProviderWireCacheStability(t *testing.T) {
 			}
 		}
 	})
+}
+func TestClassifyPassOneMebibyteWindowDoesNotCompactAt161804(t *testing.T) {
+	policy := normalizeContextPolicy(ContextPolicy{ContextWindowTokens: 1_048_576}, "some-1m-model")
+	if policy.ContextWindowTokens != 1_048_576 {
+		t.Fatalf("window = %d, want 1048576", policy.ContextWindowTokens)
+	}
+	if got := classifyPass(policy, 161_804, false, "", false, false); got != PassSteadyHit {
+		t.Fatalf("161804 tokens on a 1Mi window classified as %s, want steady_hit (no compact)", got)
+	}
+}
+
+func TestClassifyPass200KWindowCompactsSoftDeltaAt161804(t *testing.T) {
+	policy := normalizeContextPolicy(ContextPolicy{ContextWindowTokens: 200_000}, "")
+	if policy.softTokens != 150_000 {
+		t.Fatalf("softTokens = %d, want 150000 (75%% of 200K)", policy.softTokens)
+	}
+	// First soft touch (no m[0] yet) must route to PassSoftDelta, not a giant HardFold.
+	if got := classifyPass(policy, 161_804, false, "", false, false); got != PassSoftDelta {
+		t.Fatalf("161804 tokens on a 200K window classified as %s, want soft_delta", got)
+	}
+	// At/over the force watermark a HardFold is still correct.
+	if got := classifyPass(policy, policy.forceTokens, false, "", false, false); got != PassHardFold {
+		t.Fatalf("force watermark classified as %s, want hard_fold", got)
+	}
+	if got := classifyPass(policy, policy.forceTokens-1, true, "delta", false, false); got != PassSoftDelta {
+		t.Fatalf("just below force with m[0] classified as %s, want soft_delta", got)
+	}
+}
+
+func TestEstimateCallTokensWithToolsCountsSchemaBytes(t *testing.T) {
+	tools := []model.ToolDef{
+		{Name: "run_code", Description: strings.Repeat("d", 400), Parameters: map[string]any{"type": "object", "properties": map[string]any{"code": map[string]any{"type": "string"}}}},
+	}
+	msgs := []SequencedMessage{{Seq: 1, Msg: textMessage(model.RoleUser, "hello")}}
+	without := estimateCallTokensWith("sys", msgs, nil)
+	withTools := estimateCallTokensWithTools("sys", msgs, tools, nil)
+	encoded, err := json.Marshal(tools[0])
+	if err != nil {
+		t.Fatalf("marshal tool: %v", err)
+	}
+	wantDelta := int64((len(encoded) + 3) / 4)
+	if got := withTools - without; got != wantDelta {
+		t.Fatalf("tools token delta = %d, want %d ((%d bytes+3)/4)", got, wantDelta, len(encoded))
+	}
+	if withTools <= without {
+		t.Fatalf("tools must increase estimate: without=%d with=%d", without, withTools)
+	}
+}
+func TestChunkSliceForSummaryCapsInputTokens(t *testing.T) {
+	var slice []SequencedMessage
+	for i := 1; i <= 10; i++ {
+		slice = append(slice, SequencedMessage{Seq: i, Msg: textMessage(model.RoleUser, strings.Repeat("a", 20_000))})
+	}
+	chunks := chunkSliceForSummary(slice, nil)
+	if len(chunks) < 2 {
+		t.Fatalf("expected sharding into multiple chunks, got %d", len(chunks))
+	}
+	var total int
+	for _, chunk := range chunks {
+		var tokens int64
+		for _, entry := range chunk {
+			tokens += estimateMessageTokensWith(entry.Msg, nil, nil)
+			total++
+		}
+		if tokens > maxSummarizerInputTokens {
+			t.Fatalf("chunk tokens = %d, want <= %d", tokens, maxSummarizerInputTokens)
+		}
+	}
+	if total != len(slice) {
+		t.Fatalf("chunked messages = %d, want %d (order-preserving partition)", total, len(slice))
+	}
+	// Small slices stay a single chunk so existing summarizer call counts hold.
+	small := []SequencedMessage{{Seq: 1, Msg: textMessage(model.RoleUser, "tiny")}}
+	if got := chunkSliceForSummary(small, nil); len(got) != 1 {
+		t.Fatalf("small slice chunks = %d, want 1", len(got))
+	}
+}
+
+// Regression — an opportunistic PassHardFold (CacheTTL expiry, model switch, oversized
+// m[1]) must not evict uncovered raw history while the prompt still fits the soft
+// watermark. On a large window the raw tail after m[1] can be far larger than
+// ProtectedTailTokens; evicting it there burns summarizer calls and summarizes history
+// the watermark never asked to drop.
+func TestCompactionOpportunisticFoldBelowSoftWatermarkKeepsRawHistory(t *testing.T) {
+	ctx := context.Background()
+	const (
+		windowTokens  = int64(20_000)
+		softTokens    = int64(15_000) // 0.75 × window
+		forceTokens   = int64(17_000) // 0.85 × window
+		protectedTail = int64(1_000)
+	)
+
+	type foldFixture struct {
+		cm       *ContextManager
+		client   *compactionModelClient
+		messages []SequencedMessage
+		add      func(model.Role, string, int64) SequencedMessage
+		run      func(expired bool) *OutboundCall
+	}
+
+	setup := func(t *testing.T) *foldFixture {
+		t.Helper()
+		client := &compactionModelClient{
+			provider: "anthropic",
+			summaryResponses: []compactionResponder{
+				testCompartmentResponse(80, "## Goals\n- C1 baseline", "- C1 P2", "C1.", "c1", model.Usage{InputTokens: 40, OutputTokens: 10}),
+				testCompartmentResponse(75, "## Key Decisions\n- C2 pending delta", "- C2 P2", "C2.", "c2", model.Usage{InputTokens: 45, OutputTokens: 12}),
+				testCompartmentResponse(70, "## Verification Status\n- C3 evicted tail", "- C3 P2", "C3.", "c3", model.Usage{InputTokens: 50, OutputTokens: 14}),
+			},
+		}
+		cm := NewContextManager(
+			ContextPolicy{
+				ContextWindowTokens: windowTokens,
+				SoftThresholdRatio:  0.75,
+				ForceThresholdRatio: 0.85,
+				ProtectedTailTokens: protectedTail,
+				CacheTTL:            5 * time.Minute,
+			},
+			func() (model.Client, string, string) { return client, "claude-test", "" },
+			nil,
+			nil,
+		)
+		f := &foldFixture{cm: cm, client: client}
+		seq := 0
+		f.add = func(role model.Role, prefix string, tokens int64) SequencedMessage {
+			seq++
+			entry := SequencedMessage{Seq: seq, Msg: textMessage(role, padCompactionTokens(prefix, tokens))}
+			f.messages = append(f.messages, entry)
+			return entry
+		}
+		f.run = func(expired bool) *OutboundCall {
+			t.Helper()
+			call := &OutboundCall{
+				Turn:           seq,
+				Model:          "claude-test",
+				System:         "system",
+				Messages:       CloneSequencedMessages(f.messages),
+				LastResponseAt: time.Now(),
+			}
+			if expired {
+				call.LastResponseAt = time.Now().Add(-10 * time.Minute)
+			}
+			if err := cm.BeforeModelCall(ctx, call); err != nil {
+				t.Fatalf("BeforeModelCall(expired=%v): %v", expired, err)
+			}
+			return call
+		}
+		return f
+	}
+
+	// projectedTotal is the calibrated-token-estimate input BeforeModelCall classifies:
+	// the projection of the current m[0]/m[1] plus the uncovered raw tail.
+	projectedTotal := func(f *foldFixture) int64 {
+		policy := normalizeContextPolicy(f.cm.contextPolicy(), "claude-test")
+		m0Body, _, _ := RenderDecayedBaselineWithEstimator(f.cm.m0Compartments, policy.HistoryBudgetTokens, policy.TokenEstimator)
+		m1Body := RenderDeltaCompartments(f.cm.m1Compartments)
+		projected := renderProjectedMessages(f.cm.sessionEnvHeader, m0Body, m1Body, f.cm.coveredThroughSeq, f.cm.frozenArchiveText, f.messages)
+		return estimateCallTokensWith("system", projected, policy.TokenEstimator)
+	}
+
+	// seedM0AndM1 drives the fixture to the regression starting state: m[0] = C1 and a
+	// non-empty m[1] = C2, with a protected raw tail already on the wire.
+	seedM0AndM1 := func(t *testing.T, f *foldFixture) (m1EndSeq int) {
+		t.Helper()
+		f.add(model.RoleUser, "turn-1-seed", 8_500)
+		f.add(model.RoleAssistant, "turn-1-reply", 7_500)
+		f.run(false) // first soft touch with no m[0]: HardFold mints C1
+		if got := len(f.client.snapshotSummaryRequests()); got != 1 {
+			t.Fatalf("expected 1 summarizer call minting C1, got %d", got)
+		}
+		if len(f.cm.m0Compartments) != 1 || len(f.cm.m1Compartments) != 0 {
+			t.Fatalf("expected m[0]=[C1] and empty m[1], got m0=%+v m1=%+v", f.cm.m0Compartments, f.cm.m1Compartments)
+		}
+
+		f.add(model.RoleUser, "turn-2-soft-delta", 8_000)
+		f.run(false) // above soft with m[0] present: SoftDelta mints C2 into m[1]
+		if got := len(f.client.snapshotSummaryRequests()); got != 2 {
+			t.Fatalf("expected 2 summarizer calls after SoftDelta, got %d", got)
+		}
+		if len(f.cm.m1Compartments) != 1 {
+			t.Fatalf("expected 1 pending m[1] compartment, got %+v", f.cm.m1Compartments)
+		}
+		m1EndSeq = f.cm.m1Compartments[0].EndSeq
+		if f.cm.coveredThroughSeq != m1EndSeq {
+			t.Fatalf("coveredThroughSeq = %d, want m[1].EndSeq = %d", f.cm.coveredThroughSeq, m1EndSeq)
+		}
+		return m1EndSeq
+	}
+
+	t.Run("CacheTTL expiry below the soft watermark folds m[1] with zero LLM calls and keeps raw history", func(t *testing.T) {
+		f := setup(t)
+		m1EndSeq := seedM0AndM1(t, f)
+
+		// Raw history after m[1] keeps growing while the prompt stays under the soft watermark.
+		f.add(model.RoleAssistant, "turn-2-reply", 1_200)
+		f.add(model.RoleUser, "turn-3-raw", 1_200)
+		f.run(false)
+		f.add(model.RoleAssistant, "turn-3-reply", 1_200)
+		f.add(model.RoleUser, "turn-4-live", 40)
+		if got := len(f.client.snapshotSummaryRequests()); got != 2 {
+			t.Fatalf("expected no compaction while under the soft watermark, got %d summarizer calls", got)
+		}
+
+		var uncovered []SequencedMessage
+		var uncoveredTokens int64
+		for _, entry := range f.messages {
+			if entry.Seq > m1EndSeq {
+				uncovered = append(uncovered, entry)
+				uncoveredTokens += estimateMessageTokens(entry.Msg, nil)
+			}
+		}
+		if uncoveredTokens <= protectedTail {
+			t.Fatalf("regression premise: uncovered raw tokens = %d must exceed ProtectedTailTokens = %d", uncoveredTokens, protectedTail)
+		}
+
+		if total := projectedTotal(f); total >= softTokens {
+			t.Fatalf("regression premise: estimatedTotal = %d must stay below softTokens = %d", total, softTokens)
+		}
+		outbound := f.run(true) // CacheTTL expired: PassHardFold while estimatedTotal < softTokens
+		if got := len(f.client.snapshotSummaryRequests()); got != 2 {
+			t.Fatalf("expected ZERO additional summarizer calls on opportunistic fold, got %d total", got)
+		}
+		if len(f.cm.m1Compartments) != 0 {
+			t.Fatalf("expected m[1] folded away, got %+v", f.cm.m1Compartments)
+		}
+		if len(f.cm.m0Compartments) != 2 {
+			t.Fatalf("expected m[0] to hold C1+C2 after the fold, got %+v", f.cm.m0Compartments)
+		}
+		if f.cm.coveredThroughSeq != m1EndSeq {
+			t.Fatalf("coveredThroughSeq = %d, want it pinned at m[1].EndSeq = %d (raw history must stay uncovered)", f.cm.coveredThroughSeq, m1EndSeq)
+		}
+
+		if len(outbound.Messages) != 1+len(uncovered) {
+			t.Fatalf("expected [m0] + %d raw messages, got %d messages", len(uncovered), len(outbound.Messages))
+		}
+		var checkpoint string
+		for _, blk := range outbound.Messages[0].Msg.Blocks {
+			if strings.Contains(blk.Text, "<context_checkpoint>") {
+				checkpoint = blk.Text
+			}
+		}
+		if !strings.Contains(checkpoint, "### [C1 ·") || !strings.Contains(checkpoint, "C1 baseline") ||
+			!strings.Contains(checkpoint, "### [C2 ·") || !strings.Contains(checkpoint, "C2 pending delta") {
+			t.Fatalf("expected consolidated m[0] containing C1 and C2, got:\n%s", checkpoint)
+		}
+		for _, entry := range outbound.Messages {
+			if strings.Contains(extractText(entry.Msg), "<context_delta>") {
+				t.Fatalf("expected no <context_delta> after the fold, got:\n%s", extractText(entry.Msg))
+			}
+		}
+
+		var gotTail, wantTail []string
+		for _, entry := range outbound.Messages[1:] {
+			gotTail = append(gotTail, extractText(entry.Msg))
+		}
+		for _, entry := range uncovered {
+			wantTail = append(wantTail, extractText(entry.Msg))
+		}
+		if !slices.Equal(gotTail, wantTail) {
+			t.Fatalf("uncovered raw history was not preserved verbatim:\ngot  = %d messages %v\nwant = %d messages %v",
+				len(gotTail), truncateCompactionTexts(gotTail), len(wantTail), truncateCompactionTexts(wantTail))
+		}
+	})
+
+	t.Run("CacheTTL expiry at/above the soft watermark still evicts uncovered raw history", func(t *testing.T) {
+		f := setup(t)
+		_ = seedM0AndM1(t, f)
+
+		f.add(model.RoleAssistant, "turn-2-reply", 1_200)
+		f.add(model.RoleUser, "turn-3-raw", 1_200)
+		f.run(false)
+		f.add(model.RoleAssistant, "turn-3-reply", 1_200)
+		coveredBefore := f.cm.coveredThroughSeq
+
+		f.add(model.RoleAssistant, "turn-4-bulky", 4_400)
+		f.add(model.RoleUser, "turn-5-live", 40)
+		if total := projectedTotal(f); total < softTokens || total >= forceTokens {
+			t.Fatalf("expected estimatedTotal in [softTokens, forceTokens), got %d (soft=%d force=%d)", total, softTokens, forceTokens)
+		}
+		outbound := f.run(true)
+		if got := len(f.client.snapshotSummaryRequests()); got != 3 {
+			t.Fatalf("expected 1 new summarizer call when the hard pass runs at/above the soft watermark, got %d total", got)
+		}
+		if f.cm.coveredThroughSeq <= coveredBefore {
+			t.Fatalf("expected coveredThroughSeq to advance past %d on eviction, got %d", coveredBefore, f.cm.coveredThroughSeq)
+		}
+		if len(f.cm.m1Compartments) != 0 || len(f.cm.m0Compartments) != 3 {
+			t.Fatalf("expected m[0]=[C1,C2,C3] and empty m[1], got m0=%+v m1=%+v", f.cm.m0Compartments, f.cm.m1Compartments)
+		}
+
+		var tail []string
+		for _, entry := range outbound.Messages[1:] {
+			tail = append(tail, extractText(entry.Msg))
+		}
+		if len(tail) != 2 || !strings.HasPrefix(tail[0], "turn-4-bulky") || !strings.HasPrefix(tail[1], "turn-5-live") {
+			t.Fatalf("expected only the protected tail [turn-4-bulky, turn-5-live] on the wire, got %v", truncateCompactionTexts(tail))
+		}
+	})
+}
+
+func truncateCompactionTexts(texts []string) []string {
+	out := make([]string, len(texts))
+	for i, text := range texts {
+		if len(text) > 40 {
+			text = text[:40] + "…"
+		}
+		out[i] = text
+	}
+	return out
 }

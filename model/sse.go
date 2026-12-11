@@ -23,8 +23,16 @@ import (
 // receiving an event: or data: line before failing with ErrStreamIdleTimeout.
 const DefaultStreamIdleTimeout = 120 * time.Second
 
+// DefaultFirstByteTimeout bounds the time from request start until the first
+// non-comment SSE event/data line is received.
+const DefaultFirstByteTimeout = 60 * time.Second
+
 // ErrStreamIdleTimeout indicates an SSE stream stalled without delivering event: or data: frames.
 var ErrStreamIdleTimeout = errors.New("sse stream idle timeout")
+
+// ErrFirstByteTimeout indicates that an SSE response did not produce a
+// non-comment event/data line before the first-byte deadline.
+var ErrFirstByteTimeout = errors.New("sse first byte timeout")
 
 const (
 	sseInitBufSize       = 64 * 1024
@@ -35,6 +43,9 @@ const (
 	sseStateActive   int32 = 0
 	sseStateDone     int32 = 1
 	sseStateTimedOut int32 = 2
+
+	watchPhaseFirst int32 = iota
+	watchPhaseIdle
 )
 
 type sseEvent struct {
@@ -65,6 +76,19 @@ type streamTransportError struct {
 	cause error
 }
 
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.cancel != nil {
+		b.cancel()
+	}
+	return err
+}
+
 func (e *streamTransportError) Error() string { return e.msg }
 func (e *streamTransportError) Unwrap() error { return e.cause }
 
@@ -78,31 +102,58 @@ func resolveStreamIdleTimeout(configured time.Duration) time.Duration {
 	return configured
 }
 
+func resolveFirstByteTimeout(configured time.Duration) time.Duration {
+	if configured == 0 {
+		return DefaultFirstByteTimeout
+	}
+	if configured < 0 {
+		return 0
+	}
+	return configured
+}
+
 // readSSEBody reads an SSE response body, closing body and returning a retryable
 // *streamTransportError if idleTimeout > 0 elapses without any event: or data: line.
 // SSE comment lines (such as ": keepalive") do not reset the idle timer.
-func readSSEBody(ctx context.Context, body io.ReadCloser, idleTimeout time.Duration, onEvent func(sseEvent) error) error {
+func readSSEBody(ctx context.Context, body io.ReadCloser, idleTimeout time.Duration, onEvent func(sseEvent) error, firstByteTimeout ...time.Duration) error {
 	closeBody := sync.OnceFunc(func() { _ = body.Close() })
 	defer closeBody()
 
-	if idleTimeout <= 0 {
+	firstTimeout := time.Duration(0)
+	if len(firstByteTimeout) > 0 {
+		firstTimeout = firstByteTimeout[0]
+	}
+	if idleTimeout <= 0 && firstTimeout <= 0 {
 		return readSSE(ctx, body, onEvent)
 	}
 
-	start := time.Now()
-	var lastActivityOffset atomic.Int64
+	phase := watchPhaseIdle
+	if firstTimeout > 0 {
+		phase = watchPhaseFirst
+	}
+	// Preserve the existing idle-timeout behavior when it is stricter than
+	// TTFT: a caller explicitly asking for a shorter idle bound should still
+	// get ErrStreamIdleTimeout on a keepalive-only stream.
+	if phase == watchPhaseFirst && idleTimeout > 0 && idleTimeout < firstTimeout {
+		phase = watchPhaseIdle
+	}
+	activityCh := make(chan struct{}, 1)
 	var state atomic.Int32
+	var timeoutPhase atomic.Int32
 	doneCh := make(chan struct{})
 
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		watchSSEIdle(ctx, idleTimeout, start, &lastActivityOffset, &state, doneCh, closeBody)
+		watchSSETimeout(ctx, firstTimeout, idleTimeout, phase, activityCh, &state, &timeoutPhase, doneCh, closeBody)
 	}()
 
 	err := readSSEWithActivity(ctx, body, func() {
-		lastActivityOffset.Store(int64(time.Since(start)))
+		select {
+		case activityCh <- struct{}{}:
+		default:
+		}
 	}, onEvent)
 	state.CompareAndSwap(sseStateActive, sseStateDone)
 	close(doneCh)
@@ -112,6 +163,12 @@ func readSSEBody(ctx context.Context, body io.ReadCloser, idleTimeout time.Durat
 		return ctxErr
 	}
 	if state.Load() == sseStateTimedOut {
+		if firstTimeout > 0 && timeoutPhase.Load() == watchPhaseFirst+1 {
+			return &streamTransportError{
+				msg:   fmt.Sprintf("sse first byte timeout (%s) waiting for data event", firstTimeout),
+				cause: ErrFirstByteTimeout,
+			}
+		}
 		return &streamTransportError{
 			msg:   fmt.Sprintf("sse stream idle timeout (%s) waiting for data event", idleTimeout),
 			cause: ErrStreamIdleTimeout,
@@ -120,17 +177,29 @@ func readSSEBody(ctx context.Context, body io.ReadCloser, idleTimeout time.Durat
 	return err
 }
 
-func watchSSEIdle(
+func watchSSETimeout(
 	ctx context.Context,
+	firstTimeout time.Duration,
 	idleTimeout time.Duration,
-	start time.Time,
-	lastActivityOffset *atomic.Int64,
+	initialPhase int32,
+	activityCh <-chan struct{},
 	state *atomic.Int32,
+	timeoutPhase *atomic.Int32,
 	doneCh <-chan struct{},
 	closeBody func(),
 ) {
-	timer := time.NewTimer(idleTimeout)
-	defer timer.Stop()
+	phase := initialPhase
+	timerDuration := idleTimeout
+	if phase == watchPhaseFirst {
+		timerDuration = firstTimeout
+	}
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	if timerDuration > 0 {
+		timer = time.NewTimer(timerDuration)
+		timerCh = timer.C
+		defer timer.Stop()
+	}
 
 	for {
 		select {
@@ -139,13 +208,37 @@ func watchSSEIdle(
 		case <-ctx.Done():
 			closeBody()
 			return
-		case <-timer.C:
-			remaining := idleTimeout - (time.Since(start) - time.Duration(lastActivityOffset.Load()))
-			if remaining > 0 {
-				timer.Reset(remaining)
+		case <-activityCh:
+			if phase == watchPhaseFirst {
+				phase = watchPhaseIdle
+				if timer != nil {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					if idleTimeout > 0 {
+						timer.Reset(idleTimeout)
+						timerCh = timer.C
+					} else {
+						timerCh = nil
+					}
+				}
 				continue
 			}
+			if timer != nil && idleTimeout > 0 {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(idleTimeout)
+			}
+		case <-timerCh:
 			if state.CompareAndSwap(sseStateActive, sseStateTimedOut) {
+				timeoutPhase.Store(phase + 1)
 				closeBody()
 			}
 			return
@@ -295,14 +388,30 @@ func applyCanonicalHeaders(dst, src map[string]string) {
 
 // openSSEStream marshals payload as JSON, executes a streaming POST request, and
 // returns the open response on 2xx/3xx or a scrubbed error on failure.
-func openSSEStream(ctx context.Context, httpClient *http.Client, endpoint string, headers map[string]string, payload any) (*http.Response, error) {
+func openSSEStream(ctx context.Context, httpClient *http.Client, endpoint string, headers map[string]string, payload any, firstByteTimeout ...time.Duration) (*http.Response, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	requestCtx := ctx
+	var cancel context.CancelFunc
+	var firstTimer *time.Timer
+	var firstTimedOut atomic.Bool
+	if len(firstByteTimeout) > 0 && firstByteTimeout[0] > 0 {
+		requestCtx, cancel = context.WithCancel(ctx)
+		firstTimer = time.AfterFunc(firstByteTimeout[0], func() {
+			if ctx.Err() == nil {
+				firstTimedOut.Store(true)
+				cancel()
+			}
+		})
+	}
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
 		return nil, fmt.Errorf("build request: %s", scrub.ScrubText(err.Error()))
 	}
 	for k, v := range headers {
@@ -315,6 +424,21 @@ func openSSEStream(ctx context.Context, httpClient *http.Client, endpoint string
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if firstTimer != nil {
+			firstTimer.Stop()
+		}
+		if cancel != nil {
+			cancel()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if firstTimedOut.Load() {
+			return nil, &streamTransportError{
+				msg:   fmt.Sprintf("request %s: %s", scrub.ScrubText(endpoint), ErrFirstByteTimeout),
+				cause: ErrFirstByteTimeout,
+			}
+		}
 		safeEndpoint := scrub.ScrubText(endpoint)
 		msg := fmt.Sprintf("request %s: %s", safeEndpoint, scrub.ScrubText(err.Error()))
 		var cause error
@@ -327,6 +451,21 @@ func openSSEStream(ctx context.Context, httpClient *http.Client, endpoint string
 			return nil, errors.New(msg)
 		}
 		return nil, &streamTransportError{msg: msg, cause: cause}
+	}
+	if firstTimer != nil {
+		if !firstTimer.Stop() && firstTimedOut.Load() {
+			_ = resp.Body.Close()
+			if cancel != nil {
+				cancel()
+			}
+			return nil, &streamTransportError{
+				msg:   fmt.Sprintf("request %s: %s", scrub.ScrubText(endpoint), ErrFirstByteTimeout),
+				cause: ErrFirstByteTimeout,
+			}
+		}
+		if cancel != nil {
+			resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+		}
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {

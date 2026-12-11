@@ -28,8 +28,8 @@ func truncToolCallResp(id, name string, args any) model.Response {
 func TestTruncationHintRoundTripThroughSession(t *testing.T) {
 	ctx := context.Background()
 	const needle = "NEEDLE-ANSWER-42 found in the omitted middle"
-	rows := strings.Split(strings.TrimSuffix(truncNumberedStdout(1000), "\n"), "\n")
-	rows[319] = needle // stdout line 320, well inside the omitted range
+	rows := strings.Split(strings.TrimSuffix(truncNumberedStdout(2000), "\n"), "\n")
+	rows[999] = needle // stdout line 1000, well inside the omitted range
 	stdout := strings.Join(rows, "\n") + "\n"
 
 	sb := &fakeSandbox{

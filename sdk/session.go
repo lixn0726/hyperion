@@ -52,28 +52,32 @@ type SetModelRequest struct {
 
 // SessionState is a concurrency-safe, JSON-serializable snapshot of a Session's live state.
 type SessionState struct {
-	SessionID       string              `json:"session_id"`
-	WorkDir         string              `json:"work_dir"`
-	TraceDir        string              `json:"trace_dir,omitempty"`
-	TraceFile       string              `json:"trace_file,omitempty"`
-	Provider        string              `json:"provider"`
-	Model           string              `json:"model"`
-	RequestModel    string              `json:"request_model"`
+	SessionID       string                  `json:"session_id"`
+	WorkDir         string                  `json:"work_dir"`
+	TraceDir        string                  `json:"trace_dir,omitempty"`
+	TraceFile       string                  `json:"trace_file,omitempty"`
+	Provider        string                  `json:"provider"`
+	Model           string                  `json:"model"`
+	RequestModel    string                  `json:"request_model"`
 	ReasoningEffort string                  `json:"reasoning_effort,omitempty"`
 	ReadOnly        bool                    `json:"read_only"`
 	SafetyMode      hyperion.SafetyMode     `json:"safety_mode,omitempty"`
 	SandboxRuntime  hyperion.SandboxRuntime `json:"sandbox_runtime,omitempty"`
 	Busy            bool                    `json:"busy"`
-	Closed          bool                `json:"closed"`
-	ActiveTurnID    string              `json:"active_turn_id,omitempty"`
-	Turns           int                 `json:"turns"`
-	Steps           int                 `json:"steps"`
-	Messages        int                 `json:"messages"`
-	PendingSteering int                 `json:"pending_steering"`
-	PendingFollowUp int                 `json:"pending_follow_up"`
-	Sandbox         hyperion.SandboxSpec `json:"sandbox"`
-	HostCapCount    int                 `json:"host_cap_count"`
-	TotalUsage      model.Usage         `json:"total_usage"`
+	Closed          bool                    `json:"closed"`
+	ActiveTurnID    string                  `json:"active_turn_id,omitempty"`
+	Turns           int                     `json:"turns"`
+	Steps           int                     `json:"steps"`
+	Messages        int                     `json:"messages"`
+	PendingSteering int                     `json:"pending_steering"`
+	PendingFollowUp int                     `json:"pending_follow_up"`
+	Sandbox         hyperion.SandboxSpec    `json:"sandbox"`
+	HostCapCount    int                     `json:"host_cap_count"`
+	TotalUsage      model.Usage             `json:"total_usage"`
+	// ContextWindow is the model context window the compaction policy is using;
+	// PromptTokens is the prompt size of the most recent model call (current occupancy).
+	ContextWindow int64 `json:"context_window,omitempty"`
+	PromptTokens  int64 `json:"prompt_tokens,omitempty"`
 }
 
 type sessionSubEntry struct {
@@ -478,6 +482,11 @@ func (s *Session) SetModelWithOptions(req SetModelRequest) (ModelSpec, error) {
 	if err := s.core.SetModel(client, resolved.RequestModel, effort); err != nil {
 		return ModelSpec{}, err
 	}
+	if resolved.Spec.ContextWindow > 0 {
+		if err := s.core.SetContextWindowTokens(resolved.Spec.ContextWindow); err != nil {
+			return ModelSpec{}, err
+		}
+	}
 
 	s.metaMu.Lock()
 	s.provider = resolved.Provider
@@ -599,6 +608,8 @@ func (s *Session) State() SessionState {
 		Sandbox:         snap.Sandbox,
 		HostCapCount:    hostCapCount,
 		TotalUsage:      stats.TotalUsage,
+		ContextWindow:   stats.ContextWindow,
+		PromptTokens:    stats.PromptTokens,
 	}
 }
 
@@ -613,12 +624,23 @@ func (s *Session) IsClosed() bool {
 	return closed || s.core.IsClosed()
 }
 
-// Messages returns a concurrency-safe deep clone of the active canonical message tail.
+// Messages returns a concurrency-safe deep clone of the full append-only transcript.
 func (s *Session) Messages() []hyperion.SequencedMessage {
 	if s == nil || s.core == nil {
 		return nil
 	}
 	return s.core.Messages()
+}
+
+// Transcript returns the full append-only history (alias of Messages).
+func (s *Session) Transcript() []hyperion.SequencedMessage { return s.Messages() }
+
+// ProjectedMessages returns the compacted wire view sent to the LLM.
+func (s *Session) ProjectedMessages() []hyperion.SequencedMessage {
+	if s == nil || s.core == nil {
+		return nil
+	}
+	return s.core.ProjectedMessages()
 }
 
 // PromptSnapshot returns the session's static prompt, tool schemas, runtime helpers, and SDK declarations.
@@ -667,6 +689,15 @@ func (s *Session) SetSandboxRuntime(ctx context.Context, rt hyperion.SandboxRunt
 
 // SetSandboxConfig atomically updates SafetyMode and/or SandboxRuntime while idle.
 func (s *Session) SetSandboxConfig(ctx context.Context, mode hyperion.SafetyMode, rt hyperion.SandboxRuntime) error {
+	return s.SetSandboxConfigWithOSSandbox(ctx, mode, rt, nil)
+}
+
+// SetSandboxConfigWithOSSandbox is SetSandboxConfig plus an optional
+// replacement OS sandbox policy. A nil cfg keeps the session's current
+// policy; a non-nil cfg is normalized (empty NetworkAccess becomes "full",
+// a nil DenyReadDirs becomes the default credential directories) and takes
+// effect for the rebuilt sandbox from this call on.
+func (s *Session) SetSandboxConfigWithOSSandbox(ctx context.Context, mode hyperion.SafetyMode, rt hyperion.SandboxRuntime, osSandbox *hyperion.OSSandboxConfig) error {
 	if s == nil || s.core == nil {
 		return hyperion.ErrSessionClosed
 	}
@@ -720,13 +751,22 @@ func (s *Session) SetSandboxConfig(ctx context.Context, mode hyperion.SafetyMode
 		}
 	}
 
+	nextOSCfg := s.sbCfg.osSandbox
+	if osSandbox != nil {
+		normalized, err := hyperion.NormalizeOSSandboxConfig(*osSandbox)
+		if err != nil {
+			return err
+		}
+		nextOSCfg = normalized
+	}
+
 	buildOpts := Options{
 		BunBin:         s.sbCfg.bunBin,
 		Sandbox:        s.sbCfg.customSandbox,
 		SandboxFactory: s.sbCfg.sandboxFactory,
 	}
 	// When explicitly switching runtime (e.g. bun -> quickjs), bypass a single-instance customSandbox if not set.
-	nextSB, ownsNew, err := resolveSessionSandbox(buildOpts, nextMode, nextRuntime, s.sbCfg.workDir, s.sbCfg.osSandbox, nextBridge)
+	nextSB, ownsNew, err := resolveSessionSandbox(buildOpts, nextMode, nextRuntime, s.sbCfg.workDir, nextOSCfg, nextBridge)
 	if err != nil {
 		if s.bridge != nil {
 			_, _ = s.bridge.ApplySafetyMode(prevMode)
@@ -749,6 +789,7 @@ func (s *Session) SetSandboxConfig(ctx context.Context, mode hyperion.SafetyMode
 		_ = oldSB.Close(ctx)
 	}
 	s.sbCfg.ownsSandbox = ownsNew
+	s.sbCfg.osSandbox = nextOSCfg
 	return nil
 }
 

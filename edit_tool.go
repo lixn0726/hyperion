@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -67,6 +68,10 @@ type AppliedFileEdit struct {
 	BytesWritten int    `json:"bytes_written"`
 	// Created reports that the target did not exist and was written from scratch.
 	Created bool `json:"created,omitempty"`
+	// CreatedParentDir is the workspace-relative slash directory that had to be
+	// created for a new file. It is empty when the parent directory already existed
+	// (or when an existing file was edited).
+	CreatedParentDir string `json:"created_parent_dir,omitempty"`
 }
 
 // newFilePerm is the permission of a file created by edit_file. Existing files
@@ -103,6 +108,12 @@ func ApplyAtomicFileEdits(workDir, targetPath string, edits []FileTextEdit) (App
 		}
 	case errors.Is(statErr, os.ErrNotExist):
 		// Creation path: no file to read, no permissions to preserve.
+		if !filepath.IsAbs(targetPath) {
+			if err := rejectRepeatedWorkDirSuffix(workRoot, writeTarget, slashRelPath); err != nil {
+				return AppliedFileEdit{}, err
+			}
+		}
+		createdParentDir := missingRelativeParentDir(workRoot, writeTarget)
 		content, unifiedDiff, err := computeFileCreateResult(slashRelPath, edits)
 		if err != nil {
 			return AppliedFileEdit{}, err
@@ -114,11 +125,12 @@ func ApplyAtomicFileEdits(workDir, targetPath string, edits []FileTextEdit) (App
 			return AppliedFileEdit{}, err
 		}
 		return AppliedFileEdit{
-			RelPath:      slashRelPath,
-			Diff:         unifiedDiff,
-			EditsApplied: 1,
-			BytesWritten: len(content),
-			Created:      true,
+			RelPath:          slashRelPath,
+			Diff:             unifiedDiff,
+			EditsApplied:     1,
+			BytesWritten:     len(content),
+			Created:          true,
+			CreatedParentDir: createdParentDir,
 		}, nil
 	default:
 		return AppliedFileEdit{}, statErr
@@ -157,6 +169,78 @@ func ApplyAtomicFileEdits(workDir, targetPath string, edits []FileTextEdit) (App
 		EditsApplied: len(edits),
 		BytesWritten: len(updatedContent),
 	}, nil
+}
+
+// rejectRepeatedWorkDirSuffix catches the failure mode where the model pastes a
+// trailing chunk of the workspace's absolute path into a relative path, so a new
+// file would land inside a freshly created tree that duplicates the workspace
+// layout (workRoot=/x/Desktop/everything/piego + "Desktop/everything/piego/ring.go").
+//
+// It only fires on the creation path, only for relative requests, and only while
+// the replicated directories do not exist yet, so legitimately creating a new
+// package directory that happens to be named after the workspace keeps working.
+func rejectRepeatedWorkDirSuffix(workRoot, writeTarget, slashRelPath string) error {
+	if info, err := os.Stat(filepath.Dir(writeTarget)); err == nil && info.IsDir() {
+		return nil
+	}
+	relParts := splitSlashPath(slashRelPath)
+	if len(relParts) < 2 {
+		return nil
+	}
+	if info, err := os.Stat(filepath.Join(workRoot, filepath.FromSlash(relParts[0]))); err == nil && info.IsDir() {
+		// The first segment already exists as a real directory, so this is a normal
+		// nested path, not a duplicated workspace suffix.
+		return nil
+	}
+
+	rootParts := splitSlashPath(filepath.ToSlash(workRoot))
+	for k := min(len(rootParts), len(relParts)-1); k >= 2; k-- {
+		if !slices.Equal(rootParts[len(rootParts)-k:], relParts[:k]) {
+			continue
+		}
+		return repeatedSuffixError(slashRelPath, strings.Join(relParts[:k], "/"), strings.Join(relParts[k:], "/"))
+	}
+
+	if relParts[0] != filepath.Base(workRoot) {
+		return nil
+	}
+	stripped := strings.Join(relParts[1:], "/")
+	if _, err := os.Stat(filepath.Join(workRoot, filepath.FromSlash(stripped))); err != nil {
+		// Nothing at the stripped location: creating "piego/foo.go" may be a genuine
+		// new subdirectory named after the workspace, so allow it.
+		return nil
+	}
+	return repeatedSuffixError(slashRelPath, relParts[0], stripped)
+}
+
+func repeatedSuffixError(slashRelPath, prefix, stripped string) error {
+	return fmt.Errorf("refusing to create %s: relative path repeats workspace directory suffix %q (did you mean %q?)", slashRelPath, prefix, stripped)
+}
+
+func splitSlashPath(path string) []string {
+	parts := strings.Split(path, "/")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			kept = append(kept, part)
+		}
+	}
+	return kept
+}
+
+// missingRelativeParentDir reports the workspace-relative directory that a new
+// file needed and that did not exist before creation, so the tool result can tell
+// the model a whole directory tree appeared on disk.
+func missingRelativeParentDir(workRoot, writeTarget string) string {
+	parentDir := filepath.Dir(writeTarget)
+	if info, err := os.Stat(parentDir); err == nil && info.IsDir() {
+		return ""
+	}
+	parentRel, err := filepath.Rel(workRoot, parentDir)
+	if err != nil || parentRel == "." || parentRel == ".." || strings.HasPrefix(parentRel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return filepath.ToSlash(parentRel)
 }
 
 // computeFileCreateResult turns a single empty-old_text edit into new file content.
@@ -268,6 +352,10 @@ func computeAtomicEditResult(relPath, original string, edits []FileTextEdit) (st
 	return updatedContent, unifiedDiff, nil
 }
 
+// editMaxReportedMatchLines caps how many ambiguous match locations are quoted
+// back to the model; beyond a handful the line list stops being useful.
+const editMaxReportedMatchLines = 5
+
 func resolveSingleEditSpan(relPath, original string, edit FileTextEdit, editNum int, preferCRLF bool, origLines *[]indexedLine, origLinesIndexed *bool) (resolvedSpan, error) {
 	if edit.OldText == "" {
 		return resolvedSpan{}, fmt.Errorf("edit #%d: old_text must not be empty", editNum)
@@ -277,15 +365,16 @@ func resolveSingleEditSpan(relPath, original string, edit FileTextEdit, editNum 
 	}
 
 	replacement := adaptReplacementLineEndings(edit, preferCRLF)
-	firstByte, exactCount := findExactMatches(original, edit.OldText)
+	exactOffsets, exactCount := findExactMatches(original, edit.OldText)
 	if exactCount > 1 {
-		return resolvedSpan{}, fmt.Errorf("edit #%d: old_text matched %d times in %s; include more surrounding context", editNum, exactCount, relPath)
+		return resolvedSpan{}, fmt.Errorf("edit #%d: old_text matched %d times in %s; include more surrounding context%s",
+			editNum, exactCount, relPath, matchLineSuffix(lineNumbersForOffsets(original, exactOffsets), exactCount))
 	}
 	if exactCount == 1 {
 		return resolvedSpan{
 			editNum:     editNum,
-			startByte:   firstByte,
-			endByte:     firstByte + len(edit.OldText),
+			startByte:   exactOffsets[0],
+			endByte:     exactOffsets[0] + len(edit.OldText),
 			replacement: replacement,
 		}, nil
 	}
@@ -297,11 +386,12 @@ func resolveSingleEditSpan(relPath, original string, edit FileTextEdit, editNum 
 	return resolveNormalizedLineSpan(relPath, *origLines, edit, editNum, replacement)
 }
 
-func findExactMatches(text, target string) (int, int) {
+func findExactMatches(text, target string) ([]int, int) {
 	firstIdx := strings.Index(text, target)
 	if firstIdx < 0 {
-		return -1, 0
+		return nil, 0
 	}
+	offsets := []int{firstIdx}
 	// Slide by 1 byte rather than len(target) so overlapping duplicates like "foo\nfoo" inside "foo\nfoo\nfoo\n" are caught.
 	count := 1
 	for searchFrom := firstIdx + 1; searchFrom <= len(text)-len(target); {
@@ -310,20 +400,61 @@ func findExactMatches(text, target string) (int, int) {
 			break
 		}
 		count++
-		searchFrom += relIdx + 1
+		matchIdx := searchFrom + relIdx
+		if len(offsets) < editMaxReportedMatchLines {
+			offsets = append(offsets, matchIdx)
+		}
+		searchFrom = matchIdx + 1
 	}
-	return firstIdx, count
+	return offsets, count
+}
+
+// lineNumbersForOffsets converts ascending byte offsets into 1-based line numbers
+// in one pass over the source text.
+func lineNumbersForOffsets(text string, offsets []int) []int {
+	nums := make([]int, 0, len(offsets))
+	line := 1
+	cursor := 0
+	for _, off := range offsets {
+		if off < cursor || off > len(text) {
+			continue
+		}
+		line += strings.Count(text[cursor:off], "\n")
+		cursor = off
+		nums = append(nums, line)
+	}
+	return nums
+}
+
+// matchLineSuffix renders " (lines 4, 6)" for an ambiguity error so the model can
+// pick a disambiguating hunk without another read_file round trip.
+func matchLineSuffix(lineNums []int, totalMatches int) string {
+	if len(lineNums) == 0 {
+		return ""
+	}
+	nums := make([]string, 0, len(lineNums)+1)
+	for _, n := range lineNums {
+		nums = append(nums, strconv.Itoa(n))
+	}
+	if totalMatches > len(lineNums) {
+		nums = append(nums, "...")
+	}
+	return " (lines " + strings.Join(nums, ", ") + ")"
 }
 
 func resolveNormalizedLineSpan(relPath string, origLines []indexedLine, edit FileTextEdit, editNum int, replacement string) (resolvedSpan, error) {
 	oldLines := indexTextLines(edit.OldText)
+	notFound := func() error {
+		return fmt.Errorf("edit #%d: old_text not found in %s%s", editNum, relPath, closestMatchHint(relPath, origLines, oldLines))
+	}
 	if len(oldLines) == 0 || len(origLines) < len(oldLines) {
-		return resolvedSpan{}, fmt.Errorf("edit #%d: old_text not found in %s", editNum, relPath)
+		return resolvedSpan{}, notFound()
 	}
 	oldEndsWithNewline := strings.HasSuffix(edit.OldText, "\n")
 
 	matchCount := 0
 	var matchedStart, matchedEnd int
+	matchedLineNums := make([]int, 0, editMaxReportedMatchLines)
 	// Advance one line per step so overlapping normalized windows are detected as ambiguous.
 	for lineIdx := 0; lineIdx <= len(origLines)-len(oldLines); lineIdx++ {
 		endByte, matched := matchNormalizedWindow(origLines, lineIdx, oldLines, oldEndsWithNewline)
@@ -331,15 +462,19 @@ func resolveNormalizedLineSpan(relPath string, origLines []indexedLine, edit Fil
 			continue
 		}
 		matchCount++
+		if len(matchedLineNums) < editMaxReportedMatchLines {
+			matchedLineNums = append(matchedLineNums, lineIdx+1)
+		}
 		matchedStart = origLines[lineIdx].startByte
 		matchedEnd = endByte
 	}
 
 	if matchCount == 0 {
-		return resolvedSpan{}, fmt.Errorf("edit #%d: old_text not found in %s", editNum, relPath)
+		return resolvedSpan{}, notFound()
 	}
 	if matchCount > 1 {
-		return resolvedSpan{}, fmt.Errorf("edit #%d: old_text matched %d times (whitespace-normalized) in %s; include more surrounding context", editNum, matchCount, relPath)
+		return resolvedSpan{}, fmt.Errorf("edit #%d: old_text matched %d times (whitespace-normalized) in %s; include more surrounding context%s",
+			editNum, matchCount, relPath, matchLineSuffix(matchedLineNums, matchCount))
 	}
 	return resolvedSpan{editNum: editNum, startByte: matchedStart, endByte: matchedEnd, replacement: replacement}, nil
 }
@@ -365,6 +500,166 @@ func matchNormalizedWindow(origLines []indexedLine, startIdx int, oldLines []ind
 		return 0, false
 	}
 	return lastOrig.contentEndByte, true
+}
+
+// Closest-match hint tuning: enough context to be actionable, small enough that a
+// failed edit never floods the transcript.
+const (
+	closestMatchAnchorCount  = 3
+	closestMatchMaxShown     = 10
+	closestMatchMaxBytes     = 1200
+	closestMatchMaxLineBytes = 200
+	closestMatchMinScore     = 0.6
+)
+
+// closestMatchHint points an old_text miss at the region of the file that most
+// resembles it, using 1-based line numbers so the model can retry in one turn.
+//
+// Scoring is O(N) in file size: one pass builds the trimmed-line index, then only
+// windows anchored at the rarest old_text lines are compared, so multi-megabyte
+// files stay cheap. When nothing resembles old_text it degrades to the file length
+// rather than dumping an arbitrary region.
+func closestMatchHint(relPath string, origLines, oldLines []indexedLine) string {
+	total := len(origLines)
+	fallback := fmt.Sprintf(" (file has %d lines)", total)
+	oldLen := len(oldLines)
+	if oldLen == 0 || total == 0 {
+		return fallback
+	}
+
+	oldTokens := make([]string, oldLen)
+	comparable := 0
+	for i, line := range oldLines {
+		oldTokens[i] = strings.TrimSpace(line.trimmed)
+		if oldTokens[i] != "" {
+			comparable++
+		}
+	}
+	if comparable == 0 {
+		return fallback
+	}
+
+	// One pass over the file: only the handful of old_text lines matter, so the
+	// index stays O(len(oldLines)) instead of one map entry per file line.
+	type tokenStat struct {
+		first int
+		count int
+	}
+	stats := make(map[string]*tokenStat, oldLen)
+	for _, token := range oldTokens {
+		if token == "" {
+			continue
+		}
+		if _, seen := stats[token]; !seen {
+			stats[token] = &tokenStat{first: -1}
+		}
+	}
+	for i := range origLines {
+		stat, ok := stats[strings.TrimSpace(origLines[i].trimmed)]
+		if !ok {
+			continue
+		}
+		if stat.first < 0 {
+			stat.first = i
+		}
+		stat.count++
+	}
+
+	type anchor struct {
+		tokenIdx int
+		rarity   int
+		first    int
+	}
+	anchors := make([]anchor, 0, closestMatchAnchorCount)
+	for idx, token := range oldTokens {
+		if token == "" {
+			continue
+		}
+		if stat, ok := stats[token]; ok && stat.count > 0 {
+			anchors = append(anchors, anchor{tokenIdx: idx, rarity: stat.count, first: stat.first})
+		}
+	}
+	if len(anchors) == 0 {
+		return fallback
+	}
+	slices.SortFunc(anchors, func(left, right anchor) int {
+		if byRarity := cmp.Compare(left.rarity, right.rarity); byRarity != 0 {
+			return byRarity
+		}
+		return cmp.Compare(left.tokenIdx, right.tokenIdx)
+	})
+	anchors = anchors[:min(len(anchors), closestMatchAnchorCount)]
+
+	maxStart := max(total-oldLen, 0)
+	bestStart, bestScore, bestMatched, bestCompared := -1, 0.0, 0, 0
+	triedStart := make(map[int]bool, len(anchors))
+	for _, anchor := range anchors {
+		start := min(max(anchor.first-anchor.tokenIdx, 0), maxStart)
+		if triedStart[start] {
+			continue
+		}
+		triedStart[start] = true
+		matched, compared := 0, 0
+		for offset := 0; offset < oldLen; offset++ {
+			if oldTokens[offset] == "" {
+				continue
+			}
+			compared++
+			if strings.TrimSpace(origLines[start+offset].trimmed) == oldTokens[offset] {
+				matched++
+			}
+		}
+		if matched == 0 || compared == 0 {
+			continue
+		}
+		score := float64(matched) / float64(compared)
+		if score > bestScore || (score == bestScore && bestStart >= 0 && start < bestStart) {
+			bestStart, bestScore, bestMatched, bestCompared = start, score, matched, compared
+		}
+	}
+	if bestStart < 0 {
+		return fallback
+	}
+	// A single-line old_text is meaningful at a perfect hit; longer hunks need
+	// clear majority agreement so unrelated text does not produce a fake pointer.
+	if bestScore < closestMatchMinScore && !(bestCompared == 1 && bestMatched == 1) {
+		return fallback
+	}
+
+	showStart := bestStart
+	showEnd := min(bestStart+oldLen-1, total-1)
+	if showStart > 0 {
+		showStart--
+	}
+	if showEnd < total-1 {
+		showEnd++
+	}
+	showEnd = min(showEnd, showStart+closestMatchMaxShown-1)
+
+	header := fmt.Sprintf("\nClosest match in %s (lines %d-%d of %d):", relPath, showStart+1, showEnd+1, total)
+	var builder strings.Builder
+	builder.WriteString(header)
+	usedBytes := len(header)
+	for lineIdx := showStart; lineIdx <= showEnd; lineIdx++ {
+		entry := fmt.Sprintf("\n  %d: %s", lineIdx+1, truncateHintLine(origLines[lineIdx].trimmed))
+		if usedBytes+len(entry) > closestMatchMaxBytes {
+			break
+		}
+		usedBytes += len(entry)
+		builder.WriteString(entry)
+	}
+	return builder.String()
+}
+
+func truncateHintLine(line string) string {
+	if len(line) <= closestMatchMaxLineBytes {
+		return line
+	}
+	cut := closestMatchMaxLineBytes
+	for cut > 0 && !utf8.RuneStart(line[cut]) {
+		cut--
+	}
+	return line[:cut] + "..."
 }
 
 func indexTextLines(text string) []indexedLine {

@@ -10,15 +10,15 @@ package hyperion
 
 import "strings"
 
-const jsReadSpanDecl = `/** Read 1-based inclusive lines (default 1..200) with line numbers and size header. */
+const jsReadSpanDecl = `/** Read 1-based inclusive lines (default 1..400, capped at 28 KiB per call) with line numbers and size header. */
 declare function readSpan(path: string, startLine?: number, endLine?: number): Promise<string>;`
 
 const jsRunCmdDecl = `/** Run a shell command without throwing on non-zero exit; returns {exitCode,timedOut,durationMs,stdout,stderr,output}. */
 declare function runCmd(command: string, opts?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> }): Promise<{ exitCode: number; timedOut: boolean; durationMs: number; stdout: string; stderr: string; output: string }>;`
 
 const (
-	jsReadSpanGuideline = "Use `readSpan(path, startLine, endLine)` for large files instead of dumping whole files."
-	jsRunCmdGuideline   = "Run shell/build/test commands via `await runCmd(cmd)` (avoid `execSync`/`grep` error filtering); pass `timeout_sec` (default 120, max 600) for slow builds instead of `&` polling."
+	jsReadSpanGuideline = "Use `readSpan(path, startLine, endLine)` for large files instead of dumping whole files (defaults to 400 lines, capped at 28 KiB per call; the returned `next: await readSpan(...)` cursor continues the file)."
+	jsRunCmdGuideline   = "Run shell/build/test commands via `await runCmd(cmd)` (never `execSync`/`grep` error filtering) and pass its options object `{ cwd, timeoutMs, env }` as the second argument: `timeoutMs` is milliseconds for that one command and is NOT `timeout_sec`, which is `run_code`'s top-level whole-step budget (default 120, max 600) raised for slow builds instead of `&` polling."
 )
 
 type runtimeHelperSpec struct {
@@ -190,6 +190,11 @@ func generateRuntimeHelpersJSForSpec(spec SandboxSpec) string {
 
 // generateReadSpanHelperJS 生成挂载到 globalThis.readSpan 的惰性按行分页读取辅助脚本，
 // 返回带总行数/UTF-8 字节数元信息的头部，使模型一次读取即可掌握全文件规模与精确行号。
+//
+// 读取吞吐设计：默认一次取 400 行（典型 200-400 行文件一次读完），并按 28 KiB UTF-8
+// 字节预算截断（安全低于 32 KiB 有线截断阈值，使 readSpan 永远不会被中段省略）；
+// 被预算截断时头部行号即为真实结束行，并追加可直接粘贴的 `next: await readSpan(...)`
+// 续读游标，避免模型重跑同一探测器。
 func generateReadSpanHelperJS() string {
 	return `(() => {
   function splitSpanLines(rawText) {
@@ -202,6 +207,9 @@ func generateReadSpanHelperJS() string {
     return lines;
   }
 
+  const MAX_SPAN_BYTES = 28 * 1024;
+  const DEFAULT_SPAN_LINES = 400;
+
   async function readSpan(filePath, startLine, endLine) {
     if (typeof filePath !== "string" || filePath.trim() === "") {
       throw new Error("ReadSpanError: path must be a non-empty string");
@@ -211,7 +219,7 @@ func generateReadSpanHelperJS() string {
       throw new Error("ReadSpanError: startLine must be a finite number");
     }
     const normStart = Math.max(1, Math.trunc(rawStart));
-    const rawEnd = endLine === undefined || endLine === null ? normStart + 199 : Number(endLine);
+    const rawEnd = endLine === undefined || endLine === null ? normStart + DEFAULT_SPAN_LINES - 1 : Number(endLine);
     if (!Number.isFinite(rawEnd)) {
       throw new Error("ReadSpanError: endLine must be a finite number");
     }
@@ -228,13 +236,30 @@ func generateReadSpanHelperJS() string {
 
     const clampedStart = Math.min(normStart, totalLines);
     const clampedEnd = Math.min(normEnd, totalLines);
-    const selected = [
-      "// " + filePath + " (lines " + clampedStart + "-" + clampedEnd + " of " + totalLines + ", " + byteLen + " bytes)",
-    ];
+    // Byte-budgeted line selection: the first line is always emitted (even when a
+    // single line exceeds MAX_SPAN_BYTES) so a minified/long-line file never returns
+    // an empty page; later lines stop at the budget so the page stays mid-omission free.
+    const selected = [];
+    let usedBytes = 0;
+    let actualEnd = clampedStart;
     for (let lineNo = clampedStart; lineNo <= clampedEnd; lineNo++) {
-      selected.push(lineNo + ": " + lines[lineNo - 1]);
+      const numbered = lineNo + ": " + lines[lineNo - 1];
+      const cost = Buffer.byteLength(numbered, "utf8") + (selected.length > 0 ? 1 : 0);
+      if (selected.length > 0 && usedBytes + cost > MAX_SPAN_BYTES) break;
+      selected.push(numbered);
+      usedBytes += cost;
+      actualEnd = lineNo;
     }
-    return selected.join("\n");
+    const out = [
+      "// " + filePath + " (lines " + clampedStart + "-" + actualEnd + " of " + totalLines + ", " + byteLen + " bytes)",
+    ].concat(selected);
+    if (actualEnd < clampedEnd) {
+      out.push(
+        "// ... [readSpan capped at 28 KiB (stopped at line " + actualEnd + " of " + clampedEnd + "); next: await readSpan(" +
+          JSON.stringify(filePath) + ", " + (actualEnd + 1) + ", " + clampedEnd + ")]"
+      );
+    }
+    return out.join("\n");
   }
 
   globalThis.readSpan = readSpan;

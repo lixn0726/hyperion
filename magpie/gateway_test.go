@@ -176,7 +176,7 @@ func TestLoadGatewayModelsAndRouting(t *testing.T) {
 		t.Errorf("plain model = (%q, %q), want (magpie, plain-model)", plain.Provider, plain.DisplayName)
 	}
 
-	// Verify ModelRuntime resolves every transport cleanly with APIKey="magpie" and builds a client.
+	// Verify ModelRuntime resolves every transport cleanly with the magpie API key and builds a client.
 	for _, id := range []string{"devin/claude-opus-5-5", "codex/gpt-6.2-sol", "boomfirst-gemini/gemini-4"} {
 		resolved, err := env.ModelRuntime.Resolve(sdk.ModelResolveRequest{Model: id})
 		if err != nil {
@@ -350,5 +350,65 @@ func writeJSONFile(t *testing.T, path string, v any) {
 	}
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRouteModelTransportRespectsNativeEndpointOrder(t *testing.T) {
+	const base = "http://127.0.0.1:8123"
+
+	cases := []struct {
+		name       string
+		endpoints  []string
+		wantAPI    string
+		wantSuffix string
+	}{
+		{
+			name:       "chat first wins over responses and messages",
+			endpoints:  []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"},
+			wantAPI:    sdk.APIOpenAI,
+			wantSuffix: "/v1",
+		},
+		{
+			name:       "responses first wins over chat",
+			endpoints:  []string{"/v1/responses", "/v1/chat/completions"},
+			wantAPI:    sdk.APIOpenAIResponses,
+			wantSuffix: "/v1",
+		},
+		{
+			name:       "messages first wins over chat",
+			endpoints:  []string{"/v1/messages", "/v1/chat/completions"},
+			wantAPI:    sdk.APIAnthropic,
+			wantSuffix: "",
+		},
+		{
+			name:       "messages only",
+			endpoints:  []string{"/v1/messages"},
+			wantAPI:    sdk.APIAnthropic,
+			wantSuffix: "",
+		},
+		{
+			name:       "unknown entries are skipped",
+			endpoints:  []string{"/v1/embeddings", "/v1/chat/completions/"},
+			wantAPI:    sdk.APIOpenAI,
+			wantSuffix: "/v1",
+		},
+		{
+			name:       "empty defaults to chat completions",
+			endpoints:  nil,
+			wantAPI:    sdk.APIOpenAI,
+			wantSuffix: "/v1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api, gotBase := routeModelTransport(tc.endpoints, base)
+			if api != tc.wantAPI {
+				t.Fatalf("api = %q, want %q", api, tc.wantAPI)
+			}
+			if want := base + tc.wantSuffix; gotBase != want {
+				t.Fatalf("baseURL = %q, want %q", gotBase, want)
+			}
+		})
 	}
 }

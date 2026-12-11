@@ -33,9 +33,12 @@ type ArchivedOutputRef struct {
 // OutboundCall carries a mutable copy of the outbound model request context
 // inspected or projected by registered Extensions right before streaming.
 type OutboundCall struct {
-	Turn            int
-	Model           string
-	System          string
+	Turn   int
+	Model  string
+	System string
+	// Tools is the tool schema slice sent with this call; compaction token
+	// estimation counts its serialized size so large schemas are not invisible.
+	Tools           []model.ToolDef
 	Messages        []SequencedMessage
 	LastInputTokens int64
 	LastResponseAt  time.Time

@@ -33,7 +33,7 @@ func TestBuildSystemPromptWithOptions_CapabilityDrivenRules(t *testing.T) {
 		prompt := BuildSystemPrompt(pySpec, "")
 
 		for _, want := range []string{
-			"capped at `12 KiB` on the wire",
+			"capped at `32 KiB` on the wire",
 			"timeout_sec",
 			"Prefer `edit_file` over regex replace",
 			"Use `search_history` to inspect archived turns",
@@ -107,6 +107,43 @@ func TestBuildSystemPromptWithOptions_CapabilityDrivenRules(t *testing.T) {
 		}
 		if !strings.Contains(prompt, "Act primarily via `run_code`") {
 			t.Fatalf("expected run_code-first rule when no editing tool is active:\n%s", prompt)
+		}
+	})
+
+	t.Run("subagent_spawn active adds direct-tool parallel delegation guidance", func(t *testing.T) {
+		spec := SandboxSpec{Name: "local-bun", Language: "typescript", Filesystem: FilesystemWorkspaceRW}
+		withSubagent := BuildSystemPromptWithOptions(SystemPromptOptions{
+			Sandbox:           spec,
+			RuntimeDecls:      DefaultRuntimeHelperDeclsForSpec(spec),
+			RuntimeGuidelines: DefaultRuntimeHelperGuidelinesForSpec(spec),
+			ActiveTools:       append(BuiltInToolDefs(), model.ToolDef{Name: "subagent_spawn"}),
+		})
+		for _, want := range []string{
+			"`subagent_spawn` is a first-class direct LLM tool",
+			"not a `host.mcp.*` or `run_code` call",
+			"call it (and other direct tools such as `subagent_*` / `botbowl_*`) directly",
+			"MCP tools and host SDK calls go via `run_code`",
+			">= 2 independent files, subsystems, or questions",
+			"> 3 steps",
+			"prefer `subagent_spawn`",
+			"do not serially grind through long `run_code` probe loops",
+		} {
+			if !strings.Contains(withSubagent, want) {
+				t.Fatalf("subagent prompt missing %q:\n%s", want, withSubagent)
+			}
+		}
+		if !hasSubagentSpawnTool([]model.ToolDef{{Name: " subagent_spawn "}}) || hasSubagentSpawnTool(BuiltInToolDefs()) {
+			t.Fatal("hasSubagentSpawnTool misdetected subagent_spawn")
+		}
+
+		withoutSubagent := BuildSystemPromptWithOptions(SystemPromptOptions{
+			Sandbox:           spec,
+			RuntimeDecls:      DefaultRuntimeHelperDeclsForSpec(spec),
+			RuntimeGuidelines: DefaultRuntimeHelperGuidelinesForSpec(spec),
+			ActiveTools:       BuiltInToolDefs(),
+		})
+		if strings.Contains(withoutSubagent, "subagent_spawn") {
+			t.Fatalf("prompt without subagent_spawn leaked delegation guidance:\n%s", withoutSubagent)
 		}
 	})
 

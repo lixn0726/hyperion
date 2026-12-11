@@ -8,35 +8,35 @@ import (
 	"unicode/utf8"
 )
 
-func TestFormatToolResultUnderAndExact12KiB(t *testing.T) {
-	exact12KiB := strings.Repeat("abcdefghijklmno\n", 768) // 16 * 768 = 12,288 bytes
-	if len(exact12KiB) != maxToolStreamBytes {
-		t.Fatalf("setup bug: len(exact12KiB) = %d, want %d", len(exact12KiB), maxToolStreamBytes)
+func TestFormatToolResultUnderAndExact32KiB(t *testing.T) {
+	exact32KiB := strings.Repeat("abcdefghijklmno\n", 2048) // 16 * 2048 = 32,768 bytes
+	if len(exact32KiB) != maxToolStreamBytes {
+		t.Fatalf("setup bug: len(exact32KiB) = %d, want %d", len(exact32KiB), maxToolStreamBytes)
 	}
 
 	formatted := FormatToolResult(ExecResult{
-		Stdout:   exact12KiB,
+		Stdout:   exact32KiB,
 		ExitCode: 0,
 		Duration: 18 * time.Millisecond,
 	}, "/tmp/steps/001_exact.out.txt")
 
-	if strings.Contains(formatted, "truncated at 12 KiB") {
-		t.Fatalf("did not expect truncation notice at exact 12 KiB boundary")
+	if strings.Contains(formatted, "truncated at 32 KiB") {
+		t.Fatalf("did not expect truncation notice at exact 32 KiB boundary")
 	}
 	if strings.Contains(formatted, "full_output_file:") {
-		t.Fatalf("did not expect full_output_file when output <= 12 KiB and res.Truncated == false")
+		t.Fatalf("did not expect full_output_file when output <= 32 KiB and res.Truncated == false")
 	}
-	if !strings.Contains(formatted, strings.TrimRight(exact12KiB, "\n")) {
-		t.Fatalf("expected full 12 KiB payload preserved verbatim")
+	if !strings.Contains(formatted, strings.TrimRight(exact32KiB, "\n")) {
+		t.Fatalf("expected full 32 KiB payload preserved verbatim")
 	}
 }
 
 func TestFormatToolResultHeadTailTruncationAndOmittedLineCount(t *testing.T) {
 	var stdoutBuilder strings.Builder
 	stdoutBuilder.WriteString("HEAD_SENTINEL_START\n")
-	for i := 1; i <= 1100; i++ {
-		if i == 550 {
-			stdoutBuilder.WriteString("MIDDLE_OMITTED_SENTINEL_550\n")
+	for i := 1; i <= 2200; i++ {
+		if i == 1100 {
+			stdoutBuilder.WriteString("MIDDLE_OMITTED_SENTINEL_1100\n")
 		}
 		fmt.Fprintf(&stdoutBuilder, "row_%04d: %s\n", i, strings.Repeat("p", 26))
 	}
@@ -44,7 +44,7 @@ func TestFormatToolResultHeadTailTruncationAndOmittedLineCount(t *testing.T) {
 	largeStdout := stdoutBuilder.String()
 
 	largeStderr := "STDERR_HEAD_MARKER\n" +
-		strings.Repeat("stderr_middle_diagnostic_line\n", 500) +
+		strings.Repeat("stderr_middle_diagnostic_line\n", 1200) +
 		"STDERR_TAIL_MARKER\n"
 
 	outPath := "/tmp/trace/steps/007_probe.out.txt"
@@ -65,20 +65,20 @@ func TestFormatToolResultHeadTailTruncationAndOmittedLineCount(t *testing.T) {
 		"TAIL_SENTINEL_END",
 		"STDERR_HEAD_MARKER",
 		"STDERR_TAIL_MARKER",
-		"stdout truncated at 12 KiB of ",
-		`showing first 9 KiB and last 3 KiB — call search_history(ref="steps/007_probe.out.txt", start_line=`,
-		"stderr truncated at 12 KiB of ",
+		"stdout truncated at 32 KiB of ",
+		`showing first 24 KiB and last 8 KiB — call search_history(ref="steps/007_probe.out.txt", start_line=`,
+		"stderr truncated at 32 KiB of ",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("FormatToolResult missing %q in:\n%s", want, got)
 		}
 	}
 
-	if strings.Contains(got, "MIDDLE_OMITTED_SENTINEL_550") {
+	if strings.Contains(got, "MIDDLE_OMITTED_SENTINEL_1100") {
 		t.Fatalf("expected middle sentinel to be omitted from wire preview")
 	}
-	if strings.Count(got, "stdout truncated at 12 KiB") != 1 {
-		t.Fatalf("expected exactly 1 stdout truncation notice, got %d", strings.Count(got, "stdout truncated at 12 KiB"))
+	if strings.Count(got, "stdout truncated at 32 KiB") != 1 {
+		t.Fatalf("expected exactly 1 stdout truncation notice, got %d", strings.Count(got, "stdout truncated at 32 KiB"))
 	}
 
 	// Verify exact total byte count and omitted newline count in the inline notice.
@@ -88,7 +88,7 @@ func TestFormatToolResultHeadTailTruncationAndOmittedLineCount(t *testing.T) {
 	wantFrom := truncStepHeaderLines + strings.Count(largeStdout[:headEnd], "\n") + 1
 	wantTo := truncStepHeaderLines + strings.Count(largeStdout[:tailStart], "\n") + 1
 	wantNotice := fmt.Sprintf(
-		`... [stdout truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB — call search_history(ref="steps/007_probe.out.txt", start_line=%d, end_line=%d) to inspect omitted lines (file line numbers)] ...`,
+		`... [stdout truncated at 32 KiB of %d bytes (%d lines omitted); showing first 24 KiB and last 8 KiB — call search_history(ref="steps/007_probe.out.txt", start_line=%d, end_line=%d) to inspect omitted lines (file line numbers)] ...`,
 		len(largeStdout),
 		wantOmittedLines,
 		wantFrom,
@@ -102,10 +102,10 @@ func TestFormatToolResultHeadTailTruncationAndOmittedLineCount(t *testing.T) {
 func TestP0TruncateToolStreamUTF8BoundariesScrubbingAndSingleLine(t *testing.T) {
 	t.Run("multibyte_3_and_4_byte_runes_straddling_head_and_tail_cuts", func(t *testing.T) {
 		for _, sample := range []string{
-			"a" + strings.Repeat("界", 6000) + "z",
-			"ab" + strings.Repeat("界", 6000) + "yz",
-			"a" + strings.Repeat("🚀", 5000) + "z",
-			"abc" + strings.Repeat("🚀", 5000) + "xyz",
+			"a" + strings.Repeat("界", 12000) + "z",
+			"ab" + strings.Repeat("界", 12000) + "yz",
+			"a" + strings.Repeat("🚀", 10000) + "z",
+			"abc" + strings.Repeat("🚀", 10000) + "xyz",
 		} {
 			preview, truncated := truncateToolStream("stdout", sample)
 			if !truncated {
@@ -126,11 +126,11 @@ func TestP0TruncateToolStreamUTF8BoundariesScrubbingAndSingleLine(t *testing.T) 
 		}
 	})
 
-	t.Run("secret_straddling_9kib_cut_is_scrubbed_before_slicing", func(t *testing.T) {
+	t.Run("secret_straddling_24kib_cut_is_scrubbed_before_slicing", func(t *testing.T) {
 		secret := "sk-ant-api03-supersecretvalue1234567890"
 		prefix := strings.Repeat("x", headToolStreamBytes-20) + " key="
-		suffix := " " + strings.Repeat("y", 6000)
-		// Raw secret spans bytes 9201..9240, straddling the 9216-byte head cut.
+		suffix := " " + strings.Repeat("y", 12000)
+		// Raw secret spans the 24 KiB head cut (bytes 24557..24596).
 		res := FormatToolResult(ExecResult{Stdout: prefix + secret + suffix}, "/tmp/out.txt")
 		if strings.Contains(res, "sk-ant") || strings.Contains(res, "supersecretvalue") {
 			t.Fatalf("secret fragment leaked across head cut:\n%s", res)
@@ -141,10 +141,10 @@ func TestP0TruncateToolStreamUTF8BoundariesScrubbingAndSingleLine(t *testing.T) 
 	})
 
 	t.Run("invalid_utf8_continuation_flood_keeps_bounded_head_and_tail", func(t *testing.T) {
-		binaryFlood := strings.Repeat("\x80", 20000)
+		binaryFlood := strings.Repeat("\x80", 40000)
 		preview, truncated := truncateToolStream("stdout", binaryFlood)
 		if !truncated {
-			t.Fatal("expected binary flood > 12 KiB to truncate")
+			t.Fatal("expected binary flood > 32 KiB to truncate")
 		}
 		if len(preview) < maxToolStreamBytes-16 {
 			t.Fatalf("expected bounded head+tail size even on invalid UTF-8 bytes, got len=%d", len(preview))

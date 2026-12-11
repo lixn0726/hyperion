@@ -81,6 +81,7 @@ func CreateServices(ctx context.Context, opts ...Option) (*Services, error) {
 			DisableLocalDiscovery: o.DisableLocalDiscovery,
 			DisableEnvDiscovery:   o.DisableEnvDiscovery,
 			DefaultRetryPolicy:    o.RetryPolicy,
+			FirstByteTimeout:      o.FirstByteTimeout,
 		})
 		diags = append(diags, mrDiags...)
 	}

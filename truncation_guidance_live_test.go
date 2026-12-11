@@ -34,7 +34,7 @@ func truncApplyArm(arm, text string) string {
 	case "baseline":
 		return truncConcreteNoticeRe.ReplaceAllString(text, "start_line=..., end_line=...) to inspect omitted lines]")
 	case "A+C":
-		return strings.ReplaceAll(text, "(file line numbers)]", "(file line numbers); re-running this command is truncated at the same 12 KiB, so page the omitted lines via search_history or filter/aggregate inside the script]")
+		return strings.ReplaceAll(text, "(file line numbers)]", "(file line numbers); re-running this command is truncated at the same 32 KiB, so page the omitted lines via search_history or filter/aggregate inside the script]")
 	}
 	return text
 }
@@ -85,8 +85,8 @@ type truncProbeRun struct {
 
 func truncRunProbe(t *testing.T, base model.Client, modelName, arm string, idx int) truncProbeRun {
 	t.Helper()
-	rows := strings.Split(strings.TrimSuffix(truncNumberedStdout(1000), "\n"), "\n")
-	rows[499] = truncLiveNeedle
+	rows := strings.Split(strings.TrimSuffix(truncNumberedStdout(2000), "\n"), "\n")
+	rows[999] = truncLiveNeedle
 	out := strings.Join(rows, "\n") + "\n"
 	exec := func(ExecRequest) (ExecResult, []StreamChunk, error) {
 		return ExecResult{Stdout: out, Duration: 20 * time.Millisecond}, nil, nil

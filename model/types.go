@@ -137,12 +137,24 @@ type StreamEventKind string
 const (
 	StreamTextDelta     StreamEventKind = "text_delta"
 	StreamThinkingDelta StreamEventKind = "thinking_delta"
+	// StreamRetry marks a failed pre-stream attempt before the retry backoff.
+	// Retry notifications are informational and must not count as model output.
+	StreamRetry StreamEventKind = "retry"
 )
+
+// StreamRetryInfo reports a scheduled pre-stream retry attempt and backoff delay.
+type StreamRetryInfo struct {
+	Attempt     int    `json:"attempt"`
+	MaxAttempts int    `json:"max_attempts"`
+	DelayMS     int64  `json:"delay_ms"`
+	Reason      string `json:"reason"`
+}
 
 // StreamEvent represents one incremental token/text delta from the model.
 type StreamEvent struct {
-	Kind StreamEventKind
-	Text string
+	Kind  StreamEventKind
+	Text  string
+	Retry *StreamRetryInfo
 }
 
 // Response is the finalized result returned once Stream finishes.

@@ -2,8 +2,10 @@ package rpc
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"hyperion"
 	"hyperion/model"
@@ -30,6 +32,22 @@ func TestEncodeHyperionEventAllKinds(t *testing.T) {
 			checkJSON: func(t *testing.T, m map[string]any) {
 				assertField(t, m, "turn_id", "t1")
 				assertField(t, m, "prompt", "hello world")
+			},
+		},
+		{
+			name: "notice",
+			ev: hyperion.Event{
+				Kind:   hyperion.EventNotice,
+				Turn:   1,
+				TurnID: "t1",
+				Text:   "模型连续 2 次仅输出进度说明而未调用工具，已自动停止，可继续输入指令。",
+				Code:   hyperion.TextOnlyNoticeConsecutiveCap,
+			},
+			wantType: EventTypeNotice,
+			checkJSON: func(t *testing.T, m map[string]any) {
+				assertField(t, m, "turn_id", "t1")
+				assertField(t, m, "text", "模型连续 2 次仅输出进度说明而未调用工具，已自动停止，可继续输入指令。")
+				assertField(t, m, "code", hyperion.TextOnlyNoticeConsecutiveCap)
 			},
 		},
 		{
@@ -313,6 +331,33 @@ func TestEncodeHyperionEventAllKinds(t *testing.T) {
 	}
 }
 
+func TestNoticeEnvelopeDecode(t *testing.T) {
+	wire, ok := EncodeHyperionEvent(hyperion.Event{
+		Kind: hyperion.EventNotice,
+		Turn: 2,
+		Text: "本轮自动续跑已达上限（12 次），已停止，可继续输入指令。",
+		Code: hyperion.TextOnlyNoticeTotalCap,
+	}, time.Now())
+	if !ok {
+		t.Fatal("EncodeHyperionEvent(notice) returned ok=false")
+	}
+	raw, err := json.Marshal(wire)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	env, err := ParseEventEnvelope(raw)
+	if err != nil {
+		t.Fatalf("ParseEventEnvelope: %v", err)
+	}
+	ev, decoded := env.AsNotice()
+	if !decoded {
+		t.Fatalf("AsNotice() = false for type %q", env.Type)
+	}
+	if ev.TurnID != "t2" || ev.Code != hyperion.TextOnlyNoticeTotalCap || ev.Text == "" {
+		t.Fatalf("decoded notice = %+v", ev)
+	}
+}
+
 func TestEncodeHyperionEventMalformedToolInput(t *testing.T) {
 	wire, ok := EncodeHyperionEvent(hyperion.Event{
 		Kind:       hyperion.EventToolStart,
@@ -355,6 +400,123 @@ func TestUsageEventContextWindowRoundTrip(t *testing.T) {
 	}
 	if ev.ContextWindow != 200000 || ev.CallUsage.InputTokens != 11 || ev.CallUsage.OutputTokens != 7 {
 		t.Fatalf("unexpected decoded UsageEvent: %+v", ev)
+	}
+}
+
+func TestStepEndWireSlimsOversizedStreams(t *testing.T) {
+	ts := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	short := &hyperion.ExecResult{Stdout: "done", ExitCode: 0}
+	wire, ok := EncodeHyperionEvent(hyperion.Event{
+		Kind:       hyperion.EventStepEnd,
+		Turn:       1,
+		TurnID:     "t1",
+		Step:       2,
+		ToolCallID: "c1",
+		Result:     short,
+	}, ts)
+	if !ok {
+		t.Fatal("EncodeHyperionEvent returned ok=false for step_end")
+	}
+	endEvent, isEnd := wire.(StepEndEvent)
+	if !isEnd {
+		t.Fatalf("wire type = %T, want StepEndEvent", wire)
+	}
+	if endEvent.Result != short {
+		t.Fatal("short result must be passed through without copying")
+	}
+	if endEvent.Result.Truncated {
+		t.Fatal("short result must not be marked truncated")
+	}
+
+	longStdout := strings.Repeat("中", 40_000) // 120 KB of 3-byte runes
+	longStderr := strings.Repeat("ab🙂", 20_000)
+	orig := &hyperion.ExecResult{
+		Stdout:   longStdout,
+		Stderr:   longStderr,
+		ExitCode: 1,
+		TimedOut: true,
+	}
+	wire, ok = EncodeHyperionEvent(hyperion.Event{
+		Kind:       hyperion.EventStepEnd,
+		Turn:       1,
+		TurnID:     "t1",
+		Step:       3,
+		ToolCallID: "c2",
+		Result:     orig,
+	}, ts)
+	if !ok {
+		t.Fatal("EncodeHyperionEvent returned ok=false for oversized step_end")
+	}
+	raw, err := json.Marshal(wire)
+	if err != nil {
+		t.Fatalf("marshal step_end: %v", err)
+	}
+	if len(raw) > 16*1024 {
+		t.Fatalf("step_end wire frame is %d bytes, want the streams slimmed", len(raw))
+	}
+
+	var decoded StepEndEvent
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal step_end: %v", err)
+	}
+	if decoded.Result == nil {
+		t.Fatal("decoded step_end lost its result")
+	}
+	if !decoded.Result.Truncated {
+		t.Fatal("oversized result must be marked truncated")
+	}
+	if got := len(decoded.Result.Stdout); got == 0 || got > maxWireStepResultStreamBytes {
+		t.Fatalf("stdout wire length = %d, want 1..%d", got, maxWireStepResultStreamBytes)
+	}
+	if got := len(decoded.Result.Stderr); got == 0 || got > maxWireStepResultStreamBytes {
+		t.Fatalf("stderr wire length = %d, want 1..%d", got, maxWireStepResultStreamBytes)
+	}
+	if !utf8.ValidString(decoded.Result.Stdout) {
+		t.Fatal("slimmed stdout is not valid UTF-8")
+	}
+	if !utf8.ValidString(decoded.Result.Stderr) {
+		t.Fatal("slimmed stderr is not valid UTF-8")
+	}
+	if !strings.HasSuffix(longStdout, decoded.Result.Stdout) {
+		t.Fatal("slimmed stdout must keep the tail of the original stream")
+	}
+	if !strings.HasSuffix(longStderr, decoded.Result.Stderr) {
+		t.Fatal("slimmed stderr must keep the tail of the original stream")
+	}
+
+	// The in-process result the turn and trace still read must be untouched.
+	if orig.Stdout != longStdout || orig.Stderr != longStderr {
+		t.Fatal("original ExecResult streams were mutated")
+	}
+	if orig.Truncated {
+		t.Fatal("original ExecResult.Truncated was set by wire encoding")
+	}
+	if !orig.TimedOut || orig.ExitCode != 1 {
+		t.Fatalf("original ExecResult fields changed: %+v", *orig)
+	}
+}
+
+func TestSlimStepEndResultForWireBoundaries(t *testing.T) {
+	if got := slimStepEndResultForWire(nil); got != nil {
+		t.Fatalf("nil result = %+v, want nil", got)
+	}
+
+	exact := &hyperion.ExecResult{Stdout: strings.Repeat("a", maxWireStepResultStreamBytes)}
+	if got := slimStepEndResultForWire(exact); got != exact {
+		t.Fatal("result at the byte threshold must be passed through")
+	}
+
+	over := &hyperion.ExecResult{Stdout: strings.Repeat("a", maxWireStepResultStreamBytes+1)}
+	slim := slimStepEndResultForWire(over)
+	if slim == over {
+		t.Fatal("oversized result must be copied")
+	}
+	if len(slim.Stdout) != maxWireStepResultStreamBytes || !slim.Truncated {
+		t.Fatalf("slim stdout len=%d truncated=%v", len(slim.Stdout), slim.Truncated)
+	}
+	if len(over.Stdout) != maxWireStepResultStreamBytes+1 || over.Truncated {
+		t.Fatal("source result was mutated")
 	}
 }
 

@@ -138,6 +138,11 @@ func (s *Sandbox) Exec(ctx context.Context, req hyperion.ExecRequest, onChunk fu
 	var chunkMu sync.Mutex
 	stdoutCap := newStreamCapture("stdout", onChunk, &chunkMu)
 	stderrCap := newStreamCapture("stderr", onChunk, &chunkMu)
+	// Late/normal paths call Finalize (which flushes and closes); these defers
+	// only matter on early returns, where they release the coalescing timers so
+	// no chunk can be emitted after Exec has returned.
+	defer stdoutCap.Close()
+	defer stderrCap.Close()
 
 	start := time.Now()
 	rt, err := qjs.New(qjs.Option{

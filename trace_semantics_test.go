@@ -296,6 +296,58 @@ func TestRecordStepResultTruncatedWithCmdLogStillHasInner(t *testing.T) {
 	}
 }
 
+func TestRecordStepResultInnerTimedOutFromCmdLog(t *testing.T) {
+	// The outer script exited 0, but one inner runCmd hit its own timeoutMs deadline:
+	// trace.jsonl must record inner_timed_out while step-level timed_out stays false.
+	ev := recordSingleCodeStep(t, ExecResult{
+		ExitCode: 0,
+		Stdout:   "partial output\n[cmd] exit_code=-1 duration_ms=250 timed_out=true\n",
+		CmdResults: []CmdResult{
+			{ExitCode: 0, DurationMS: 11},
+			{ExitCode: -1, TimedOut: true, DurationMS: 250},
+		},
+	})
+	if got := ev["inner_timed_out"]; got != true {
+		t.Fatalf("inner_timed_out = %v, want true", got)
+	}
+	if got, _ := ev["timed_out"].(bool); got {
+		t.Fatalf("step-level timed_out must stay false when the outer script exited normally, got %v", ev["timed_out"])
+	}
+	if inner, ok := ev["inner_exit_code"].(float64); !ok || int(inner) != -1 {
+		t.Fatalf("inner_exit_code = %v, want -1", ev["inner_exit_code"])
+	}
+}
+
+func TestRecordStepResultInnerTimedOutFromStdoutMarker(t *testing.T) {
+	// Sandboxes without the HYPERION_CMD_LOG side-channel still surface runCmd's
+	// own header line, so the fallback must not lose the inner timeout signal.
+	ev := recordSingleCodeStep(t, ExecResult{
+		ExitCode: 0,
+		Stdout:   "noise\n[cmd] exit_code=-1 duration_ms=250 timed_out=true\n",
+	})
+	if got := ev["inner_timed_out"]; got != true {
+		t.Fatalf("inner_timed_out = %v, want true from the stdout marker", got)
+	}
+}
+
+func TestRecordStepResultInnerTimedOutOmittedWithoutInnerTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		res  ExecResult
+	}{
+		{"cmd_log_no_timeout", ExecResult{ExitCode: 0, Stdout: "[cmd] exit_code=0 duration_ms=5\n", CmdResults: []CmdResult{{ExitCode: 0, DurationMS: 5}}}},
+		{"stdout_marker_without_timeout", ExecResult{ExitCode: 1, Stdout: "[cmd] exit_code=1 duration_ms=5\n"}},
+		{"step_timeout_without_any_cmd", ExecResult{ExitCode: -1, TimedOut: true, Stderr: "killed"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := recordSingleCodeStep(t, tc.res)
+			if got, present := ev["inner_timed_out"]; present {
+				t.Fatalf("inner_timed_out = %v, want omitted", got)
+			}
+		})
+	}
+}
+
 func TestBunSandboxCapturesCmdResultsSideChannel(t *testing.T) {
 	sb, err := NewLocalBunSandbox("")
 	if err != nil {

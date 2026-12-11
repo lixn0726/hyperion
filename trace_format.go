@@ -15,9 +15,20 @@ import (
 )
 
 const (
-	maxToolStreamBytes  = 12 * 1024
-	headToolStreamBytes = 9 * 1024
-	tailToolStreamBytes = 3 * 1024
+	// defaultStepOutputFileThresholdBytes keeps ordinary run_code results in the
+	// trace event stream. Larger or truncated results get a searchable sidecar.
+	//
+	// This must stay <= ContextPolicy.ArchiveOutputBytes: freezeStaleToolOutputs
+	// only replaces a stale tool result with a placeholder once it has a sidecar
+	// (see its `ref.OutFile == ""` guard), so raising this above the freeze
+	// threshold would leave 4-32 KiB steps unfreezable in the live tail.
+	defaultStepOutputFileThresholdBytes = 4 * 1024
+	// Read throughput: a 32 KiB inline wire budget (24 KiB head + 8 KiB tail, 3:1)
+	// lets a 400-line source read or a full build/test tail land in one step instead
+	// of forcing a second round trip just below the old 12 KiB cut.
+	maxToolStreamBytes  = 32 * 1024
+	headToolStreamBytes = 24 * 1024
+	tailToolStreamBytes = 8 * 1024
 	maxSlugLen          = 48
 )
 
@@ -40,6 +51,7 @@ type traceSink interface {
 	RecordTurnSummary(turn, steps int, usage model.Usage, stopReason, outcome, errText string) error
 	RecordSessionEnd() error
 	RecordCompaction(rec CompactionRecord) error
+	RecordNotice(rec NoticeRecord) error
 	RecordCompartment(seg Compartment) error
 	RecordModelChange(rec ModelChangeRecord) error
 	RecordModeChange(rec ModeChangeRecord) error
@@ -81,6 +93,7 @@ func (noopTraceSink) RecordTurnSummary(int, int, model.Usage, string, string, st
 }
 func (noopTraceSink) RecordSessionEnd() error                   { return nil }
 func (noopTraceSink) RecordCompaction(CompactionRecord) error   { return nil }
+func (noopTraceSink) RecordNotice(NoticeRecord) error           { return nil }
 func (noopTraceSink) RecordCompartment(Compartment) error       { return nil }
 func (noopTraceSink) RecordModelChange(ModelChangeRecord) error { return nil }
 func (noopTraceSink) RecordModeChange(ModeChangeRecord) error   { return nil }
@@ -102,12 +115,13 @@ type codeStepEvent struct {
 	Step                int      `json:"step"`
 	ToolUseID           string   `json:"tool_use_id,omitempty"`
 	Intent              string   `json:"intent"`
-	Script              string   `json:"script"`
-	OutFile             string   `json:"out_file"`
+	Script              string   `json:"script,omitempty"`
+	OutFile             string   `json:"out_file,omitempty"`
 	OutputBytes         int      `json:"output_bytes,omitempty"`
 	ExitCode            int      `json:"exit_code"`
 	InnerExitCode       *int     `json:"inner_exit_code,omitempty"`
 	InnerExitCodeSource string   `json:"inner_exit_code_source,omitempty"` // "cmd_log" | "stdout"
+	InnerTimedOut       bool     `json:"inner_timed_out,omitempty"`
 	CmdCount            int      `json:"cmd_count,omitempty"`
 	DurationMS          int64    `json:"duration_ms"`
 	TimedOut            bool     `json:"timed_out"`
@@ -180,6 +194,12 @@ type compactionEvent struct {
 	CompactionRecord
 }
 
+type noticeEvent struct {
+	Type string `json:"type"`
+	TS   string `json:"ts"`
+	NoticeRecord
+}
+
 type compartmentEvent struct {
 	Type string `json:"type"`
 	TS   string `json:"ts"`
@@ -213,6 +233,8 @@ func extractObservationFields(ev any, rawJSON []byte) (eventType string, turn, s
 	case turnSummaryEvent:
 		return typed.Type, typed.Turn, 0, 0
 	case compactionEvent:
+		return typed.Type, typed.Turn, 0, typed.Seq
+	case noticeEvent:
 		return typed.Type, typed.Turn, 0, typed.Seq
 	case compartmentEvent:
 		return typed.Type, typed.Turn, 0, 0
@@ -256,7 +278,7 @@ func stepFileStderrLineBase(stdout string) int {
 }
 
 // FormatToolResult formats an ExecResult concisely for the LLM, capping each
-// output stream at 12 KiB (Head 9 KiB + Tail 3 KiB with UTF-8 safe boundaries)
+// output stream at 32 KiB (Head 24 KiB + Tail 8 KiB with UTF-8 safe boundaries)
 // and referencing outPath when output is truncated.
 func FormatToolResult(res ExecResult, outPath string) string {
 	displayOutPath, relOutPath := normalizeStepOutPath(outPath)
@@ -304,7 +326,7 @@ func truncateToolStream(streamName, s string) (string, bool) {
 	return truncateToolStreamWithRef(streamName, s, "", 0)
 }
 
-// truncateToolStreamWithRef caps s at 12 KiB (head + tail). When relOutPath is set, the notice names the
+// truncateToolStreamWithRef caps s at 32 KiB (head + tail). When relOutPath is set, the notice names the
 // omitted range in step-file line numbers (the numbering search_history(ref=...) uses); fileLineBase is
 // the number of step-file lines that precede the stream's first line in steps/*.out.txt.
 func truncateToolStreamWithRef(streamName, s, relOutPath string, fileLineBase int) (string, bool) {
@@ -328,10 +350,10 @@ func truncateToolStreamWithRef(streamName, s, relOutPath string, fileLineBase in
 		// The first/last omitted lines are only partly dropped by the byte cuts; name them so nothing is missed.
 		omittedFrom := fileLineBase + strings.Count(s[:headEnd], "\n") + 1
 		omittedTo := fileLineBase + strings.Count(s[:tailStart], "\n") + 1
-		fmt.Fprintf(&b, "... [%s truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB — call search_history(ref=%q, start_line=%d, end_line=%d) to inspect omitted lines (file line numbers)] ...\n",
+		fmt.Fprintf(&b, "... [%s truncated at 32 KiB of %d bytes (%d lines omitted); showing first 24 KiB and last 8 KiB — call search_history(ref=%q, start_line=%d, end_line=%d) to inspect omitted lines (file line numbers)] ...\n",
 			streamName, len(s), omittedLines, relOutPath, omittedFrom, omittedTo)
 	} else {
-		fmt.Fprintf(&b, "... [%s truncated at 12 KiB of %d bytes (%d lines omitted); showing first 9 KiB and last 3 KiB] ...\n",
+		fmt.Fprintf(&b, "... [%s truncated at 32 KiB of %d bytes (%d lines omitted); showing first 24 KiB and last 8 KiB] ...\n",
 			streamName, len(s), omittedLines)
 	}
 	b.WriteString(tail)

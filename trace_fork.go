@@ -60,7 +60,7 @@ func ForkTrace(sourceTraceRoot, sourceSessionID string, opts ForkTraceOptions) (
 
 	targetRoot := cmp.Or(strings.TrimSpace(opts.TargetTraceRoot), sourceTraceRoot)
 	newSessionID := cmp.Or(strings.TrimSpace(opts.NewSessionID), generateSessionID())
-	targetDir, targetStepsDir, targetTracePath, err := validateTraceSession(targetRoot, newSessionID)
+	targetDir, _, targetTracePath, err := validateTraceSession(targetRoot, newSessionID)
 	if err != nil {
 		return TracedSessionLocation{}, err
 	}
@@ -97,10 +97,6 @@ func ForkTrace(sourceTraceRoot, sourceSessionID string, opts ForkTraceOptions) (
 			_ = os.RemoveAll(targetDir)
 		}
 	}()
-	if err := os.MkdirAll(targetStepsDir, 0o700); err != nil {
-		return TracedSessionLocation{}, fmt.Errorf("create target steps dir: %w", err)
-	}
-
 	if err := copyForkArtifacts(sourceDir, targetDir, kept); err != nil {
 		return TracedSessionLocation{}, err
 	}

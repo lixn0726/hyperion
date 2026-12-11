@@ -21,8 +21,6 @@ import (
 )
 
 const (
-	maxInMemoryArchivedMessages = 512
-
 	sessionStateIdle   int32 = 0
 	sessionStateBusy   int32 = 1
 	sessionStateClosed int32 = 2
@@ -42,29 +40,43 @@ type CloseHook func(ctx context.Context) error
 type Config struct {
 	Model, WorkDir, TraceDir, SessionID string
 	MaxSteps, MaxTokens                 int
-	ReasoningEffort                     string
-	DumpLLMRequests, ReadOnly           bool
-	SafetyMode                          SafetyMode
-	SandboxRuntime                      SandboxRuntime
-	Approver                            Approver
-	SynthesizeOnMaxSteps                bool
-	SDKDecls                            string
-	SystemPromptPrefixOverride          string
-	Bridge                              *HostBridge
-	OnSandboxClose                      []SandboxCloseHook
-	Context                             ContextPolicy
-	Extensions                          []Extension
-	EventSinks                          []func(Event)
-	TraceObservers                      []TraceObserver
-	OnClose                             []CloseHook
+	// MaxTextOnlyContinuations caps the TOTAL number of internal text-only
+	// continuations per turn (see textOnlyContinuationCaps): back-to-back
+	// no-tool nudges are separately capped at 2 in a row, reset by any
+	// tool_use. Zero means the default total (12); a negative value (e.g. -1)
+	// disables the guard entirely.
+	MaxTextOnlyContinuations   int
+	ReasoningEffort            string
+	DumpLLMRequests, ReadOnly  bool
+	SafetyMode                 SafetyMode
+	SandboxRuntime             SandboxRuntime
+	Approver                   Approver
+	SynthesizeOnMaxSteps       bool
+	SDKDecls                   string
+	SystemPromptPrefixOverride string
+	Bridge                     *HostBridge
+	OnSandboxClose             []SandboxCloseHook
+	Context                    ContextPolicy
+	Extensions                 []Extension
+	EventSinks                 []func(Event)
+	TraceObservers             []TraceObserver
+	OnClose                    []CloseHook
 }
 
 // SessionStats summarizes live session counters, active model settings, and cumulative usage.
+//
+// ContextWindow is the model context window the compaction policy is actually
+// using and PromptTokens is the prompt size of the most recent model call, i.e.
+// the closest single reading of "how full the context is". Both are reported so
+// a caller never has to re-derive the window by name or mistake the cumulative
+// TotalUsage ledger for the current occupancy.
 type SessionStats struct {
-	Turns, Steps, Messages int
-	Provider               string
-	Model, ReasoningEffort string
-	TotalUsage             model.Usage
+	Turns, Steps, Messages, ProjectedMessages int
+	Provider                                  string
+	Model, ReasoningEffort                    string
+	TotalUsage                                model.Usage
+	ContextWindow                             int64
+	PromptTokens                              int64
 }
 
 // BuiltInToolDefs returns the static built-in tool schemas exposed to the model.
@@ -96,7 +108,7 @@ type Session struct {
 	bridge                             *HostBridge
 	prelude                            RuntimePrelude
 	systemPrompt                       string
-	messages, archivedMessages         []SequencedMessage
+	messages                           []SequencedMessage // append-only transcript
 	lastMsgSeq, turns, steps, llmCalls int
 	hasBaseline                        bool
 	lastInputTokens                    int64
@@ -245,7 +257,11 @@ func ResumeSession(client model.Client, sandbox Sandbox, cfg Config, sessionID s
 			sess.systemPrompt = savedSnap.SystemPrompt
 		}
 	}
-	sess.messages = loaded.SequencedMessages
+	if len(loaded.Transcript) > 0 {
+		sess.messages = CloneSequencedMessages(loaded.Transcript)
+	} else {
+		sess.messages = CloneSequencedMessages(loaded.SequencedMessages)
+	}
 	sess.lastMsgSeq = loaded.LastSeq
 	sess.totalUsage = loaded.TotalUsage
 	sess.turns = loaded.Turns
@@ -404,12 +420,19 @@ func (s *Session) activeTools() []model.ToolDef {
 		seen[td.Name] = struct{}{}
 		merged = append(merged, td)
 	}
+	// Direct LLM tools keep their host-side schema verbatim: no required
+	// `intent` injection (see isIntentExemptTool).
+	intentExempt := s.intentExemptToolNames()
 	for _, td := range extTools {
 		name := strings.TrimSpace(td.Name)
 		if _, dup := seen[name]; name == "" || dup {
 			continue
 		}
 		seen[name] = struct{}{}
+		if _, exempt := intentExempt[name]; exempt || isIntentExemptDirectToolName(name) {
+			merged = append(merged, td)
+			continue
+		}
 		merged = append(merged, wrapToolWithIntent(td))
 	}
 	return merged
@@ -516,12 +539,29 @@ func (s *Session) Compact(ctx context.Context) (CompactionResult, error) {
 	return s.CompactWithInstructions(ctx, "")
 }
 
-// Messages returns a concurrency-safe deep clone of the active canonical message tail.
+// Messages returns a concurrency-safe deep clone of the full append-only transcript.
+// Compaction never deletes from this history; use ProjectedMessages for the wire view.
 func (s *Session) Messages() []SequencedMessage {
 	if s == nil {
 		return nil
 	}
 	return s.snapshotMessages()
+}
+
+// Transcript is an alias for Messages: the complete append-only history.
+func (s *Session) Transcript() []SequencedMessage { return s.Messages() }
+
+// ProjectedMessages returns the compacted wire view (m0/m1 summaries + uncovered tail)
+// that would be sent to the LLM, without mutating the transcript.
+func (s *Session) ProjectedMessages() []SequencedMessage {
+	if s == nil {
+		return nil
+	}
+	transcript := s.snapshotMessages()
+	if s.contextMgr == nil {
+		return transcript
+	}
+	return s.contextMgr.ProjectedMessages(transcript)
 }
 
 // Abort idempotently cancels an active RunTurn, Compact, or CompactWithInstructions call,
@@ -743,23 +783,78 @@ func (s *Session) IsReadOnly() bool {
 func (s *Session) Stats() SessionStats {
 	s.metaMu.RLock()
 	msgCount := len(s.messages)
-	if s.hasBaseline {
-		msgCount++
-	}
+	transcriptSnap := CloneSequencedMessages(s.messages)
 	client := s.client
+	modelName := s.cfg.Model
+	promptTokens := s.lastInputTokens
 	stats := SessionStats{
 		Turns:           s.turns,
 		Steps:           s.steps,
 		Messages:        msgCount,
-		Model:           s.cfg.Model,
+		Model:           modelName,
 		ReasoningEffort: s.cfg.ReasoningEffort,
 		TotalUsage:      s.totalUsage,
+		PromptTokens:    promptTokens,
 	}
 	s.metaMu.RUnlock()
+	if s.contextMgr != nil {
+		stats.ContextWindow = s.contextMgr.EffectiveContextWindow(modelName)
+		stats.ProjectedMessages = len(s.contextMgr.ProjectedMessages(transcriptSnap))
+	} else {
+		stats.ProjectedMessages = msgCount
+	}
 	if client != nil {
 		stats.Provider = client.Provider()
 	}
 	return stats
+}
+
+// ContextWindowTokens returns the model context window the compaction policy is using.
+// It is the value callers should render as the context gauge denominator; it comes from
+// the resolved ModelSpec whenever one was discovered, and only falls back to a name-based
+// estimate when the catalog has no window for the model.
+func (s *Session) ContextWindowTokens() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.Stats().ContextWindow
+}
+
+// SetContextWindowTokens overrides the model context window used for compaction thresholds.
+// Passing 0 restores the catalog/name-derived value.
+func (s *Session) SetContextWindowTokens(tokens int64) error {
+	if s == nil {
+		return ErrSessionClosed
+	}
+	release, err := s.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer release()
+	tokens = max(int64(0), tokens)
+	s.metaMu.Lock()
+	s.cfg.Context.ContextWindowTokens = tokens
+	s.metaMu.Unlock()
+	if s.contextMgr != nil {
+		s.contextMgr.SetContextWindowTokens(tokens)
+	}
+	return nil
+}
+
+// LastPromptTokens returns the prompt size of the most recent model call, or 0 before the first call.
+func (s *Session) LastPromptTokens() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.Stats().PromptTokens
+}
+
+// setLastPromptTokens records the prompt size of the latest model call so Stats,
+// which may be read from another goroutine, never races the turn loop.
+func (s *Session) setLastPromptTokens(n int64) {
+	s.metaMu.Lock()
+	s.lastInputTokens = n
+	s.metaMu.Unlock()
 }
 
 // TotalUsage returns cumulative token usage across all turns and compactions in this session.
@@ -771,8 +866,7 @@ func (s *Session) TurnCount() int { return s.Stats().Turns }
 // StepCount returns the number of tool steps executed in this session.
 func (s *Session) StepCount() int { return s.Stats().Steps }
 
-// MessageCount returns the number of conversation messages currently held in session history,
-// counting an active compacted baseline checkpoint plus retained tail messages.
+// MessageCount returns the number of messages in the full append-only transcript.
 func (s *Session) MessageCount() int { return s.Stats().Messages }
 
 // TraceDir returns the session trace directory, or "" if tracing is disabled.

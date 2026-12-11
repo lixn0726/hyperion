@@ -55,7 +55,7 @@ func truncWriteStepFixture(t *testing.T, stdout string) (traceDir, rel, outPath 
 
 func truncHintLine(preview string) string {
 	for _, line := range strings.Split(preview, "\n") {
-		if strings.Contains(line, "truncated at 12 KiB") {
+		if strings.Contains(line, "truncated at 32 KiB") {
 			return line
 		}
 	}
@@ -99,7 +99,7 @@ func truncPageThrough(t *testing.T, traceDir, rel string, start, end int) (pages
 // Baseline (H1): today the hint carries placeholders and ref line numbers are file-based.
 // Retires itself (skips) once the hint carries concrete coordinates.
 func TestTruncationBaselineHintPlaceholderAndHeaderOffset(t *testing.T) {
-	stdout := truncNumberedStdout(1000)
+	stdout := truncNumberedStdout(2000)
 	traceDir, rel, outPath := truncWriteStepFixture(t, stdout)
 	preview := FormatToolResult(ExecResult{Stdout: stdout}, outPath)
 	if !strings.Contains(preview, "start_line=..., end_line=...") {
@@ -111,9 +111,10 @@ func TestTruncationBaselineHintPlaceholderAndHeaderOffset(t *testing.T) {
 	}
 }
 
-// Baseline (H2): reading the omitted middle through ref works, but takes many 4 KiB pages.
+// Baseline (H2): reading the omitted middle through ref works, paging at the
+// 8 KiB / 256-line page budget (was 4 KiB / 200 lines, i.e. >= 4 pages).
 func TestTruncationBaselineOmittedRangeNeedsManyPages(t *testing.T) {
-	stdout := truncNumberedStdout(1000)
+	stdout := truncNumberedStdout(2000)
 	traceDir, rel, _ := truncWriteStepFixture(t, stdout)
 	first, last := truncOmittedLines(stdout)
 	pages, text := truncPageThrough(t, traceDir, rel, first+truncStepHeaderLines, last+truncStepHeaderLines)
@@ -123,15 +124,15 @@ func TestTruncationBaselineOmittedRangeNeedsManyPages(t *testing.T) {
 		}
 	}
 	t.Logf("omitted stdout lines %d-%d (%d rows) took %d ref pages (maxRefInspectBytes=%d)", first, last, last-first+1, pages, maxRefInspectBytes)
-	if pages < 4 {
-		t.Fatalf("expected >= 4 pages for ~18 KB omitted, got %d; H2 (paging is costly) is weaker than assumed", pages)
+	if pages < 3 || pages > 5 {
+		t.Fatalf("expected 3-5 pages for ~29 KB omitted at the 8 KiB page budget, got %d", pages)
 	}
 }
 
 // Design A: the hint must name the exact file-line range of the omitted stdout lines.
 // Fails until trace_format.go emits concrete coordinates instead of placeholders.
 func TestTruncationHintCarriesConcreteFileCoordinates(t *testing.T) {
-	stdout := truncNumberedStdout(1000)
+	stdout := truncNumberedStdout(2000)
 	traceDir, rel, outPath := truncWriteStepFixture(t, stdout)
 	preview := FormatToolResult(ExecResult{Stdout: stdout}, outPath)
 	m := truncHintCoordsRe.FindStringSubmatch(preview)

@@ -74,7 +74,9 @@ func searchWorkspaceHistory(input HistorySearchInput) ([]HistorySearchHit, error
 			return nil, err
 		}
 		target.Query, target.Limit = input.Query, input.Limit
-		target.Ref, target.StartLine, target.EndLine = input.Ref, input.StartLine, input.EndLine
+		target.Ref, target.ContextSeqs, target.StartLine, target.EndLine = input.Ref, input.ContextSeqs, input.StartLine, input.EndLine
+		target.EventType, target.PathGlob, target.TurnRange = input.EventType, input.PathGlob, input.TurnRange
+		target.TraceCache = input.TraceCache
 		hits, err := searchPersistedSession(target, scan)
 		return prefixWorkspaceHitRefs(hits, summary.SessionID), err
 	}
@@ -82,7 +84,7 @@ func searchWorkspaceHistory(input HistorySearchInput) ([]HistorySearchHit, error
 		return searchCurrentSessionHistory(input)
 	}
 	query := strings.TrimSpace(input.Query)
-	if query == "" {
+	if query == "" && !hasHistorySearchFilters(input) {
 		return nil, errors.New("query or ref must not be empty")
 	}
 	limit := normalizeWorkspaceLimit(input.Limit, defaultHistoryHitLimit, maxHistoryHitLimit)
@@ -90,8 +92,11 @@ func searchWorkspaceHistory(input HistorySearchInput) ([]HistorySearchHit, error
 	if err != nil {
 		return nil, err
 	}
+	currentCandidates = filterSearchCandidates(currentCandidates, input)
 	candidates := currentCandidates
-	for _, summary := range summaries[:min(len(summaries), maxWorkspaceSearchSessions)] {
+	triaged := triageWorkspaceSummaries(summaries, input)
+	for _, candidate := range triaged {
+		summary := candidate.summary
 		if summary.SessionID == input.CurrentSessionID {
 			continue
 		}
@@ -99,19 +104,27 @@ func searchWorkspaceHistory(input HistorySearchInput) ([]HistorySearchHit, error
 		if loadErr != nil {
 			continue
 		}
-		candidates = appendWorkspaceMetadataCandidate(candidates, summary)
+		target.Query, target.Limit = input.Query, input.Limit
+		target.EventType, target.PathGlob, target.TurnRange = input.EventType, input.PathGlob, input.TurnRange
+		target.TraceCache = input.TraceCache
+		metadata := appendWorkspaceMetadataCandidate(nil, summary, candidate.sessionOrder)
+		candidates = append(candidates, filterSearchCandidates(metadata, input)...)
 		historical := collectPersistedSessionCandidates(target, scan)
 		for i := range historical {
 			historical[i].sessionID = summary.SessionID
+			historical[i].sessionOrder = candidate.sessionOrder
 		}
-		candidates = append(candidates, historical...)
+		candidates = append(candidates, filterSearchCandidates(historical, target)...)
 	}
 	if len(candidates) == 0 {
 		return nil, nil
 	}
 	terms := compactSearchTerms(query)
 	if len(terms) == 0 {
-		return nil, nil
+		if !hasHistorySearchFilters(input) {
+			return nil, nil
+		}
+		return enumerateSearchCandidates(candidates, limit, true), nil
 	}
 	return rankSearchCandidates(candidates, terms, strings.ToLower(query), limit), nil
 }
@@ -186,7 +199,7 @@ func listWorkspaceSessionHits(summaries []SessionSummary, input HistorySearchInp
 		snippet, _ := truncateUTF8(scrub.ScrubText(body.String()), maxHistorySnippetBytesCompact)
 		hits = append(hits, HistorySearchHit{Source: SearchSourceWorkspaceSession, Ref: ref, Score: 1.0, Snippet: snippet})
 	}
-	return hits
+	return applyHistorySearchTotalBudget(hits)
 }
 
 func resolveWorkspaceSession(summaries []SessionSummary, query string) (SessionSummary, error) {
@@ -287,18 +300,22 @@ func searchPersistedSession(input HistorySearchInput, scan persistedSessionTrace
 		return inspectArchivedRef(input)
 	}
 	candidates := collectPersistedSessionCandidates(input, scan)
+	candidates = filterSearchCandidates(candidates, input)
 	query := strings.TrimSpace(input.Query)
-	if query == "" {
+	if query == "" && !hasHistorySearchFilters(input) {
 		return nil, errors.New("query or ref must not be empty")
 	}
 	terms := compactSearchTerms(query)
-	if len(terms) == 0 {
+	if len(terms) == 0 && !hasHistorySearchFilters(input) {
 		return nil, nil
 	}
 	if len(candidates) == 0 {
 		return nil, nil
 	}
 	limit := normalizeWorkspaceLimit(input.Limit, defaultHistoryHitLimit, maxHistoryHitLimit)
+	if len(terms) == 0 {
+		return enumerateSearchCandidates(candidates, limit, false), nil
+	}
 	return rankSearchCandidates(candidates, terms, strings.ToLower(query), limit), nil
 }
 
@@ -356,19 +373,117 @@ func appendAllSessionStepCandidates(dst []searchCandidate, traceDir string) []se
 			continue
 		}
 		if content, _, ok := readBoundedRegularFile(resolved, maxStepOutputSearchBytes); ok {
+			before := len(dst)
 			dst = appendCandidate(dst, SearchSourceStepOutput, "", rel, scrub.ScrubText(strings.TrimRight(content, "\r\n")), 0)
+			if len(dst) > before {
+				dst[len(dst)-1].paths = []string{rel}
+			}
 		}
 	}
 	return dst
 }
 
-func appendWorkspaceMetadataCandidate(dst []searchCandidate, summary SessionSummary) []searchCandidate {
+type workspaceSummaryTriage struct {
+	summary      SessionSummary
+	score        float64
+	sessionOrder int
+}
+
+// triageWorkspaceSummaries keeps the cheap summary.json pass ahead of trace scans.
+// Metadata matches are preferred, while recent sessions backfill the bounded scan
+// set so a query that only appears in a trace event is still discoverable.
+func triageWorkspaceSummaries(summaries []SessionSummary, input HistorySearchInput) []workspaceSummaryTriage {
+	query := strings.TrimSpace(input.Query)
+	terms := compactSearchTerms(query)
+	type scored struct {
+		workspaceSummaryTriage
+		matched bool
+		index   int
+	}
+	all := make([]scored, 0, len(summaries))
+	for index, summary := range summaries {
+		if summary.SessionID == input.CurrentSessionID {
+			continue
+		}
+		score, matched := scoreWorkspaceSummary(summary, terms, query, input.PathGlob)
+		all = append(all, scored{workspaceSummaryTriage: workspaceSummaryTriage{summary: summary, score: score}, matched: matched, index: index})
+	}
+	// Keep ListTraces' recency order for ties and for backfill. The metadata score
+	// only determines which sessions get the first scan slots.
+	slices.SortStableFunc(all, func(left, right scored) int {
+		if left.matched != right.matched {
+			if left.matched {
+				return -1
+			}
+			return 1
+		}
+		if left.score != right.score {
+			if left.score > right.score {
+				return -1
+			}
+			return 1
+		}
+		return left.index - right.index
+	})
+	selected := make([]workspaceSummaryTriage, 0, min(len(all), maxWorkspaceSearchSessions))
+	for _, item := range all[:min(len(all), maxWorkspaceSearchSessions)] {
+		// ListTraces already sorts by UpdatedAt descending. Preserve that
+		// recency rank for query-less result ordering even when an older
+		// summary wins stage-one triage by score.
+		item.sessionOrder = item.index + 1
+		selected = append(selected, item.workspaceSummaryTriage)
+	}
+	return selected
+}
+
+func scoreWorkspaceSummary(summary SessionSummary, terms []string, query, pathGlob string) (float64, bool) {
+	metadata := strings.Join([]string{
+		summary.SessionID, summary.Model, summary.GitHead, summary.FirstPrompt, summary.LastPrompt,
+		strings.Join(summary.TouchedFiles, " "), strings.Join(summary.StepIntents, " "),
+	}, " ")
+	freqs, docLen := countTermFreqs(metadata)
+	score := 0.0
+	matched := len(terms) == 0
+	for _, term := range terms {
+		if freq := freqs[term]; freq > 0 {
+			matched = true
+			score += float64(freq)
+		}
+	}
+	if strings.TrimSpace(query) != "" && strings.Contains(strings.ToLower(metadata), strings.ToLower(query)) {
+		score += phraseSubstringBonus
+	}
+	if pathGlob != "" {
+		pathMatched := false
+		for _, path := range summary.TouchedFiles {
+			if matchSearchHistoryPathGlob(pathGlob, path) {
+				pathMatched = true
+				score += phraseSubstringBonus * 2
+				break
+			}
+		}
+		matched = matched || pathMatched
+	}
+	if docLen == 0 && len(terms) > 0 {
+		matched = false
+	}
+	return score, matched
+}
+
+func appendWorkspaceMetadataCandidate(dst []searchCandidate, summary SessionSummary, sessionOrder int) []searchCandidate {
 	var body strings.Builder
 	fmt.Fprintf(&body, "session_id: %s\nupdated_at: %s\nturns: %d\nsteps: %d\nmodel: %s\ngit_head: %s\nfirst_prompt: %s\nlast_prompt: %s\ntouched_files: %s\nstep_intents: %s",
 		summary.SessionID, summary.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"), summary.Turns, summary.Steps,
 		summary.Model, summary.GitHead, summary.FirstPrompt, summary.LastPrompt,
 		strings.Join(summary.TouchedFiles, ", "), strings.Join(summary.StepIntents, "; "))
-	return appendCandidate(dst, SearchSourceWorkspaceSession, "session:"+summary.SessionID, "", scrub.ScrubText(body.String()), 0)
+	before := len(dst)
+	dst = appendCandidate(dst, SearchSourceWorkspaceSession, "session:"+summary.SessionID, "", scrub.ScrubText(body.String()), 0)
+	if len(dst) > before {
+		dst[len(dst)-1].sessionID = summary.SessionID
+		dst[len(dst)-1].sessionOrder = sessionOrder
+		dst[len(dst)-1].paths = slices.Clone(summary.TouchedFiles)
+	}
+	return dst
 }
 
 func compactSearchTerms(query string) []string {

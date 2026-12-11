@@ -121,6 +121,111 @@ func TestToolIntentValidationAndExtensionStripping(t *testing.T) {
 	}
 }
 
+// directToolContractExtension advertises direct LLM tools (subagent_*/botbowl_*)
+// plus one provider-declared exempt tool and one ordinary custom tool.
+type directToolContractExtension struct {
+	input model.Block
+	calls int
+}
+
+func (e *directToolContractExtension) Name() string { return "direct-contract" }
+
+func (e *directToolContractExtension) Tools() []model.ToolDef {
+	mk := func(name string) model.ToolDef {
+		return model.ToolDef{Name: name, Description: name, Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"value": map[string]any{"type": "string"}},
+		}}
+	}
+	return []model.ToolDef{mk("subagent_spawn"), mk("botbowl_task"), mk("external_direct_tool"), mk("custom_tool")}
+}
+
+func (e *directToolContractExtension) IntentExemptToolNames() []string {
+	return []string{"external_direct_tool"}
+}
+
+func (e *directToolContractExtension) BeforeModelCall(context.Context, *OutboundCall) error {
+	return nil
+}
+func (e *directToolContractExtension) AfterModelCall(context.Context, model.Response, time.Time) error {
+	return nil
+}
+func (e *directToolContractExtension) Close(context.Context) error { return nil }
+func (e *directToolContractExtension) ExecuteTool(_ context.Context, call model.Block) (model.Block, error) {
+	e.calls++
+	e.input = call
+	return model.Block{Text: "ok"}, nil
+}
+
+func schemaRequiresIntent(t *testing.T, params map[string]any) bool {
+	t.Helper()
+	props, _ := params["properties"].(map[string]any)
+	_, hasIntentProp := props["intent"]
+	switch req := params["required"].(type) {
+	case []string:
+		return hasIntentProp || containsString(req, "intent")
+	case []any:
+		for _, v := range req {
+			if v == "intent" {
+				return true
+			}
+		}
+		return hasIntentProp
+	default:
+		return hasIntentProp
+	}
+}
+
+func TestDirectLLMToolsExemptFromIntent(t *testing.T) {
+	ext := &directToolContractExtension{}
+	sess, err := NewSession(&fakeModel{}, noopExecSandbox{}, Config{
+		Model: "test-model", WorkDir: t.TempDir(), TraceDir: t.TempDir(), Extensions: []Extension{ext},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close(context.Background())
+
+	// Schema: direct tools keep host schema verbatim; built-ins and ordinary
+	// extension tools still gain required intent.
+	for _, td := range sess.activeTools() {
+		switch td.Name {
+		case "subagent_spawn", "botbowl_task", "external_direct_tool":
+			if schemaRequiresIntent(t, td.Parameters) {
+				t.Fatalf("%s must be intent-exempt, got %#v", td.Name, td.Parameters)
+			}
+		case runCodeToolName, editFileToolName, searchHistoryToolName, "custom_tool":
+			if !schemaRequiresIntent(t, td.Parameters) {
+				t.Fatalf("%s must keep required intent, got %#v", td.Name, td.Parameters)
+			}
+		}
+	}
+
+	// Enforcement: direct tools execute without intent; ordinary custom and
+	// built-in run_code/edit_file/search_history still reject missing intent.
+	for _, name := range []string{"subagent_spawn", "botbowl_task", "external_direct_tool"} {
+		result, err := sess.executeToolCall(context.Background(), 1, model.Block{
+			Name: name, ID: "d1", Input: json.RawMessage(`{"value":"x"}`),
+		}, nil)
+		if err != nil || result.IsError {
+			t.Fatalf("%s without intent should execute: result=%+v err=%v", name, result, err)
+		}
+	}
+	for name, input := range map[string]string{
+		"custom_tool":         `{"value":"x"}`,
+		runCodeToolName:       `{"code":"1"}`,
+		editFileToolName:      `{"path":"x","edits":[]}`,
+		searchHistoryToolName: `{"query":"x"}`,
+	} {
+		result, err := sess.executeToolCall(context.Background(), 1, model.Block{
+			Name: name, ID: "d2", Input: json.RawMessage(input),
+		}, nil)
+		if err != nil || !result.IsError {
+			t.Fatalf("%s without intent should be rejected: result=%+v err=%v", name, result, err)
+		}
+	}
+}
+
 func containsString(values []string, want string) bool {
 	for _, value := range values {
 		if value == want {

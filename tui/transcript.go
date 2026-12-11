@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"hyperion/tui/internal/termui"
 )
@@ -386,6 +387,11 @@ func (t *Transcript) finalizeTurn(ev Event) {
 			}
 		}
 	}
+	if ev.Meter != nil {
+		// A per-turn meter line, so the model's own cost and context footprint stay
+		// visible without opening trace.jsonl.
+		t.AppendNotice("info", formatTurnMeter(ev.Meter))
+	}
 	switch {
 	case ev.Outcome == "canceled":
 		if a := t.lastTurnAssistant(ev.TurnID); a != nil {
@@ -405,6 +411,16 @@ func (t *Transcript) finalizeTurn(ev Event) {
 		}
 	}
 	t.currentTurnID = ""
+}
+
+// formatTurnMeter renders the one-line per-turn dashboard shown at turn end.
+func formatTurnMeter(m *TurnMeter) string {
+	if m == nil {
+		return ""
+	}
+	elapsed := time.Duration(m.ElapsedMS) * time.Millisecond
+	return fmt.Sprintf("meter  steps=%d llm_calls=%d ctx=%s elapsed=%s cache_hit=%.1f%%",
+		m.Steps, m.LLMCalls, formatTokenCount(m.ContextTokens), elapsed.Round(time.Millisecond), m.CacheHitRatio*100)
 }
 
 func (t *Transcript) lastTurnAssistant(turnID string) *transcriptEntry {

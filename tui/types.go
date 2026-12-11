@@ -64,6 +64,17 @@ type Event struct {
 	CompactionNote  string
 	Usage           *Usage
 	TotalUsage      *Usage
+	Meter           *TurnMeter // TurnEnd: per-turn cost/context summary
+}
+
+// TurnMeter reports one turn's context size, cache hit ratio, spend, and elapsed
+// time so the transcript can show what the turn actually cost.
+type TurnMeter struct {
+	ContextTokens int64
+	Steps         int
+	LLMCalls      int
+	ElapsedMS     int64
+	CacheHitRatio float64
 }
 
 // SubmitMode selects how a prompt submitted while busy is queued.

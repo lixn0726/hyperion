@@ -17,9 +17,13 @@ import (
 )
 
 const (
-	defaultRefInspectLines = 80
-	maxRefInspectLines     = 200
-	maxRefInspectBytes     = 4096
+	// Ref inspection pages: a single page can now carry a ~200-line message
+	// in one read (was 80 lines / 4 KiB, forcing multi-turn paging). The
+	// default page tries up to the line cap; the byte cap binds first for
+	// typical line lengths. Header reports the actual span returned.
+	defaultRefInspectLines = 256
+	maxRefInspectLines     = 256
+	maxRefInspectBytes     = 8192
 	maxRefSourceBytes      = 2 * 1024 * 1024 // >= 2x 512 KiB sandbox stream retention cap plus .out.txt envelope
 )
 
@@ -47,7 +51,33 @@ func deduplicateAndSortHits(rawHits []HistorySearchHit, limit int) []HistorySear
 		uniqueHits = append(uniqueHits, hit)
 	}
 	slices.SortFunc(uniqueHits, compareSearchHits)
-	return uniqueHits[:min(len(uniqueHits), limit)]
+	return applyHistorySearchTotalBudget(uniqueHits[:min(len(uniqueHits), limit)])
+}
+
+// applyHistorySearchTotalBudget caps aggregate ref+snippet bytes of one
+// keyword/filter search at maxHistorySearchTotalBytes. Hits keep rank order:
+// a hit that straddles the budget is truncated (UTF-8 safe) to the remaining
+// bytes, and lower-ranked hits beyond the budget are dropped. Ref reads
+// (formatNumberedRefSpan) bypass this helper and use the larger per-page cap.
+func applyHistorySearchTotalBudget(hits []HistorySearchHit) []HistorySearchHit {
+	total := 0
+	out := make([]HistorySearchHit, 0, len(hits))
+	for _, hit := range hits {
+		cost := len(hit.Ref) + len(hit.Snippet) + historyHitFormatOverheadBytes
+		if total+cost <= maxHistorySearchTotalBytes {
+			out = append(out, hit)
+			total += cost
+			continue
+		}
+		remaining := maxHistorySearchTotalBytes - total - len(hit.Ref) - historyHitFormatOverheadBytes
+		if remaining < 128 {
+			break
+		}
+		hit.Snippet, _ = truncateUTF8(hit.Snippet, remaining)
+		out = append(out, hit)
+		break
+	}
+	return out
 }
 
 func mergeDuplicateHits(existing, candidate HistorySearchHit) HistorySearchHit {

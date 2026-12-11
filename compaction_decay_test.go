@@ -502,9 +502,9 @@ func TestCompartmentParsingClampingFailOpenAndStrictPersistenceRollback(t *testi
 					Model:   "claude-sonnet-4-6",
 					WorkDir: workDir,
 					Context: ContextPolicy{
-						ContextWindowTokens: 4000,
-						SoftThresholdRatio:  0.75,
-						ForceThresholdRatio: 0.85,
+						ContextWindowTokens: 5113, // +1113 for tool-schema tokens now counted in estimates; ratios below preserve original absolute soft/force thresholds +1113
+						SoftThresholdRatio:  0.8044,
+						ForceThresholdRatio: 0.8827,
 						ProtectedTailTokens: 250,
 					},
 				})
@@ -835,9 +835,9 @@ func TestCompartmentLegacyAndSoftDeltaResumeFidelity(t *testing.T) {
 		}
 
 		policy := ContextPolicy{
-			ContextWindowTokens: 4000,
-			SoftThresholdRatio:  0.75,
-			ForceThresholdRatio: 0.85,
+			ContextWindowTokens: 5113, // +1113 for tool-schema tokens now counted in estimates; ratios below preserve original absolute soft/force thresholds +1113
+			SoftThresholdRatio:  0.8044,
+			ForceThresholdRatio: 0.8827,
 			ProtectedTailTokens: 400,
 			CacheTTL:            5 * time.Minute,
 			Clock:               clock.Now,

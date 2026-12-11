@@ -421,6 +421,7 @@ func (m *ManagedBridge) DirectLLMTools() []ToolSpec {
 				Name:        name,
 				Description: capDef.Description,
 				Parameters:  params,
+				Direct:      true,
 				Execute: func(ctx context.Context, args json.RawMessage) (string, error) {
 					if invoke == nil {
 						return "", fmt.Errorf("direct mcp tool %q has no invoker", name)

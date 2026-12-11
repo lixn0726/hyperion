@@ -1244,14 +1244,15 @@ func TestForkTraceComprehensive(t *testing.T) {
 			t.Fatalf("unexpected fork-turn1 trace: meta=%+v msgs=%d", loaded.Meta, len(loaded.Messages))
 		}
 
-		// Verify step 1 + _prelude.ts copied, step 2 NOT copied.
+		// Slim parent traces have no persistent steps directory. The fork keeps
+		// the inline run_code source in trace.jsonl and does not invent scripts.
 		forkStepsDir := filepath.Join(traceRoot, "fork-turn1", "steps")
-		if !regularFileExists(filepath.Join(forkStepsDir, stepPreludeFileName)) {
-			t.Fatalf("expected steps/_prelude.ts copied into fork")
+		if _, statErr := os.Stat(forkStepsDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected no steps directory in slim fork, stat err=%v", statErr)
 		}
 		step1Matches, _ := filepath.Glob(filepath.Join(forkStepsDir, "001_*.ts"))
 		step2Matches, _ := filepath.Glob(filepath.Join(forkStepsDir, "002_*.ts"))
-		if len(step1Matches) != 1 || len(step2Matches) != 0 {
+		if len(step1Matches) != 0 || len(step2Matches) != 0 {
 			t.Fatalf("unexpected forked step scripts: step1=%v step2=%v", step1Matches, step2Matches)
 		}
 
@@ -1267,8 +1268,8 @@ func TestForkTraceComprehensive(t *testing.T) {
 			spec: SandboxSpec{Name: "replay-sb", Language: "typescript"},
 			results: []func(ExecRequest) (ExecResult, []StreamChunk, error){
 				func(req ExecRequest) (ExecResult, []StreamChunk, error) {
-					if !strings.Contains(req.ScriptPath, "fork-turn1") {
-						t.Errorf("expected replay to execute forked script, got %q", req.ScriptPath)
+					if req.ScriptPath != "" || !strings.Contains(req.Code, `console.log("step-1-ok");`) {
+						t.Errorf("expected replay to materialize forked inline code, got %+v", req)
 					}
 					return ExecResult{Stdout: "replayed-1\n", ExitCode: 0}, nil, nil
 				},
@@ -1277,6 +1278,21 @@ func TestForkTraceComprehensive(t *testing.T) {
 		replayRes, err := ReplayTraceWithOptions(ctx, replaySB, traceRoot, "fork-turn1", 0, ReplayOptions{AllowWrites: true})
 		if err != nil || len(replayRes) != 1 || replayRes[0].Stdout != "replayed-1\n" {
 			t.Fatalf("ReplayTrace fork-turn1 failed: res=%+v err=%v", replayRes, err)
+		}
+
+		// Legacy traces with a pre-existing steps artifact still copy it during a fork.
+		legacyPrelude := filepath.Join(traceRoot, "parent-sess", "steps", stepPreludeFileName)
+		if err := os.MkdirAll(filepath.Dir(legacyPrelude), 0o700); err != nil {
+			t.Fatalf("create legacy steps dir: %v", err)
+		}
+		if err := os.WriteFile(legacyPrelude, []byte("// legacy prelude\n"), 0o600); err != nil {
+			t.Fatalf("write legacy prelude: %v", err)
+		}
+		if _, err := ForkTrace(traceRoot, "parent-sess", ForkTraceOptions{NewSessionID: "fork-turn1-legacy", UpToTurn: 1}); err != nil {
+			t.Fatalf("ForkTrace legacy artifacts: %v", err)
+		}
+		if !regularFileExists(filepath.Join(traceRoot, "fork-turn1-legacy", "steps", stepPreludeFileName)) {
+			t.Fatalf("expected legacy steps/_prelude.ts copied into fork")
 		}
 
 		summaries, err := ListTraces(traceRoot)

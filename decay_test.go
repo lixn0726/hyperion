@@ -279,6 +279,61 @@ func TestParseCompartmentModelOutputValidationAndNormalization(t *testing.T) {
 	}
 }
 
+func TestSearchHistoryToolResultsDecayFasterThanStepOutputs(t *testing.T) {
+	largeSearch := "[1] [archived_message] seq:42:L1-L200 (score: 1.00)\n" + strings.Repeat("recalled proposal line\n", 120)
+	smallSearch := "[1] [archived_message] seq:7 (score: 1.00)\ntiny snippet"
+	filler := strings.Repeat("step output\n", 20)
+	messages := []SequencedMessage{
+		{Seq: 1, Msg: toolCallMessage("search-old", "search_history", `{"intent":"recall","ref":"seq:42"}`)},
+		{Seq: 2, Msg: toolResultMessage("search-old", largeSearch)},
+		{Seq: 3, Msg: toolCallMessage("run-1", "run_code", `{"intent":"a","code":"1"}`)},
+		{Seq: 4, Msg: toolResultMessage("run-1", filler)},
+		{Seq: 5, Msg: toolCallMessage("search-small", "search_history", `{"intent":"recall","query":"tiny"}`)},
+		{Seq: 6, Msg: toolResultMessage("search-small", smallSearch)},
+		{Seq: 7, Msg: toolCallMessage("run-2", "run_code", `{"intent":"b","code":"2"}`)},
+		{Seq: 8, Msg: toolResultMessage("run-2", filler)},
+		{Seq: 9, Msg: toolCallMessage("search-recent", "search_history", `{"intent":"recall","ref":"seq:9"}`)},
+		{Seq: 10, Msg: toolResultMessage("search-recent", largeSearch)},
+	}
+	frozen := map[string]string{}
+	// No step-output artifacts registered: search_history must decay anyway,
+	// unlike run_code outputs which require a persisted artifact ref.
+	freezeStaleToolOutputs(messages, 0, nil, frozen, 4096, 2)
+
+	stub, decayed := frozen["search-old"]
+	if !decayed {
+		t.Fatalf("old large search_history result was not decayed; frozen=%v", frozen)
+	}
+	if !strings.Contains(stub, "search_history result decayed") || !strings.Contains(stub, "seq:42") || len(stub) >= len(largeSearch)/4 {
+		t.Fatalf("decay stub is not a short ref-bearing summary: %q", stub)
+	}
+	if _, ok := frozen["search-recent"]; ok {
+		t.Fatalf("most recent search_history result decayed too early: %q", frozen["search-recent"])
+	}
+	if _, ok := frozen["search-small"]; ok {
+		t.Fatalf("small search_history result below decay threshold decayed: %q", frozen["search-small"])
+	}
+	if _, ok := frozen["run-1"]; ok {
+		t.Fatalf("unregistered run_code result decayed without artifact: %q", frozen["run-1"])
+	}
+	if searchHistoryDecayKeepRecentSteps < 1 || searchHistoryDecayKeepRecentSteps > 2 {
+		t.Fatalf("keep-recent window=%d steps, want 1-2", searchHistoryDecayKeepRecentSteps)
+	}
+
+	// One step later the previously recent result crosses the window: the
+	// newest result stays raw, its predecessor decays.
+	messages = append(messages,
+		SequencedMessage{Seq: 11, Msg: toolCallMessage("run-3", "run_code", `{"intent":"c","code":"3"}`)},
+		SequencedMessage{Seq: 12, Msg: toolResultMessage("run-3", filler)},
+		SequencedMessage{Seq: 13, Msg: toolCallMessage("run-4", "run_code", `{"intent":"d","code":"4"}`)},
+		SequencedMessage{Seq: 14, Msg: toolResultMessage("run-4", filler)},
+	)
+	freezeStaleToolOutputs(messages, 0, nil, frozen, 4096, 2)
+	if _, ok := frozen["search-recent"]; !ok {
+		t.Fatalf("search_history result did not decay after ageing past the keep-recent window; frozen=%v", frozen)
+	}
+}
+
 func syntheticCompartment(id int, importance int) Compartment {
 	startSeq := (id-1)*6 + 1
 	endSeq := id * 6

@@ -40,6 +40,32 @@ const (
 	archiveNoticeFixedBytes      = len("[") + len(" older history segment(s) archived (") + len(") — call search_history to recall full details]")
 )
 
+const (
+	// Search-history tool results are re-derivable (the same query/ref can be
+	// re-run), unlike run_code step outputs pinned to disk. Large ones therefore
+	// decay much faster than step outputs: once a result is at least this many
+	// bytes and at least searchHistoryDecayKeepRecentSteps tool steps old, it
+	// folds to a short stub (see freezeStaleToolOutputs in context_wire.go).
+	// The most recent searchHistoryDecayKeepRecentSteps results stay verbatim.
+	searchHistoryDecayMinBytes        = 1024
+	searchHistoryDecayKeepRecentSteps = 2
+)
+
+// searchHistoryResultStub renders the decayed form of an old search_history
+// result: byte count plus its first (ref-bearing) line so the model can
+// re-run the lookup instead of carrying the full payload in context.
+func searchHistoryResultStub(text string) string {
+	firstLine := text
+	if idx := strings.IndexByte(text, '\n'); idx >= 0 {
+		firstLine = text[:idx]
+	}
+	firstLine = strings.TrimSpace(firstLine)
+	if len(firstLine) > 160 {
+		firstLine, _ = truncateUTF8(firstLine, 160)
+	}
+	return fmt.Sprintf("[search_history result decayed (%d bytes): %s — re-run search_history with this ref/query to recall full text]", len(text), firstLine)
+}
+
 // Compartment captures an immutable multi-resolution summary of a contiguous raw
 // conversation slice [StartSeq, EndSeq]. Once created, its text tiers and
 // importance never mutate; only its rendered DecayTier shifts deterministically.

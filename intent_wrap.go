@@ -12,6 +12,54 @@ import (
 
 const toolIntentDescription = "Brief statement of why this call runs and what it expects to observe or change (write in the user's language, e.g. 'Label: detail')."
 
+// IntentExemptToolProvider is an optional Extension interface: tools it
+// names are direct LLM tools (registered via DirectLLMTools from MCP
+// ExposeAsLLMTools capabilities) and are exempt from required-`intent`
+// schema injection and enforcement. Built-in tools keep requiring intent.
+type IntentExemptToolProvider interface {
+	IntentExemptToolNames() []string
+}
+
+// isIntentExemptDirectToolName reports whether name belongs to a direct LLM
+// tool family whose host-side schema already carries its own contract
+// (Ion subagent/botbowl tools). Injecting a required `intent` would diverge
+// from that contract (additionalProperties:false downstream).
+func isIntentExemptDirectToolName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	return strings.HasPrefix(trimmed, "subagent_") || strings.HasPrefix(trimmed, "botbowl_")
+}
+
+// intentExemptToolNames collects the direct-tool names declared by
+// registered extensions via IntentExemptToolProvider.
+func (s *Session) intentExemptToolNames() map[string]struct{} {
+	out := make(map[string]struct{})
+	if s == nil || s.extensions == nil {
+		return out
+	}
+	for _, ext := range s.extensions.snapshot() {
+		provider, ok := ext.(IntentExemptToolProvider)
+		if !ok {
+			continue
+		}
+		for _, name := range provider.IntentExemptToolNames() {
+			if trimmed := strings.TrimSpace(name); trimmed != "" {
+				out[trimmed] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
+// isIntentExemptTool reports whether the named tool is a direct LLM tool:
+// either a known direct family or declared exempt by its owning extension.
+func (s *Session) isIntentExemptTool(name string) bool {
+	if isIntentExemptDirectToolName(name) {
+		return true
+	}
+	_, exempt := s.intentExemptToolNames()[strings.TrimSpace(name)]
+	return exempt
+}
+
 // wrapToolWithIntent returns an isolated tool definition whose schema requires
 // the audit intent shared by built-in and extension tools.
 func wrapToolWithIntent(td model.ToolDef) model.ToolDef {

@@ -23,50 +23,56 @@ const (
 	searchHistoryToolName         = "search_history"
 	defaultHistoryHitLimit        = 5
 	maxHistoryHitLimit            = 20
-	maxHistorySnippetBytes        = 800
+	maxHistorySnippetBytes        = 512
 	maxHistorySnippetBytesCompact = 1600
+	// maxHistorySearchTotalBytes caps the aggregate snippet+ref bytes of one
+	// keyword-search response (~4 KiB) so a wide limit cannot dump many KiB
+	// of hits into context at once; hits are trimmed/dropped in rank order.
+	maxHistorySearchTotalBytes    = 4096
+	historyHitFormatOverheadBytes = 32
 	maxStepOutputSearchBytes      = 1024 * 1024
 	snippetContextLines           = 2
-	bm25K1                        = 1.2
-	bm25B                         = 0.75
-	phraseSubstringBonus          = 3.0
-	hiddenTierP5Boost             = 0.5
-	traceTailAnchorBytes          = 64
+	// maxContextSeqs bounds the optional neighbours included around an exact
+	// seq:N ref (context_seqs); the default includes none.
+	maxContextSeqs       = 10
+	bm25K1               = 1.2
+	bm25B                = 0.75
+	phraseSubstringBonus = 3.0
+	hiddenTierP5Boost    = 0.5
+	traceTailAnchorBytes = 64
 )
+
+var searchHistoryEventTypes = []string{
+	"user_message", "assistant_message", "tool_results", "code_step",
+	"file_edit", "turn_summary", "compaction",
+}
 
 // SearchHistoryToolDef returns the static schema definition for the session history search tool.
 func SearchHistoryToolDef() model.ToolDef {
 	props := map[string]any{
+		"intent":                  map[string]any{"type": "string", "description": "Short reason for this history lookup."},
 		"query":                   map[string]any{"type": "string", "description": "Keywords, symbol name, or phrase to locate in compacted session history."},
-		"limit":                   map[string]any{"type": "integer", "description": "Maximum number of ranked matches to return (1-20; default 5). Limits <= 3 raise per-hit snippet budget to 1,600 bytes.", "minimum": 1, "maximum": maxHistoryHitLimit, "default": defaultHistoryHitLimit},
-		"ref":                     map[string]any{"type": "string", "description": "Optional archived ref (e.g. 'steps/018_foo.out.txt', 'C1', 'C1:raw', 'index', or 'seq:14') to inspect."},
+		"limit":                   map[string]any{"type": "integer", "description": "Maximum ranked matches to return (1-20; default 5). Limits <= 3 raise per-hit snippet budget to 1,600 bytes (512 otherwise); total capped ~4 KiB.", "minimum": 1, "maximum": maxHistoryHitLimit, "default": defaultHistoryHitLimit},
+		"ref":                     map[string]any{"type": "string", "description": "Optional archived ref (e.g. 'steps/018_foo.out.txt', 'C1', 'C1:raw', 'index', or 'seq:14') to inspect. Exact 'seq:N' returns only N."},
+		"context_seqs":            map[string]any{"type": "integer", "description": "Neighbours each side for exact 'seq:N' (0-10; default 0).", "minimum": 0, "maximum": maxContextSeqs, "default": 0},
 		"start_line":              map[string]any{"type": "integer", "description": "Optional 1-based start line when inspecting a specific ref.", "minimum": 1},
 		"end_line":                map[string]any{"type": "integer", "description": "Optional 1-based inclusive end line when inspecting a specific ref.", "minimum": 1},
 		"session_scope":           map[string]any{"type": "string", "enum": []string{"current", "workspace"}, "default": "current", "description": "Search only this session or all persisted sessions in this workspace."},
 		"session_id":              map[string]any{"type": "string", "description": "Exact or unique prefix session ID within this workspace for query or ref inspection."},
 		"list_workspace_sessions": map[string]any{"type": "boolean", "description": "List recent persisted sessions in this workspace with summary metadata."},
+		"event_type":              map[string]any{"type": "string", "enum": searchHistoryEventTypes, "description": "Restrict results to one trace event type (user_message, assistant_message, tool_results, code_step, file_edit, turn_summary, or compaction)."},
+		"path_glob":               map[string]any{"type": "string", "description": "Match edited, changed, or step-output paths with *, ?, and recursive **/ globs such as **/main.go or sdk/*.go."},
+		"turn_range":              map[string]any{"type": "string", "description": "Select turns with 10-20, 10..20, >10, >=10, <5, <=5, or exact 12 syntax."},
 	}
 	return model.ToolDef{
 		Name:        searchHistoryToolName,
-		Description: "Search compacted session history, archived messages, saved step outputs, or persisted sessions in this workspace. Pass ref (with optional start_line/end_line) to inspect archived compartments, verbatim sequence ranges, or step outputs. Automatically excludes current-session items already visible in the active conversation tail.",
+		Description: "Search compacted session history, archived messages, saved step outputs, or persisted sessions in this workspace. Use query, structured event/path/turn filters (query may be omitted when a filter is present), or ref with optional line bounds. Exact 'seq:N' returns only seq N (see context_seqs). Automatically excludes current-session items already visible in the active conversation tail.",
 		Parameters: map[string]any{
 			"type":                 "object",
 			"properties":           props,
 			"additionalProperties": false,
 		},
 	}
-}
-
-type searchHistoryArgs struct {
-	Intent                string `json:"intent,omitempty"`
-	Query                 string `json:"query,omitempty"`
-	Limit                 int    `json:"limit,omitempty"`
-	Ref                   string `json:"ref,omitempty"`
-	StartLine             int    `json:"start_line,omitempty"`
-	EndLine               int    `json:"end_line,omitempty"`
-	SessionScope          string `json:"session_scope,omitempty"`
-	SessionID             string `json:"session_id,omitempty"`
-	ListWorkspaceSessions bool   `json:"list_workspace_sessions,omitempty"`
 }
 
 // HistorySearchSourceKind classifies where a retrieved session history hit originated.
@@ -90,9 +96,12 @@ type HistorySearchHit struct {
 
 // HistorySearchInput supplies query or ref parameters, visibility cutoffs, and session storage locations.
 type HistorySearchInput struct {
-	Query                 string
-	Limit                 int
-	Ref                   string
+	Query string
+	Limit int
+	Ref   string
+	// ContextSeqs expands an exact ref "seq:N" by this many neighbouring
+	// seqs on each side. Zero (the default) returns only seq N itself.
+	ContextSeqs           int
 	StartLine             int
 	EndLine               int
 	Compartments          []Compartment
@@ -106,6 +115,9 @@ type HistorySearchInput struct {
 	SessionScope          string
 	TargetSessionID       string
 	ListWorkspaceSessions bool
+	EventType             string
+	PathGlob              string
+	TurnRange             string
 	WorkspaceTraceRoot    string
 	WorkspaceDir          string
 	CurrentSessionID      string
@@ -114,6 +126,12 @@ type HistorySearchInput struct {
 type searchCandidate struct {
 	source, ref, stepRelOut, body string
 	sessionID                     string
+	eventType                     string
+	turn                          int
+	seq                           int
+	paths                         []string
+	filterOnly                    bool
+	sessionOrder                  int
 	scoreBoost                    float64
 	termFreq                      map[string]int
 	docLen                        int
@@ -166,6 +184,9 @@ func (c *TraceSearchCache) Stats() (hits, scans int64) {
 // SearchSessionHistory searches non-visible compartments, archived messages, and hidden step outputs,
 // or reads a confined line span when input.Ref is specified.
 func SearchSessionHistory(input HistorySearchInput) ([]HistorySearchHit, error) {
+	if err := validateSearchHistoryFilters(input.EventType, input.PathGlob, input.TurnRange); err != nil {
+		return nil, err
+	}
 	workspaceRef := strings.HasPrefix(strings.ToLower(strings.TrimSpace(input.Ref)), "session:")
 	if input.ListWorkspaceSessions || strings.TrimSpace(input.TargetSessionID) != "" || strings.EqualFold(strings.TrimSpace(input.SessionScope), "workspace") || workspaceRef || hasWorkspaceSessionRef(input.Ref) {
 		return searchWorkspaceHistory(input)
@@ -181,7 +202,7 @@ func searchCurrentSessionHistory(input HistorySearchInput) ([]HistorySearchHit, 
 		return inspectArchivedRef(input)
 	}
 	trimmedQuery := strings.TrimSpace(input.Query)
-	if trimmedQuery == "" {
+	if trimmedQuery == "" && !hasHistorySearchFilters(input) {
 		return nil, errors.New("query or ref must not be empty")
 	}
 	limit := defaultHistoryHitLimit
@@ -191,11 +212,19 @@ func searchCurrentSessionHistory(input HistorySearchInput) ([]HistorySearchHit, 
 	queryTerms := tokenizeSearchText(trimmedQuery)
 	slices.Sort(queryTerms)
 	if queryTerms = slices.Compact(queryTerms); len(queryTerms) == 0 {
-		return nil, nil
+		if trimmedQuery == "" {
+			queryTerms = nil
+		} else {
+			return nil, nil
+		}
 	}
 	candidates, err := collectSearchCandidates(input)
 	if err != nil || len(candidates) == 0 {
 		return nil, err
+	}
+	candidates = filterSearchCandidates(candidates, input)
+	if trimmedQuery == "" {
+		return enumerateSearchCandidates(candidates, limit, false), nil
 	}
 	return rankSearchCandidates(candidates, queryTerms, strings.ToLower(trimmedQuery), limit), nil
 }
@@ -373,7 +402,11 @@ func appendHiddenStepCandidates(dst []searchCandidate, traceDir string, hiddenFi
 			continue
 		}
 		if content, _, ok := readBoundedRegularFile(resolved, maxStepOutputSearchBytes); ok {
+			before := len(dst)
 			dst = appendCandidate(dst, SearchSourceStepOutput, "", cleanRel, scrub.ScrubText(strings.TrimRight(content, "\r\n")), 0)
+			if len(dst) > before {
+				dst[len(dst)-1].paths = []string{cleanRel}
+			}
 		}
 	}
 	return dst
@@ -437,6 +470,9 @@ func countMatchedTerms(docFreq, termFreq map[string]int, queryTerms []string) {
 }
 
 func scoreSearchCandidate(cand searchCandidate, queryTerms []string, idfByTerm map[string]float64, lowerQuery string, avgDocLen float64) (float64, bool) {
+	if len(queryTerms) == 0 {
+		return max(0, cand.scoreBoost), true
+	}
 	matched, score := 0, 0.0
 	lenNorm := bm25K1 * (1.0 - bm25B + bm25B*(float64(cand.docLen)/avgDocLen))
 	for _, term := range queryTerms {

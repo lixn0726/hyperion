@@ -218,25 +218,19 @@ func mapGatewayModel(item gatewayModelItem, baseURL string) (sdk.ModelSpec, bool
 }
 
 func routeModelTransport(nativeEndpoints []string, baseURL string) (api, modelBaseURL string) {
-	hasMessages := false
-	hasResponses := false
+	// native_endpoints is advertised in preference order: first recognized entry wins.
 	for _, raw := range nativeEndpoints {
 		switch strings.TrimRight(strings.TrimSpace(raw), "/") {
 		case "/v1/messages":
-			hasMessages = true
+			// AnthropicClient appends /v1/messages when BaseURL does not end with /v1.
+			return sdk.APIAnthropic, baseURL
 		case "/v1/responses":
-			hasResponses = true
+			return sdk.APIOpenAIResponses, baseURL + "/v1"
+		case "/v1/chat/completions":
+			return sdk.APIOpenAI, baseURL + "/v1"
 		}
 	}
-	switch {
-	case hasMessages:
-		// AnthropicClient appends /v1/messages when BaseURL does not end with /v1.
-		return sdk.APIAnthropic, baseURL
-	case hasResponses:
-		return sdk.APIOpenAIResponses, baseURL + "/v1"
-	default:
-		return sdk.APIOpenAI, baseURL + "/v1"
-	}
+	return sdk.APIOpenAI, baseURL + "/v1"
 }
 
 func resolveModelProvider(ownedBy, modelID string) string {

@@ -12,6 +12,43 @@ import (
 	"hyperion/model"
 )
 
+func TestRunTurnEmitsModelRetryEvent(t *testing.T) {
+	client := &fakeModel{
+		provider: "test",
+		responses: []func(model.Request) (model.Response, []model.StreamEvent, error){
+			func(model.Request) (model.Response, []model.StreamEvent, error) {
+				return model.Response{
+						Message: model.Message{Role: model.RoleAssistant, Blocks: []model.Block{{Kind: model.BlockText, Text: "done"}}},
+					}, []model.StreamEvent{{
+						Kind:  model.StreamRetry,
+						Retry: &model.StreamRetryInfo{Attempt: 1, MaxAttempts: 3, DelayMS: 25, Reason: "temporary upstream failure"},
+					}}, nil
+			},
+		},
+	}
+	sess, err := NewSession(client, &fakeSandbox{spec: SandboxSpec{Name: "fake"}}, Config{Model: "test", WorkDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	var retry Event
+	_, err = sess.RunTurn(context.Background(), "hello", func(ev Event) {
+		if ev.Kind == EventModelRetry {
+			retry = ev
+		}
+	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if retry.ModelRetry == nil || retry.Turn != 1 || retry.TurnID != "t1" {
+		t.Fatalf("unexpected retry event envelope: %+v", retry)
+	}
+	if retry.ModelRetry.Attempt != 1 || retry.ModelRetry.DelayMS != 25 || retry.ModelRetry.Reason != "temporary upstream failure" {
+		t.Fatalf("unexpected retry payload: %+v", retry.ModelRetry)
+	}
+}
+
 func TestMaxTokensTruncatedToolCallsNotExecuted(t *testing.T) {
 	ctx := context.Background()
 	sb := &fakeSandbox{

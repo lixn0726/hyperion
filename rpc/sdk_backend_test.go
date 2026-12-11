@@ -1109,3 +1109,52 @@ func TestSDKBackendSetModeAndSessionSafetyMode(t *testing.T) {
 		t.Fatalf("GetState after SwitchSessionWithParams = %+v, err=%v", gotSwitched, err)
 	}
 }
+
+func TestSDKBackendStateReportsContextOccupancy(t *testing.T) {
+	h := newSDKRPCHarness(t)
+	ctx := context.Background()
+
+	st0, err := h.client.GetState(ctx)
+	if err != nil {
+		t.Fatalf("GetState: %v", err)
+	}
+	if st0.ContextWindow != 200000 {
+		t.Fatalf("initial ContextWindow = %d, want 200000", st0.ContextWindow)
+	}
+	if st0.PromptTokens != 0 {
+		t.Fatalf("initial PromptTokens = %d, want 0", st0.PromptTokens)
+	}
+
+	h.anthropicModel.setHandler(func(_ context.Context, _ model.Request, onEvent func(model.StreamEvent)) (model.Response, error) {
+		onEvent(model.StreamEvent{Kind: model.StreamTextDelta, Text: "ok"})
+		return model.Response{
+			Message:    model.Message{Role: model.RoleAssistant, Blocks: []model.Block{{Kind: model.BlockText, Text: "ok"}}},
+			StopReason: "end_turn",
+			Usage:      model.Usage{InputTokens: 100, OutputTokens: 10, CacheReadTokens: 40},
+		}, nil
+	})
+
+	var usageWindow int64
+	if _, err := h.client.PromptAndWait(ctx, "hi", func(ev EventEnvelope) {
+		if u, ok := ev.AsUsage(); ok {
+			usageWindow = u.ContextWindow
+		}
+	}); err != nil {
+		t.Fatalf("PromptAndWait: %v", err)
+	}
+	if usageWindow != 200000 {
+		t.Fatalf("UsageEvent.ContextWindow = %d, want 200000", usageWindow)
+	}
+
+	st1, err := h.client.GetState(ctx)
+	if err != nil {
+		t.Fatalf("GetState after turn: %v", err)
+	}
+	// Occupancy is the last call's prompt size (input + cache read), not the cumulative ledger.
+	if st1.PromptTokens != 140 {
+		t.Fatalf("PromptTokens = %d, want 140", st1.PromptTokens)
+	}
+	if st1.ContextWindow != 200000 {
+		t.Fatalf("ContextWindow after turn = %d, want 200000", st1.ContextWindow)
+	}
+}
